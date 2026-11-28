@@ -19,6 +19,7 @@ pub struct H2SessionImpl {
 }
 
 impl H2SessionImpl {
+    /// TLS + ALPN h2 会话（既有语义，get!/post! 等 h2 客户端入口使用）
     pub async fn new(host: String, port: u16) -> anyhow::Result<Self> {
         use tokio::net::TcpStream;
         use tokio_rustls::rustls::pki_types::ServerName;
@@ -41,6 +42,26 @@ impl H2SessionImpl {
         let (sender, connection) = h2::client::handshake(tls_stream).await?;
 
         // 启动连接驱动任务
+        let conn_handle = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        Ok(H2SessionImpl {
+            unique_host: (host, port),
+            sender,
+            conn_handle,
+        })
+    }
+
+    /// 明文 h2c prior knowledge 会话（gRPC h2c 等内网明文 h2 场景）
+    pub async fn new_plaintext(host: String, port: u16) -> anyhow::Result<Self> {
+        use tokio::net::TcpStream;
+
+        let tcp_stream = TcpStream::connect((host.as_str(), port)).await?;
+        let _ = tcp_stream.set_nodelay(true);
+
+        let (sender, connection) = h2::client::handshake(tcp_stream).await?;
+
         let conn_handle = tokio::spawn(async move {
             let _ = connection.await;
         });

@@ -22,6 +22,10 @@ pub async fn serve_http2_impl(
     #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
     pipe_ctx.init_jemalloc_if_configured()?;
 
+    // gRPC 注册表预热（收集 + 冲突检测）
+    #[cfg(feature = "grpc")]
+    crate::grpc::startup_prepare();
+
     let addr: SocketAddr = addr.parse()?;
     let acceptor = tls_acceptor_with_alpn(
         cert_file,
@@ -58,6 +62,76 @@ pub async fn serve_http2_impl(
             client_addr,
             stream,
         ));
+    }
+}
+
+/// 明文 HTTP/2 入口（h2 prior knowledge，跳过 TLS/ALPN）。
+/// 内网 gRPC 明文 h2c 主流部署形态；请求处理路径与 serve_http2 完全同源。
+pub async fn serve_h2c_impl(
+    addr: &str,
+    pipe_ctx: Arc<PipeContext>,
+    reuse_port: bool,
+) -> anyhow::Result<()> {
+    #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
+    pipe_ctx.init_jemalloc_if_configured()?;
+
+    #[cfg(feature = "grpc")]
+    crate::grpc::startup_prepare();
+
+    let addr: SocketAddr = addr.parse()?;
+
+    if super::HttpServer::per_core_enabled() && super::HttpServer::reuseport_supported() {
+        let handle_conn: super::PerCoreConnHandler = std::sync::Arc::new(
+            move |pipe_ctx, client_addr, stream| {
+                super::HttpServer::spawn_connection(&pipe_ctx, handle_h2c_connection(
+                    Arc::clone(&pipe_ctx),
+                    client_addr,
+                    stream,
+                ));
+            },
+        );
+        return super::HttpServer::serve_per_core(addr, pipe_ctx, handle_conn).await;
+    }
+
+    let listener = super::bind_reuse_listener(addr, reuse_port).await?;
+
+    loop {
+        let (stream, client_addr) = listener.accept().await?;
+        _ = stream.set_nodelay(true);
+        let pipe_ctx2 = Arc::clone(&pipe_ctx);
+        super::HttpServer::spawn_connection(&pipe_ctx, handle_h2c_connection(
+            pipe_ctx2,
+            client_addr,
+            stream,
+        ));
+    }
+}
+
+/// 明文 h2 单连接处理：直接 h2 握手（prior knowledge）→ 请求流循环。
+async fn handle_h2c_connection(
+    pipe_ctx: Arc<PipeContext>,
+    client_addr: SocketAddr,
+    stream: tokio::net::TcpStream,
+) {
+    let mut h2_builder = h2_server::Builder::new();
+    h2_builder
+        .max_concurrent_streams(128)
+        .max_header_list_size(16 * 1024)
+        .max_frame_size(16 * 1024);
+    let mut h2_conn = match h2_builder.handshake(stream).await {
+        Ok(conn) => conn,
+        Err(_) => return,
+    };
+
+    while let Some(next) = h2_conn.accept().await {
+        let (req_head, respond) = match next {
+            Ok(parts) => parts,
+            Err(_) => break,
+        };
+        let pipe_ctx3 = Arc::clone(&pipe_ctx);
+        super::HttpServer::spawn_connection_untracked(&pipe_ctx, async move {
+            let _ = handle_h2_request(req_head, respond, pipe_ctx3, client_addr).await;
+        });
     }
 }
 
@@ -202,6 +276,9 @@ fn should_suppress_response_body(status: u16, request_method: HttpMethod) -> boo
         || request_method == HttpMethod::HEAD
 }
 
+// grpc 拦截点把 req_head/respond 移入 try_handle_h2 后经 Fallback 带回，
+// 参数本身的 mut 在 grpc 形态下不再使用
+#[cfg_attr(feature = "grpc", allow(unused_mut))]
 async fn handle_h2_request(
     mut req_head: http::Request<h2::RecvStream>,
     mut respond: h2_server::SendResponse<bytes::Bytes>,
@@ -254,6 +331,26 @@ async fn handle_h2_request(
         req.headers
             .insert(HeaderOrHipStr::from_str("Host"), authority.into());
     }
+
+    // gRPC 拦截点（serve_http2 TLS 与 serve_h2c 共用，唯一一处）：
+    // content-type 是 grpc 家族且方法为 POST 时尝试 gRPC 分发；路径
+    // 不在注册表内 → Fallback，原样回落普通 HTTP 管线（共存硬保证）。
+    #[cfg(feature = "grpc")]
+    let (mut req_head, mut respond) = {
+        let take_over = req.method == HttpMethod::POST
+            && req
+                .get_header("content-type")
+                .map(crate::grpc::is_grpc_content_type)
+                .unwrap_or(false);
+        if take_over {
+            match crate::grpc::try_handle_h2(req_head, respond, &mut req, Arc::clone(&pipe_ctx), client_addr).await? {
+                crate::grpc::H2GrpcOutcome::Handled => return Ok(()),
+                crate::grpc::H2GrpcOutcome::Fallback(pair) => *pair,
+            }
+        } else {
+            (req_head, respond)
+        }
+    };
 
     let mut request_body = Vec::new();
     let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
