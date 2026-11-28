@@ -1,0 +1,12 @@
+[package]
+name = "potato-build"
+version = "0.4.9"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/fawdlstty/potato"
+description = "Build-time proto3 parser and gRPC code generator for potato."
+keywords = ["grpc", "protobuf", "codegen"]
+categories = ["development-tools::build-utils"]
+
+[dependencies]

@@ -149,4 +149,4 @@ full = ["std", "websocket", "openapi", "ssh", "tls", "http2", "grpc", "http3", "
 # cargo publish -p potato-macro --allow-dirty --registry crates-io
 # cargo publish -p potato-build --allow-dirty --registry crates-io
 # cargo publish -p potato --allow-dirty --registry crates-io
-# cd docs && npm run docs:build && cd ..
+# npm run docs:build（docs:build 脚本定义在仓库根目录 package.json，须在根目录执行）
