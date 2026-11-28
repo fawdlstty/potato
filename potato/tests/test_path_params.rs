@@ -47,14 +47,27 @@ use potato::{HttpRequest, HttpResponse, HttpServer};
 async fn start_server() -> anyhow::Result<String> {
     let port = get_test_port();
     let server_addr = format!("127.0.0.1:{port}");
+    let _ = port;
     let mut server = HttpServer::new(&server_addr);
     let _ = server.configure(|ctx| {
         ctx.use_handlers();
     });
-    let _server_handle = tokio::spawn(async move {
-        let _ = server.serve_http().await;
-    });
-    sleep(Duration::from_millis(300)).await;
+    let _server_handle = {
+        let srv_addr = server_addr.clone();
+        tokio::spawn(async move {
+            if let Err(e) = server.serve_http().await {
+                eprintln!("[{srv_addr}] serve_http failed: {e}");
+            }
+        })
+    };
+    // 就绪探测：connect 成功才证明本 server 真在 accept；10 测试并发
+    // spawn 时固定 sleep 不够稳（Connection refused 竞速）
+    for _ in 0..250 {
+        if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
     Ok(server_addr)
 }
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["potato", "potato-macro"]
+members = ["potato", "potato-macro", "potato-build"]
 default-members = ["potato"]
 
 [profile.release]

@@ -10,6 +10,22 @@ pub enum HttpConnection {
 impl HttpConnection {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(val: &str) -> Option<Self> {
+        // 单 token 快路径（d1/d8 热路径常态）：无逗号时免 split 迭代器与
+        // 多段扫描，逐个 len 优先的 eq_ignore_ascii_case 直判。语义与下方
+        // 多 token 循环完全一致：单 token 下 Upgrade/Close/Keep-Alive 的
+        // 优先级规则退化为逐个判别，结果相同；全空白 token 同样返回 None。
+        if !val.contains(',') {
+            let token = val.trim();
+            return if token.eq_ignore_ascii_case("Upgrade") {
+                Some(Self::Upgrade)
+            } else if token.eq_ignore_ascii_case("Close") {
+                Some(Self::Close)
+            } else if token.eq_ignore_ascii_case("Keep-Alive") {
+                Some(Self::KeepAlive)
+            } else {
+                None
+            };
+        }
         // 优先级：Upgrade > Close > Keep-Alive。
         // 升级期间连接必须保持（Upgrade 压过 Close）；只要出现 close
         // 该连接最终就会关闭（Close 压过 keep-alive）。

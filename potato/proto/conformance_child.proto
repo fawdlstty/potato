@@ -1,0 +1,41 @@
+// conformance 子文件：验证自定义（非 well-known）import 的跨文件引用。
+syntax = "proto3";
+
+package conformance.v1;
+
+// 跨文件引用的普通消息
+message ChildMsg {
+  string name = 1;
+  int64 size = 2;
+}
+
+// 跨文件引用的枚举
+enum ChildEnum {
+  C_UNKNOWN = 0;
+  C_A = 1;
+  C_B = 2;
+  C_NEG = -3;
+}
+
+// 带嵌套类型的消息：供主文件以 Outer.Direct 形式跨文件深引用
+message Outer {
+  message Direct {
+    string label = 1;
+  }
+  // 嵌套枚举
+  enum Level {
+    L0 = 0;
+    L1 = 1;
+    L2 = 2;
+  }
+  Direct direct = 1;
+  Level level = 2;
+}
+
+// reserved 与 option 的合法用法
+message ReservedMsg {
+  reserved 2, 9 to 11, 15;
+  reserved "old_name", "older_name";
+  int32 keep = 1;
+  string kept = 3;
+}

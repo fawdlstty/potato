@@ -45,6 +45,21 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+### gRPC / gRPC-Web
+
+零依赖编译期生成（无需 protoc / tonic），与同端口普通路由共存，详见[文档](https://potato.fawdlstty.com/guide/11_grpc.html)。
+
+```rust
+#[potato::grpc(MyGreeter)]
+impl Greeter for MyGreeter {
+    async fn say_hello(&self, name: String) -> Result<HelloReply, potato::grpc::Status> {
+        Ok(HelloReply { message: Some(format!("Hello, {name}!")), ..Default::default() })
+    }
+}
+
+// server.serve_h2c().await  // gRPC (h2c) + gRPC-Web + 普通路由同端口
+```
+
 ### 更多示例
 
 请参考：<https://github.com/fawdlstty/potato/tree/main/examples>

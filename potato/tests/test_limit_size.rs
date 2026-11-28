@@ -7,7 +7,7 @@ mod tests {
     use tokio::{io::AsyncWriteExt, time::sleep};
 
     fn get_test_port() -> u16 {
-        static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(18000);
+        static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(18700);
         PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     }
 

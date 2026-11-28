@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package demo.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/wrappers.proto";
+
+// unary：请求打散为单参数 name
+message HelloRequest {
+  string name = 1;
+}
+
+message HelloReply {
+  string message = 1;
+}
+
+// server-streaming：请求两个字段打散为两参数
+message StreamReq {
+  string name = 1;
+  int32 count = 2;
+}
+
+service Greeter {
+  rpc SayHello(HelloRequest) returns (HelloReply);
+  // XxxValue 请求单参 f64，响应 Option<f64>（well-known 原生映射）
+  rpc Square(google.protobuf.DoubleValue) returns (google.protobuf.DoubleValue);
+  rpc LotsOfReplies(StreamReq) returns (stream HelloReply);
+  // Empty -> 无参 / 返回 ()
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+}

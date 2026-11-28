@@ -49,6 +49,23 @@ pub async fn serve_http2_impl(
         return super::HttpServer::serve_per_core(addr, pipe_ctx, handle_conn).await;
     }
 
+    // Windows 无 SO_REUSEPORT：per-core 拓扑退化为专用 accept 线程 +
+    // 分发到各 worker current-thread runtime（连接终身单线程）。
+    #[cfg(windows)]
+    if super::HttpServer::per_core_enabled() {
+        let acceptor = acceptor.clone();
+        let handle_conn: super::PerCoreConnHandler = std::sync::Arc::new(move |pipe_ctx, client_addr, stream| {
+            let acceptor = acceptor.clone();
+            super::HttpServer::spawn_connection(&pipe_ctx, handle_http2_connection(
+                acceptor,
+                Arc::clone(&pipe_ctx),
+                client_addr,
+                stream,
+            ));
+        });
+        return super::HttpServer::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
+    }
+
     let listener = super::bind_reuse_listener(addr, reuse_port).await?;
 
     loop {
@@ -91,6 +108,22 @@ pub async fn serve_h2c_impl(
             },
         );
         return super::HttpServer::serve_per_core(addr, pipe_ctx, handle_conn).await;
+    }
+
+    // Windows 无 SO_REUSEPORT：h2c 同样走专用 accept 线程 + worker
+    // current-thread runtime 拓扑（与 serve_http2_impl、http1 同构）。
+    #[cfg(windows)]
+    if super::HttpServer::per_core_enabled() {
+        let handle_conn: super::PerCoreConnHandler = std::sync::Arc::new(
+            move |pipe_ctx, client_addr, stream| {
+                super::HttpServer::spawn_connection(&pipe_ctx, handle_h2c_connection(
+                    Arc::clone(&pipe_ctx),
+                    client_addr,
+                    stream,
+                ));
+            },
+        );
+        return super::HttpServer::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
     }
 
     let listener = super::bind_reuse_listener(addr, reuse_port).await?;

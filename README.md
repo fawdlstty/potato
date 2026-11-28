@@ -45,6 +45,21 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
+### gRPC / gRPC-Web
+
+Zero-dependency compile-time codegen (no protoc / tonic), coexisting with normal routes on the same port. See the [documentation](https://potato.fawdlstty.com/en/guide/11_grpc.html).
+
+```rust
+#[potato::grpc(MyGreeter)]
+impl Greeter for MyGreeter {
+    async fn say_hello(&self, name: String) -> Result<HelloReply, potato::grpc::Status> {
+        Ok(HelloReply { message: Some(format!("Hello, {name}!")), ..Default::default() })
+    }
+}
+
+// server.serve_h2c().await  // gRPC (h2c) + gRPC-Web + plain routes on one port
+```
+
 ### More Examples
 
 Please refer to: <https://github.com/fawdlstty/potato/tree/main/examples>

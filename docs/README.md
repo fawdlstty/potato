@@ -23,6 +23,8 @@ features:
     details: 内置 JWT 鉴权能力，并支持请求预处理与响应后处理链路
   - title: 流式传输支持
     details: 支持 SSE 流式响应与分块响应处理
+  - title: gRPC 与 gRPC-Web
+    details: 零依赖编译期 proto3 生成，gRPC/gRPC-Web 服务端与客户端，同端口与普通路由共存
 
 footer: CC-BY 4.0 Licensed | Copyright © 2025 potato
 ---

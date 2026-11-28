@@ -12,7 +12,7 @@ libfuzzer-sys = "0.4"
 # 与 potato 同源的 httparse 版本，fuzz target 内用它独立复扫原始帧做交叉比对
 httparse = "1.10"
 tokio = { version = "1.53", default-features = false, features = ["io-util"] }
-potato = { path = "../potato", default-features = false, features = ["std"] }
+potato = { path = "../potato", default-features = false, features = ["std", "grpc"] }
 
 [[bin]]
 name = "http1_request_headers"
@@ -42,3 +42,10 @@ bench = false
 #   cargo fuzz run <target> fuzz/corpus/<target> fuzz/seedcorpus/<target> \
 #     -- -max_len=20000
 # 第一个目录存新发现语料（已 gitignore），seedcorpus 为只读种子（随仓库提交）。
+
+[[bin]]
+name = "grpc_frame_decode"
+path = "fuzz_targets/grpc_frame_decode.rs"
+test = false
+doc = false
+bench = false

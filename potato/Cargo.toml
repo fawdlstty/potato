@@ -85,6 +85,15 @@ tikv-jemallocator = { version = "0.7.0", features = [
 # per-core 拓扑内核协同（sched_setaffinity / SO_INCOMING_CPU）
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# Windows per-core 拓扑环回加速：listener 设置 SIO_LOOPBACK_FAST_PATH
+# （Win8+，失败静默；Win32_System_IO 为 WSAIoctl 的 OVERLAPPED 参数类型）
+windows-sys = { version = "0.52", features = [
+    "Win32_Networking_WinSock",
+    "Win32_Foundation",
+    "Win32_System_IO",
+] }
+
 [build-dependencies]
 # grpc feature 下编译期解析 proto/conformance*.proto 生成字段往返测试代码
 potato-build = { version = "0.4.9", path = "../potato-build" }
@@ -149,4 +158,4 @@ full = ["std", "websocket", "openapi", "ssh", "tls", "http2", "grpc", "http3", "
 # cargo publish -p potato-macro --allow-dirty --registry crates-io
 # cargo publish -p potato-build --allow-dirty --registry crates-io
 # cargo publish -p potato --allow-dirty --registry crates-io
-# npm run docs:build（docs:build 脚本定义在仓库根目录 package.json，须在根目录执行）
+# npm run docs:build

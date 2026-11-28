@@ -240,6 +240,51 @@ async fn bind_reuse_listener_pinned(
     Ok(socket.listen(128)?)
 }
 
+/// Windows 环回加速（Win8+）：对监听套接字设置 SIO_LOOPBACK_FAST_PATH，
+/// 其接受的连接继承该标记，环回 TCP 走快速路径（更低延迟、更少 CPU）。
+/// 仅当监听地址为环回时设置；老系统返回 WSAEOPNOTSUPP，失败静默忽略。
+/// 必须在 bind 之前调用才生效。
+#[cfg(windows)]
+fn set_loopback_fast_path(socket: &tokio::net::TcpSocket, addr: SocketAddr) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::WSAIoctl;
+    if !addr.ip().is_loopback() {
+        return;
+    }
+    // mstcpip.h: SIO_LOOPBACK_FAST_PATH = _WSAIOW(IOC_VENDOR, 16) = 0x98000010
+    const SIO_LOOPBACK_FAST_PATH: u32 = 0x9800_0010;
+    // 入参为 BOOL（DWORD）：TRUE 启用
+    let enable: u32 = 1;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_LOOPBACK_FAST_PATH,
+            &enable as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+            core::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            core::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+/// Windows per-core 拓扑专用：绑定为 std listener（不经 tokio IOCP 注册），
+/// 供专用 accept 线程以非阻塞轮询方式收取连接。环回地址附加
+/// SIO_LOOPBACK_FAST_PATH（bind 前设置）。
+#[cfg(windows)]
+fn bind_std_listener(addr: SocketAddr) -> anyhow::Result<std::net::TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    set_loopback_fast_path(&socket, addr);
+    socket.bind(addr)?;
+    Ok(socket.listen(1024)?.into_std()?)
+}
+
 /// CORS配置
 #[derive(Debug, Clone)]
 pub struct CorsConfig {
@@ -623,8 +668,18 @@ static STATIC_TEMPLATES: LazyLock<std::sync::RwLock<Vec<StaticTemplateEntry>>> =
         std::sync::RwLock::new(templates)
     });
 
-static STATIC_TEMPLATE_PIECES: LazyLock<std::sync::RwLock<Vec<BuiltTemplateEntry>>> =
-    LazyLock::new(|| std::sync::RwLock::new(Vec::new()));
+/// 已构建 pieces 快照：不可变泄漏表 + 原子指针（读侧无锁）。稳态每请求
+/// 一次 Acquire 原子读直查（零 CAS、零锁）；重建仅在模板首命中/登记时发生
+/// （发布锁内 double-check），旧快照有意泄漏不回收——条目全部是 'static
+/// 字节段，快照总量以模板登记数为界，发布事件有限，无泄漏增长风险。
+struct BuiltTemplatePieces(Vec<BuiltTemplateEntry>);
+
+static STATIC_TEMPLATE_PIECES: std::sync::atomic::AtomicPtr<BuiltTemplatePieces> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// 快照发布互斥（仅写侧）：防并发重建互相覆盖丢条目。
+static STATIC_TEMPLATE_PIECES_PUBLISH: LazyLock<std::sync::Mutex<()>> =
+    LazyLock::new(|| std::sync::Mutex::new(()));
 
 /// 登记静态响应模板：`body` 为响应体字面量；响应头集合取
 /// [`HttpResponse::html`] 默认形态（Date/Server/Connection/Content-Type/
@@ -674,17 +729,22 @@ fn static_template_pieces(
     path: &str,
     method: HttpMethod,
 ) -> Option<(&'static [u8], &'static [u8])> {
-    // 稳态快速路径：已构建表读锁直查（每请求一次；此前每次请求都拿写锁
-    // ——稳态命中也走写锁互斥，per-core 多 worker 下逐请求写锁 CAS 是
-    // d8 热路径实打实的共享竞争点）。miss 才进模板表读锁 + 写锁回填
-    // （double-check：并发首个请求构建后其余请求经写锁内命中返回）。
+    // 稳态快速路径：无锁快照直查（每请求一次 Acquire 原子读；此前为
+    // RwLock 读锁 + 逐请求 CAS，per-core 多 worker 下是 d8 热路径的共享
+    // 竞争点）。miss 才进模板表读锁 + 发布锁回填。
     {
-        let guard = STATIC_TEMPLATE_PIECES.read().unwrap();
-        if let Some((_, _, v)) = guard
-            .iter()
-            .find(|(p, m, _)| *p == path && *m == method)
-        {
-            return Some(*v);
+        // SAFETY：指针只由发布端以 Release 写入，且指向 Box::leak 的
+        // 'static 表——从不回收、从不改写，任意时刻解引用均合法
+        // （并发读读无冲突）。
+        let snapshot = STATIC_TEMPLATE_PIECES.load(std::sync::atomic::Ordering::Acquire);
+        if !snapshot.is_null() {
+            let entries: &[BuiltTemplateEntry] = unsafe { &*snapshot }.0.as_slice();
+            if let Some((_, _, v)) = entries
+                .iter()
+                .find(|(p, m, _)| *p == path && *m == method)
+            {
+                return Some(*v);
+            }
         }
     }
     let templates = STATIC_TEMPLATES.read().unwrap();
@@ -694,13 +754,6 @@ fn static_template_pieces(
         .map(|(p, m, b)| (*p, *m, *b))?;
     drop(templates);
 
-    let mut guard = STATIC_TEMPLATE_PIECES.write().unwrap();
-    if let Some((_, _, v)) = guard
-        .iter()
-        .find(|(p, m, _)| *p == static_key.0 && *m == static_key.1)
-    {
-        return Some(*v);
-    }
     let bytes = crate::HttpResponse::html(static_key.2.to_string())
         .as_bytes(crate::CompressMode::None, Some(method));
     let pieces: (&'static [u8], &'static [u8]) =
@@ -715,7 +768,31 @@ fn static_template_pieces(
         // 写出端按空后缀跳过 Date 补插
         None => (Box::leak(bytes.into_boxed_slice()), &[] as &'static [u8]),
     };
-    guard.push((static_key.0, static_key.1, pieces));
+    // 发布新快照：发布锁内 double-check（并发同模板构建只发布一份，先到
+    // 者已被后者快照收录则直接复用），旧快照整体泄漏不回收。
+    let publish = STATIC_TEMPLATE_PIECES_PUBLISH.lock().unwrap();
+    // SAFETY：同上，快照指针永不悬垂。
+    let old_snapshot = STATIC_TEMPLATE_PIECES.load(std::sync::atomic::Ordering::Acquire);
+    let old: &[BuiltTemplateEntry] = if old_snapshot.is_null() {
+        &[]
+    } else {
+        unsafe { &*old_snapshot }.0.as_slice()
+    };
+    if let Some((_, _, v)) = old
+        .iter()
+        .find(|(p, m, _)| *p == static_key.0 && *m == static_key.1)
+    {
+        return Some(*v);
+    }
+    let mut merged = old.to_vec();
+    merged.push((static_key.0, static_key.1, pieces));
+    let leaked: &'static mut BuiltTemplatePieces =
+        Box::leak(Box::new(BuiltTemplatePieces(merged)));
+    STATIC_TEMPLATE_PIECES.store(
+        leaked as *mut BuiltTemplatePieces,
+        std::sync::atomic::Ordering::Release,
+    );
+    drop(publish);
     Some(pieces)
 }
 
@@ -2470,6 +2547,18 @@ pub struct HttpServer {
 type PerCoreConnHandler =
     Arc<dyn Fn(Arc<PipeContext>, SocketAddr, tokio::net::TcpStream) + Send + Sync>;
 
+/// worker/accept 线程退出计数守卫：最后一个退出者发一次通知，等待端据此
+/// 判定全部线程退出。绑定失败等提前返回路径同样计入，避免等待挂死。
+struct WorkerExitGuard(Arc<(std::sync::atomic::AtomicUsize, tokio::sync::Notify)>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            self.0.1.notify_one();
+        }
+    }
+}
+
 impl HttpServer {
     pub(crate) fn spawn_connection<F>(pipe_ctx: &Arc<PipeContext>, future: F)
     where
@@ -3205,6 +3294,17 @@ impl HttpServer {
             return Self::serve_per_core(addr, pipe_ctx, handle_conn).await;
         }
 
+        // Windows 无 SO_REUSEPORT：per-core 拓扑退化为专用 accept 线程 +
+        // 分发到各 worker current-thread runtime（连接终身单线程），拓扑
+        // 形态与 Linux per-core 等价；POTATO_PER_CORE=0 回退共享监听拓扑。
+        #[cfg(windows)]
+        if Self::per_core_enabled() {
+            let handle_conn: PerCoreConnHandler = Arc::new(|pipe_ctx, client_addr, stream| {
+                Self::spawn_http1_connection(pipe_ctx, client_addr, HttpStream::from_tcp(stream));
+            });
+            return Self::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
+        }
+
         // 启动后台SessionCache清理任务
         Self::start_session_cache_cleanup();
 
@@ -3310,17 +3410,6 @@ impl HttpServer {
             std::sync::atomic::AtomicUsize::new(workers),
             tokio::sync::Notify::new(),
         ));
-        struct WorkerExitGuard(Arc<(
-            std::sync::atomic::AtomicUsize,
-            tokio::sync::Notify,
-        )>);
-        impl Drop for WorkerExitGuard {
-            fn drop(&mut self) {
-                if self.0.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-                    self.0.1.notify_one();
-                }
-            }
-        }
         let bind_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut handles = Vec::with_capacity(workers);
         for worker_idx in 0..workers {
@@ -3403,6 +3492,152 @@ impl HttpServer {
         Ok(())
     }
 
+    /// Windows per-core 拓扑（无 SO_REUSEPORT 的等价形态）：单个 listener +
+    /// 专用 accept 线程，收取的连接按 round-robin 分发到 N 个 per-core
+    /// current-thread runtime，连接终身钉死在单一 runtime——无工作窃取、
+    /// 无跨线程 IOCP 唤醒，与 Linux per-core 共享同一 `handle_conn` 入口。
+    ///
+    /// 与 actix-server 的专用 accept 线程 + worker 单线程 runtime 拓扑同构，
+    /// 但省掉了 Linux 方案依赖内核四元组负载均衡的 SO_REUSEPORT 前提。
+    /// accept 采用非阻塞轮询 + 1ms 空闲小睡：新连接风暴期间连续 drain 不
+    /// 睡眠，空闲期以每毫秒一次的廉价轮询换取停机信号的可响应性。
+    ///
+    /// 停机语义与 [`Self::serve_per_core`] 对齐：serve future 被丢弃时
+    /// stop 发送端释放，accept 线程退出、队列发送端随之清空，各 worker
+    /// recv 结束退出；全部线程计入退出计数，最后一个退出者唤醒等待端。
+    #[cfg(windows)]
+    pub(crate) async fn serve_per_core_windows(
+        addr: SocketAddr,
+        pipe_ctx: Arc<PipeContext>,
+        handle_conn: PerCoreConnHandler,
+    ) -> anyhow::Result<()> {
+        let workers = Self::per_core_worker_count();
+        // 保活到本 future 结束：被 select 丢弃时释放，触发 accept/worker 退出
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        // 退出计数 = worker 线程 + accept 线程
+        let exit_state = Arc::new((
+            std::sync::atomic::AtomicUsize::new(workers + 1),
+            tokio::sync::Notify::new(),
+        ));
+        let std_listener = bind_std_listener(addr)?;
+
+        // per-worker 有界分发队列（连接在队列中等待期间不占用任何 runtime）
+        let mut rxs = Vec::with_capacity(workers);
+        let mut txs = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (tx, rx) = tokio::sync::mpsc::channel::<(std::net::TcpStream, SocketAddr)>(1024);
+            txs.push(tx);
+            rxs.push(rx);
+        }
+
+        let mut handles = Vec::with_capacity(workers);
+        for worker_idx in 0..workers {
+            let pipe_ctx = Arc::clone(&pipe_ctx);
+            let handle_conn = Arc::clone(&handle_conn);
+            let exit_state = Arc::clone(&exit_state);
+            let mut rx = rxs.remove(0);
+            let handle = std::thread::Builder::new()
+                .name(format!("potato-core-{worker_idx}"))
+                .spawn(move || {
+                    let _exit_guard = WorkerExitGuard(exit_state);
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            eprintln!("[potato] per-core runtime build failed: {e}");
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        if worker_idx == 0 {
+                            // SessionCache 清理任务挂在 0 号 worker 的 runtime 上
+                            Self::start_session_cache_cleanup();
+                        }
+                        while let Some((std_stream, client_addr)) = rx.recv().await {
+                            // 接受端已设非阻塞；from_std 必须在目标 runtime 内调用
+                            // （注册到本 worker 的 IO driver，连接终身同线程）
+                            let stream =
+                                match tokio::net::TcpStream::from_std(std_stream) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        eprintln!("[potato] per-core conn register failed: {e}");
+                                        continue;
+                                    }
+                                };
+                            handle_conn(Arc::clone(&pipe_ctx), client_addr, stream);
+                        }
+                    });
+                })
+                .expect("spawn per-core worker thread");
+            handles.push(handle);
+        }
+
+        // 专用 accept 线程：round-robin try_send，全部队列满时阻塞投递兜底
+        // （accept 线程暂歇形成自然背压）；非 WouldBlock 错误退出循环。
+        {
+            let exit_state = Arc::clone(&exit_state);
+            let stop_rx = stop_rx.clone();
+            let handle = std::thread::Builder::new()
+                .name("potato-accept".to_string())
+                .spawn(move || {
+                    let _exit_guard = WorkerExitGuard(exit_state);
+                    let _ = std_listener.set_nonblocking(true);
+                    let mut next = 0usize;
+                    loop {
+                        match std_listener.accept() {
+                            Ok((stream, client_addr)) => {
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.set_nonblocking(true);
+                                // Option 承载投递失败时的连接回收（round-robin 换 worker 重试）
+                                let mut item = Some((stream, client_addr));
+                                for _ in 0..txs.len() {
+                                    let Some(v) = item.take() else { break };
+                                    next = (next + 1) % txs.len();
+                                    match txs[next].try_send(v) {
+                                        Ok(()) => break,
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(w)) => {
+                                            item = Some(w);
+                                        }
+                                        // 该 worker 已退出（极端场景）：取回连接换下一个投递
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(w)) => {
+                                            item = Some(w);
+                                        }
+                                    }
+                                }
+                                if let Some(v) = item {
+                                    // 全队列满：阻塞投递兜底（accept 线程暂歇形成自然背压）
+                                    if txs[next].blocking_send(v).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                // 停机信号或发送端全部释放 → 退出
+                                if stop_rx.has_changed().unwrap_or(true) {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Err(e) => {
+                                eprintln!("[potato] per-core accept error: {e}");
+                                break;
+                            }
+                        }
+                    }
+                })
+                .expect("spawn per-core accept thread");
+            handles.push(handle);
+        }
+        drop(stop_rx);
+        exit_state.1.notified().await;
+        for handle in handles {
+            let _ = handle.join();
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "tls")]
     async fn serve_https_impl(&mut self, cert_file: &str, key_file: &str) -> anyhow::Result<()> {
         #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
@@ -3448,6 +3683,38 @@ impl HttpServer {
                     });
                 });
             return Self::serve_per_core(addr, pipe_ctx, handle_conn).await;
+        }
+
+        // Windows 无 SO_REUSEPORT：TLS 同样走专用 accept 线程 + worker
+        // current-thread runtime 拓扑（握手任务落 worker 本地 runtime）。
+        #[cfg(windows)]
+        if Self::per_core_enabled() {
+            let acceptor = Self::tls_acceptor_with_alpn(cert_file, key_file, None)?;
+            let pipe_ctx = Arc::clone(&self.pipe_ctx);
+            let handle_conn: PerCoreConnHandler =
+                Arc::new(move |pipe_ctx, client_addr, stream| {
+                    let acceptor = acceptor.clone();
+                    // 握手阶段不占连接配额（真正的连接由内层
+                    // spawn_http1_connection 计数）
+                    let conn_ctx = Arc::clone(&pipe_ctx);
+                    Self::spawn_connection_untracked(&pipe_ctx, async move {
+                        let handshake = tokio::time::timeout(
+                            crate::global_config::ServerConfig::get_tls_handshake_timeout().await,
+                            acceptor.accept(stream),
+                        )
+                        .await;
+                        let stream = match handshake {
+                            Ok(Ok(stream)) => stream,
+                            _ => return,
+                        };
+                        Self::spawn_http1_connection(
+                            conn_ctx,
+                            client_addr,
+                            HttpStream::from_server_tls(stream),
+                        );
+                    });
+                });
+            return Self::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
         }
 
         let listener = bind_reuse_listener(addr, self.reuse_port).await?;

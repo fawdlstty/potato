@@ -1,0 +1,208 @@
+// gRPC 全字段 conformance：覆盖 proto3 全部字段类型与结构组合的回显服务。
+// 服务端逐字段原样回显，客户端断言往返一致。
+syntax = "proto3";
+
+package conformance.v1;
+
+import "conformance_child.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+// ---------- 枚举 ----------
+// 顶层枚举：含负值变体
+enum TopLevelEnum {
+  T_ZERO = 0;
+  T_ONE = 1;
+  T_NEG = -1;
+  T_BIG = 1000;
+}
+
+// ---------- 标量 ----------
+// 全部 15 种标量 singular（implicit presence）
+message AllScalars {
+  double f_double = 1;
+  float f_float = 2;
+  int32 f_int32 = 3;
+  int64 f_int64 = 4;
+  uint32 f_uint32 = 5;
+  uint64 f_uint64 = 6;
+  sint32 f_sint32 = 7;
+  sint64 f_sint64 = 8;
+  fixed32 f_fixed32 = 9;
+  fixed64 f_fixed64 = 10;
+  sfixed32 f_sfixed32 = 11;
+  sfixed64 f_sfixed64 = 12;
+  bool f_bool = 13;
+  string f_string = 14;
+  bytes f_bytes = 15;
+}
+
+// ---------- optional（显式 presence）----------
+message Optionals {
+  optional int32 o_int32 = 1;
+  optional int64 o_int64 = 2;
+  optional bool o_bool = 3;
+  optional double o_double = 4;
+  optional string o_string = 5;
+  optional bytes o_bytes = 6;
+  optional TopLevelEnum o_enum = 7;
+  optional Inner o_msg = 8;
+}
+
+// ---------- repeated ----------
+message Repeateds {
+  repeated int32 r_int32 = 1;
+  repeated double r_double = 2;
+  repeated sint64 r_sint64 = 3;
+  repeated bool r_bool = 4;
+  repeated string r_string = 5;
+  repeated bytes r_bytes = 6;
+  repeated TopLevelEnum r_enum = 7;
+  repeated Inner r_msg = 8;
+}
+
+// ---------- map ----------
+message Maps {
+  map<string, int32> m_str_i32 = 1;
+  map<string, string> m_str_str = 2;
+  map<int32, string> m_i32_str = 3;
+  map<int64, double> m_i64_f64 = 4;
+  map<uint32, bool> m_u32_bool = 5;
+  map<uint64, bytes> m_u64_bytes = 6;
+  map<bool, string> m_bool_str = 7;
+  map<sint64, sint32> m_si64_si32 = 8;
+  map<string, TopLevelEnum> m_str_enum = 9;
+  map<string, Inner> m_str_msg = 10;
+}
+
+// ---------- oneof ----------
+message Oneofs {
+  oneof choice {
+    int32 c_int32 = 1;
+    string c_string = 2;
+    bytes c_bytes = 3;
+    TopLevelEnum c_enum = 4;
+    Inner c_msg = 5;
+  }
+  int32 before = 6;
+}
+
+// ---------- 嵌套 ----------
+// 基础消息：供各处引用
+message Inner {
+  int32 value = 1;
+  string tag = 2;
+}
+
+// message 内嵌套 enum 与嵌套 message
+message Nested {
+  enum Kind {
+    K0 = 0;
+    K1 = 1;
+    K2 = 2;
+  }
+  message Sub {
+    string name = 1;
+    // 嵌套里再嵌套：3 层
+    message Leaf {
+      int32 n = 1;
+    }
+    Leaf leaf = 2;
+  }
+  Kind kind = 1;
+  Sub sub = 2;
+  // 同消息内嵌套与顶层类型混用
+  Inner plain = 3;
+  Outer.Level cross_level = 4;
+}
+
+// 多层嵌套引用 + 跨文件深引用
+message Deep {
+  Mid mid = 1;
+  Outer.Direct direct = 2;
+}
+
+message Mid {
+  Inner inner = 1;
+  repeated Inner items = 2;
+  Nested.Sub sub = 3;
+}
+
+// 递归消息（生成器自动 Box）
+message Recursive {
+  int32 depth = 1;
+  Recursive child = 2;
+}
+
+// 零字段消息（rpc 参数打散为无参）
+message ZeroFields {}
+
+// ---------- well-known 作字段 ----------
+message WellKnowns {
+  google.protobuf.Timestamp ts = 1;
+  google.protobuf.Duration dur = 2;
+  google.protobuf.Struct st = 3;
+  google.protobuf.Value val = 4;
+  google.protobuf.ListValue list = 5;
+  google.protobuf.FieldMask mask = 6;
+  google.protobuf.Any any = 7;
+  google.protobuf.DoubleValue w_double = 8;
+  google.protobuf.FloatValue w_float = 9;
+  google.protobuf.Int32Value w_int32 = 10;
+  google.protobuf.Int64Value w_int64 = 11;
+  google.protobuf.UInt32Value w_uint32 = 12;
+  google.protobuf.UInt64Value w_uint64 = 13;
+  google.protobuf.BoolValue w_bool = 14;
+  google.protobuf.StringValue w_string = 15;
+  google.protobuf.BytesValue w_bytes = 16;
+}
+
+// ---------- well-known 混合 ----------
+// child 类型与 well-known 混用的消息
+message Mixed {
+  ChildMsg child = 1;
+  ChildEnum ce = 2;
+  ReservedMsg reserved = 3;
+  Outer outer = 4;
+}
+
+// ---------- service ----------
+service Fields {
+  rpc EchoScalars(AllScalars) returns (AllScalars);
+  rpc EchoOptionals(Optionals) returns (Optionals);
+  rpc EchoRepeateds(Repeateds) returns (Repeateds);
+  rpc EchoMaps(Maps) returns (Maps);
+  rpc EchoOneofs(Oneofs) returns (Oneofs);
+  rpc EchoNested(Nested) returns (Nested);
+  rpc EchoDeep(Deep) returns (Deep);
+  rpc EchoRecursive(Recursive) returns (Recursive);
+  rpc EchoWellKnowns(WellKnowns) returns (WellKnowns);
+  rpc EchoMixed(Mixed) returns (Mixed);
+  rpc EchoChild(ChildMsg) returns (ChildMsg);
+  rpc EchoReserved(ReservedMsg) returns (ReservedMsg);
+  // well-known 作 rpc 顶层类型
+  rpc EchoI64(google.protobuf.Int64Value) returns (google.protobuf.Int64Value);
+  rpc EchoStr(google.protobuf.StringValue) returns (google.protobuf.StringValue);
+  rpc EchoTs(google.protobuf.Timestamp) returns (google.protobuf.Timestamp);
+  // 零字段 / Empty
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc PingZero(ZeroFields) returns (ZeroFields);
+  // server-streaming
+  rpc StreamInner(Inner) returns (stream Inner);
+  rpc StreamEnums(StreamEnumsReq) returns (stream EnumMsg);
+}
+
+message StreamEnumsReq {
+  int32 count = 1;
+  TopLevelEnum base = 2;
+}
+
+message EnumMsg {
+  TopLevelEnum top = 1;
+  Outer.Level nested = 2;
+}

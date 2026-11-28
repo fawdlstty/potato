@@ -2349,8 +2349,14 @@ impl HttpRequest {
         }
 
         let has_request_body = has_chunked_transfer_encoding || content_length > 0;
-        req.process_expect_header(stream, has_request_body, &mut batch)
-            .await?;
+        // Expect 缺席（解析期缓存 Some(false)）时 100-Continue 插写不可能
+        // 发生，直接跳过 async 调用胶水（省每请求一次 future 构造/轮询）；
+        // 其余值（Some(true) 单段 100-continue、None 回落完整校验）照常走
+        // 原函数，语义一致。
+        if req.cache_expect != Some(false) {
+            req.process_expect_header(stream, has_request_body, &mut batch)
+                .await?;
+        }
 
         let bdy_len = if has_chunked_transfer_encoding {
             // chunked 体/尾读取循环可能阻塞：先冲刷（Expect 插写场景上一句

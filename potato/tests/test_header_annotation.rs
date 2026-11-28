@@ -28,11 +28,23 @@ mod tests {
         }
 
         let mut server = HttpServer::new(&server_addr);
-        let server_handle = tokio::spawn(async move {
-            let _ = server.serve_http().await;
-        });
+        let server_handle = {
+            let srv_addr = server_addr.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_http().await {
+                    eprintln!("[{srv_addr}] serve_http failed: {e}");
+                }
+            })
+        };
 
-        sleep(Duration::from_millis(300)).await;
+        // 就绪探测：connect 成功才证明本测试的 server 真在 accept
+        //（固定 sleep 在多测试并发 spawn server 时有 refused 竞速）
+        for _ in 0..250 {
+            if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
 
         let url = format!("http://{}/single-header", server_addr);
         let res = potato::get(&url, vec![]).await?;
@@ -70,11 +82,23 @@ mod tests {
         }
 
         let mut server = HttpServer::new(&server_addr);
-        let server_handle = tokio::spawn(async move {
-            let _ = server.serve_http().await;
-        });
+        let server_handle = {
+            let srv_addr = server_addr.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_http().await {
+                    eprintln!("[{srv_addr}] serve_http failed: {e}");
+                }
+            })
+        };
 
-        sleep(Duration::from_millis(300)).await;
+        // 就绪探测：connect 成功才证明本测试的 server 真在 accept
+        //（固定 sleep 在多测试并发 spawn server 时有 refused 竞速）
+        for _ in 0..250 {
+            if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
 
         let url = format!("http://{}/multi-headers", server_addr);
         let res = potato::get(&url, vec![]).await?;
@@ -113,11 +137,23 @@ mod tests {
         }
 
         let mut server = HttpServer::new(&server_addr);
-        let server_handle = tokio::spawn(async move {
-            let _ = server.serve_http().await;
-        });
+        let server_handle = {
+            let srv_addr = server_addr.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_http().await {
+                    eprintln!("[{srv_addr}] serve_http failed: {e}");
+                }
+            })
+        };
 
-        sleep(Duration::from_millis(300)).await;
+        // 就绪探测：connect 成功才证明本测试的 server 真在 accept
+        //（固定 sleep 在多测试并发 spawn server 时有 refused 竞速）
+        for _ in 0..250 {
+            if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
 
         let url = format!("http://{}/req-header", server_addr);
         let res = potato::get(&url, vec![]).await?;
@@ -160,11 +196,23 @@ mod tests {
         }
 
         let mut server = HttpServer::new(&server_addr);
-        let server_handle = tokio::spawn(async move {
-            let _ = server.serve_http().await;
-        });
+        let server_handle = {
+            let srv_addr = server_addr.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_http().await {
+                    eprintln!("[{srv_addr}] serve_http failed: {e}");
+                }
+            })
+        };
 
-        sleep(Duration::from_millis(300)).await;
+        // 就绪探测：connect 成功才证明本测试的 server 真在 accept
+        //（固定 sleep 在多测试并发 spawn server 时有 refused 竞速）
+        for _ in 0..250 {
+            if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
 
         // 测试 String 返回
         let url = format!("http://{}/string-return", server_addr);
@@ -209,11 +257,23 @@ mod tests {
         }
 
         let mut server = HttpServer::new(&server_addr);
-        let server_handle = tokio::spawn(async move {
-            let _ = server.serve_http().await;
-        });
+        let server_handle = {
+            let srv_addr = server_addr.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_http().await {
+                    eprintln!("[{srv_addr}] serve_http failed: {e}");
+                }
+            })
+        };
 
-        sleep(Duration::from_millis(300)).await;
+        // 就绪探测：connect 成功才证明本测试的 server 真在 accept
+        //（固定 sleep 在多测试并发 spawn server 时有 refused 竞速）
+        for _ in 0..250 {
+            if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
 
         let url = format!("http://{}/potato-custom-header", server_addr);
         let res = potato::get(&url, vec![]).await?;

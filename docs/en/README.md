@@ -23,6 +23,8 @@ features:
     details: Includes built-in JWT auth with request pre-processing and response post-processing stages
   - title: Streaming Support
     details: Supports SSE streaming responses and chunked response handling
+  - title: gRPC and gRPC-Web
+    details: Zero-dependency compile-time proto3 codegen with gRPC/gRPC-Web server and client, coexisting with normal routes on the same port
 
 footer: CC-BY 4.0 Licensed | Copyright © 2025 potato
 ---
