@@ -9,7 +9,7 @@ use potato::{HttpRequest, HttpResponse, HttpServer, SessionCache};
 async fn login(req: &mut HttpRequest) -> HttpResponse {
     // 从请求中获取用户信息（简化示例）
     let user_id: i64 = req.body_pairs
-        .get(&potato::hipstr::LocalHipStr::from("user_id"))
+        .get(&potato::hipstr::HipStr::from("user_id"))
         .and_then(|v| v.to_string().parse().ok())
         .unwrap_or(12345);
     

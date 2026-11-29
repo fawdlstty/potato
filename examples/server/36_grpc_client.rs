@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
     client.ping().await?;
     println!("ping -> ok");
 
-    // 同端口普通路由共存：serve_h2c 是纯 h2 栈，普通客户端用
+    // 同端口普通路由共存：serve_http2_without_encrypt 是纯 h2 栈，普通客户端用
     // `curl --http2-prior-knowledge http://127.0.0.1:35200/api/plain` 验证
     //（共存的回归验证见 tests/test_grpc_runtime.rs）
     println!("plain http -> coexists (verify via curl --http2-prior-knowledge)");

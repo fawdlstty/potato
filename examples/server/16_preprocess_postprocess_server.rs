@@ -2,7 +2,7 @@
 async fn auth_guard(req: &mut potato::HttpRequest) -> anyhow::Result<Option<potato::HttpResponse>> {
     let token = req
         .url_query
-        .get(&potato::hipstr::LocalHipStr::from("token"))
+        .get(&potato::hipstr::HipStr::from("token"))
         .map(|v| v.as_str())
         .unwrap_or_default();
     if token != "ok" {

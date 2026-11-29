@@ -95,7 +95,7 @@ const H1_ADDR: &str = "127.0.0.1:35202";
 async fn grpc_h2c_loopback_unary_stream_status_gzip() {
     let mut server = potato::HttpServer::new(H2C_ADDR);
     tokio::spawn(async move {
-        let _ = server.serve_h2c().await;
+        let _ = server.serve_http2_without_encrypt().await;
     });
     // 等待端口就绪
     for _ in 0..100 {

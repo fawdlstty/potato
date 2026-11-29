@@ -57,7 +57,7 @@ impl Greeter for MyGreeter {
     }
 }
 
-// server.serve_h2c().await  // gRPC (h2c) + gRPC-Web + 普通路由同端口
+// server.serve_http2_without_encrypt().await  // gRPC (h2c) + gRPC-Web + 普通路由同端口
 ```
 
 ### 更多示例

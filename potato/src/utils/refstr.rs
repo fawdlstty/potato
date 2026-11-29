@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 #![allow(non_camel_case_types)]
 use crate::HttpRequest;
-use hipstr::LocalHipStr;
+use hipstr::HipStr;
 use potato_macro::StandardHeader;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum HeaderOrHipStr {
     HeaderItem(HeaderItem),
-    HipStr(LocalHipStr<'static>),
+    HipStr(HipStr<'static>),
 }
 
 impl HeaderOrHipStr {
@@ -16,7 +16,7 @@ impl HeaderOrHipStr {
         if let Some(item) = HeaderItem::try_from_str(val) {
             Self::HeaderItem(item)
         } else {
-            Self::HipStr(LocalHipStr::from(val))
+            Self::HipStr(HipStr::from(val))
         }
     }
 

@@ -96,14 +96,14 @@ impl Greeter for MyGreeter {
 async fn main() -> anyhow::Result<()> {
     let mut server = potato::HttpServer::new("0.0.0.0:35200");
     server.configure(|ctx| ctx.use_handlers())?;
-    server.serve_h2c().await     // 原生 gRPC（h2c 明文）+ gRPC-Web
+    server.serve_http2_without_encrypt().await     // 原生 gRPC（h2c 明文）+ gRPC-Web
 }
 ```
 
 要点：
 
 - 服务实例为长生命周期单例，方法一律 `&self`；构造表达式延迟到首次 gRPC 请求执行。
-- `serve_h2c()` 提供 h2 明文入口（`http://` 客户端）；`serve_https()` 走 TLS + ALPN h2（`https://` 客户端）。h1 端口自动支持 gRPC-Web（原生 gRPC 仅 h2）。
+- `serve_http2_without_encrypt()` 提供 h2 明文入口（`http://` 客户端）；`serve_https()` 走 TLS + ALPN h2（`https://` 客户端）。h1 端口自动支持 gRPC-Web（原生 gRPC 仅 h2）。
 - 同端口普通 `#[http_get]` 路由共存：gRPC 分发只认 grpc 家族 content-type + 注册路径表，未命中回落普通管线。
 
 ## 客户端

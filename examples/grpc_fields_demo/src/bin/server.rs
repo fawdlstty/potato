@@ -1,4 +1,4 @@
-// grpc_fields_demo server：全字段 conformance 回显服务 + serve_h2c。
+// grpc_fields_demo server：全字段 conformance 回显服务 + serve_http2_without_encrypt。
 // 每个方法把打散参数原样重组回消息返回，供 client 逐字段断言往返一致。
 use pb::conformance::v1::{
     AllScalars, ChildEnum, ChildMsg, Deep, EnumMsg, Fields, Inner, Maps, Mid, Mixed, Nested,
@@ -322,5 +322,5 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("configure failed: {e}"))?;
     println!("gRPC (h2c): 127.0.0.1:35210 /.conformance.v1.Fields/*");
     println!("plain HTTP: http://127.0.0.1:35210/api/plain");
-    server.serve_h2c().await
+    server.serve_http2_without_encrypt().await
 }

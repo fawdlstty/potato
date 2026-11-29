@@ -1,4 +1,4 @@
-// grpc_demo server：serve_h2c + 同端口普通路由共存。
+// grpc_demo server：serve_http2_without_encrypt + 同端口普通路由共存。
 use pb::demo::v1::{Greeter, HelloReply};
 use potato::grpc::{GrpcCtxAccess, Status, Streaming};
 
@@ -71,5 +71,5 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("configure failed: {e}"))?;
     println!("gRPC (h2c): 127.0.0.1:35200 /demo.v1.Greeter/*");
     println!("plain HTTP: http://127.0.0.1:35200/api/plain");
-    server.serve_h2c().await
+    server.serve_http2_without_encrypt().await
 }

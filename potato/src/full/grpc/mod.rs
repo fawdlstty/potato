@@ -9,7 +9,7 @@
 //!   客户端 = 生成的 `XxxClient` 实现同一 trait（可 mock）；
 //! - 实现方法体内经 `self.grpc_ctx()` 获取客户端 IP / metadata 等上下文。
 //!
-//! 传输：原生 gRPC（仅 HTTP/2，`serve_http2` TLS 与 `serve_h2c` 明文）+
+//! 传输：原生 gRPC（仅 HTTP/2，`serve_http2` TLS 与 `serve_http2_without_encrypt` 明文）+
 //! gRPC-Web（h1/h2 均可，浏览器接入）；gRPC 分发只认注册表内的精确
 //! 路径表，content-type 非 grpc 家族或路径未注册一律回落普通 HTTP
 //! 管线，同端口普通路由零影响。

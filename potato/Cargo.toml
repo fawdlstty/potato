@@ -1,6 +1,6 @@
 [package]
 name = "potato"
-version = "0.4.9"
+version = "0.4.10"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -11,6 +11,13 @@ keywords = ["http", "web"]
 categories = []
 readme = "../README.md"
 exclude = ["src/main.rs"]
+
+# cargo test --features full
+# cargo +nightly clippy --features full --all-targets -- -D warnings
+# cargo publish -p potato-macro --allow-dirty --registry crates-io
+# cargo publish -p potato-build --allow-dirty --registry crates-io
+# cargo publish -p potato --allow-dirty --registry crates-io
+# npm run docs:build
 
 [dependencies]
 anyhow = { version = "1.0.104", optional = true, default-features = false }
@@ -88,15 +95,11 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # Windows per-core 拓扑环回加速：listener 设置 SIO_LOOPBACK_FAST_PATH
 # （Win8+，失败静默；Win32_System_IO 为 WSAIoctl 的 OVERLAPPED 参数类型）
-windows-sys = { version = "0.52", features = [
-    "Win32_Networking_WinSock",
-    "Win32_Foundation",
-    "Win32_System_IO",
-] }
+windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_IO"] }
 
 [build-dependencies]
 # grpc feature 下编译期解析 proto/conformance*.proto 生成字段往返测试代码
-potato-build = { version = "0.4.9", path = "../potato-build" }
+potato-build = { version = "0.4.10", path = "../potato-build" }
 
 [dev-dependencies]
 rcgen = "0.14.5"
@@ -152,10 +155,3 @@ webdav = ["std", "dep:bytes", "dep:dav-server", "dep:futures-util", "dep:webpki-
 acme = ["std", "tls", "dep:instant-acme", "dep:x509-parser"]
 webrtc = ["std", "dep:webrtc", "dep:rtc", "dep:uuid", "dep:bytes", "tls"]
 full = ["std", "websocket", "openapi", "ssh", "tls", "http2", "grpc", "http3", "webdav", "acme", "webrtc"]
-
-# cargo test --features full
-# cargo +nightly clippy --features full --all-targets -- -D warnings
-# cargo publish -p potato-macro --allow-dirty --registry crates-io
-# cargo publish -p potato-build --allow-dirty --registry crates-io
-# cargo publish -p potato --allow-dirty --registry crates-io
-# npm run docs:build

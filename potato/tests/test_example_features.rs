@@ -247,7 +247,7 @@ mod tests {
                 .push("pre_async_result_option");
             let mode = req
                 .url_query
-                .get(&potato::hipstr::LocalHipStr::from("mode"))
+                .get(&potato::hipstr::HipStr::from("mode"))
                 .map(|v| v.as_str())
                 .unwrap_or_default();
             if mode == "skip2" {
@@ -269,7 +269,7 @@ mod tests {
             HOOK_ORDER_LOG.lock().unwrap().push("pre_sync_option");
             let mode = req
                 .url_query
-                .get(&potato::hipstr::LocalHipStr::from("mode"))
+                .get(&potato::hipstr::HipStr::from("mode"))
                 .map(|v| v.as_str())
                 .unwrap_or_default();
             if mode == "skip" {

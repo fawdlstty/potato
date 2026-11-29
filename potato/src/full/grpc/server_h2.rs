@@ -1,6 +1,6 @@
 //! 原生 gRPC 与 gRPC-Web 的 HTTP/2 传输层处理。
 //!
-//! 拦截点在 `handle_h2_request` 入口（`serve_http2` 与 `serve_h2c` 共用）：
+//! 拦截点在 `handle_h2_request` 入口（`serve_http2` 与 `serve_http2_without_encrypt` 共用）：
 //! content-type 是 grpc 家族且路径在注册表内才接管，否则原样回落普通
 //! HTTP 管线。响应形态按规范：原生 gRPC 用 h2 trailers 携带 grpc-status；
 //! gRPC-Web 在 h2 上同样用 h2 trailers（h1 才用 0x80 尾帧）。

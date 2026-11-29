@@ -1,4 +1,4 @@
-// 35：gRPC / gRPC-Web 服务端示例（potato-build 生成 + #[potato::grpc] 注册 + serve_h2c）
+// 35：gRPC / gRPC-Web 服务端示例（potato-build 生成 + #[potato::grpc] 注册 + serve_http2_without_encrypt）
 //
 // 本文件是文档示例（examples 目录不挂 cargo），可运行工程见 examples/grpc_demo/，
 // 配套 protos/greeter.proto 与 build.rs：
@@ -95,5 +95,5 @@ async fn main() -> anyhow::Result<()> {
     println!("gRPC (h2c):     127.0.0.1:35200 /demo.v1.Greeter/SayHello");
     println!("gRPC-Web:       127.0.0.1:35200 /demo.v1.Greeter/*（h1/h2 皆可）");
     println!("plain HTTP:     http://127.0.0.1:35200/api/plain（共存验证）");
-    server.serve_h2c().await
+    server.serve_http2_without_encrypt().await
 }

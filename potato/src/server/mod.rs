@@ -2822,20 +2822,20 @@ impl HttpServer {
         result
     }
 
-    /// 启动明文 HTTP/2 入口（h2 prior knowledge，跳过 TLS/ALPN）。
+    /// 启动明文 HTTP/2 服务器（无加密模式，h2 prior knowledge，跳过 TLS/ALPN）。
     ///
     /// 内网 gRPC 明文 h2c 是主流部署形态；本入口与 [`Self::serve_http2`]
     /// 共用同一请求处理路径（gRPC 拦截点同源），普通 HTTP/2 请求照常
     /// 服务。停机语义与其他 serve_* 一致。
     #[cfg(feature = "http2")]
-    pub async fn serve_h2c(&mut self) -> anyhow::Result<()> {
+    pub async fn serve_http2_without_encrypt(&mut self) -> anyhow::Result<()> {
         self.serving = true;
         let shutdown_signal = self.shutdown_signal.take();
         let pipe_ctx = Arc::clone(&self.pipe_ctx);
         let addr = self.addr.clone();
         let grace = self.shutdown_grace;
         let result = Self::finish_serve(
-            http2::serve_h2c_impl(&addr, pipe_ctx, self.reuse_port),
+            http2::serve_http2_without_encrypt_impl(&addr, pipe_ctx, self.reuse_port),
             shutdown_signal,
             grace,
             &self.pipe_ctx,

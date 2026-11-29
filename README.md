@@ -57,7 +57,7 @@ impl Greeter for MyGreeter {
     }
 }
 
-// server.serve_h2c().await  // gRPC (h2c) + gRPC-Web + plain routes on one port
+// server.serve_http2_without_encrypt().await  // gRPC (h2c) + gRPC-Web + plain routes on one port
 ```
 
 ### More Examples

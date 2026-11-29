@@ -371,7 +371,7 @@ async fn grpc_conformance_full_field_roundtrip() {
         })
         .expect("configure");
     tokio::spawn(async move {
-        let _ = server.serve_h2c().await;
+        let _ = server.serve_http2_without_encrypt().await;
     });
     wait_port(H2C_ADDR).await;
 

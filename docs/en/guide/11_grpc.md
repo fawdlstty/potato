@@ -97,14 +97,14 @@ impl Greeter for MyGreeter {
 async fn main() -> anyhow::Result<()> {
     let mut server = potato::HttpServer::new("0.0.0.0:35200");
     server.configure(|ctx| ctx.use_handlers())?;
-    server.serve_h2c().await     // Native gRPC (h2c cleartext) + gRPC-Web
+    server.serve_http2_without_encrypt().await     // Native gRPC (h2c cleartext) + gRPC-Web
 }
 ```
 
 Notes:
 
 - The service instance is a long-lived singleton; every method takes `&self`. The constructor expression is deferred until the first gRPC request.
-- `serve_h2c()` provides the plaintext h2 entry (for `http://` clients); `serve_https()` uses TLS + ALPN h2 (for `https://` clients). h1 ports automatically support gRPC-Web (native gRPC is h2 only).
+- `serve_http2_without_encrypt()` provides the plaintext h2 entry (for `http://` clients); `serve_https()` uses TLS + ALPN h2 (for `https://` clients). h1 ports automatically support gRPC-Web (native gRPC is h2 only).
 - Ordinary `#[http_get]` routes coexist on the same port: gRPC dispatch only claims grpc-family content-types against the registered path table; anything else falls through to the normal pipeline.
 
 ## Client

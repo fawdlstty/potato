@@ -42,7 +42,7 @@ use anyhow::anyhow;
 use base64::Engine;
 use chrono::Utc;
 use core::str;
-use hipstr::{LocalHipByt, LocalHipStr};
+use hipstr::{HipByt, HipStr};
 use http::uri::Scheme;
 use http::Uri;
 use rust_embed::Embed;
@@ -1508,37 +1508,31 @@ pub enum WsFrameImpl {
 
 #[derive(Clone, Debug)]
 pub struct PostFile {
-    pub filename: LocalHipStr<'static>,
-    pub data: LocalHipByt<'static>,
+    pub filename: HipStr<'static>,
+    pub data: HipByt<'static>,
 }
-
-// SAFETY: 字段为 hipstr Rc 后端句柄（非原子引用计数，本身 !Send）。框架内部
-// 只对值整体 move（move 期间无引用计数操作），不做跨线程 clone/drop。注意
-// 本类型带 derive(Clone)：用户若跨线程克隆句柄并与其他线程并发 clone/drop
-// 同一 Rc 分配，会破坏引用计数（UB），此约定无法由框架强制，须由用户保证。
-unsafe impl Send for PostFile {}
 
 pub struct HttpRequest {
     pub method: HttpMethod,
     pub target_form: HttpRequestTargetForm,
-    pub url_path: LocalHipStr<'static>,
-    pub url_query: HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
+    pub url_path: HipStr<'static>,
+    pub url_query: HashMap<HipStr<'static>, HipStr<'static>>,
     /// 原始查询串（`?` 后的未解码原文），无查询时为 None。
     /// url_query 是按参数名折叠的 HashMap，识别重复参数名/原始转义需用 raw_query()
-    pub url_query_raw: Option<LocalHipStr<'static>>,
+    pub url_query_raw: Option<HipStr<'static>>,
     /// 动态路由 `{name}` 段捕获值：(参数名, url_path 起始偏移, 结束偏移)，
     /// 区间指向原始（未解码）路径字节，解码延迟到取值时按需进行
     pub url_path_params: Vec<(&'static str, u32, u32)>,
     pub version: u8,
     pub headers: RequestHeaders,
     pub trailers: RequestHeaders,
-    pub body: LocalHipByt<'static>,
-    pub body_pairs: HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
-    pub body_files: HashMap<LocalHipStr<'static>, PostFile>,
+    pub body: HipByt<'static>,
+    pub body_pairs: HashMap<HipStr<'static>, HipStr<'static>>,
+    pub body_files: HashMap<HipStr<'static>, PostFile>,
     /// multipart 重复上传的字段名（同名真实文件段出现多次时记录，HashMap 折叠前捕获）
-    pub body_dup_files: Vec<LocalHipStr<'static>>,
+    pub body_dup_files: Vec<HipStr<'static>>,
     /// multipart 中 filename="" 的未选中文件输入的字段名（此类段同时按原语义落入 body_pairs）
-    pub body_unselected_files: Vec<LocalHipStr<'static>>,
+    pub body_unselected_files: Vec<HipStr<'static>>,
     /// multipart 存在头残缺段（缺 \r\n\r\n 头结束符，无法按部件解析）
     pub body_malformed_multipart: bool,
     pub client_addr: Option<SocketAddr>,
@@ -1565,21 +1559,10 @@ pub struct HttpRequest {
     cache_expect: Option<bool>,
 }
 
-// SAFETY: 本类型含 LocalHipStr<'static>/LocalHipByt<'static>（hipstr Rc 后端，
-// 非原子引用计数，本身 !Send），此断言承重。安全性依赖不变量：同一 Rc 分配
-// 的两个句柄不得在不同线程并发 clone/drop。框架侧已保证——请求只整体 move
-//（move 期间无引用计数操作），无 Clone 实现，字段克隆全部发生在单个请求的
-// 单线程作用域内（解析、handler 调用、响应生成）；tokio 多线程调度器下任务
-// 线程迁移属纯 move，不违规。字段均为 pub：用户若把克隆出的字段句柄 move 进
-// 其他并发任务并与原请求的存活期重叠，即可违反不变量（UB），须由用户保证。
-unsafe impl Send for HttpRequest {}
-
-// SAFETY: 承重断言，不可删——server 会 spawn 持 `&HttpRequest` 跨 await 的
-// future（如 from_static_file），`&T: Send` 要求 `T: Sync`。安全性依赖与
-// Send 相同的不变量：框架侧同一时刻只有单一 future 持引用，不存在两个线程
-// 经不同引用并发 clone 字段的路径；用户若把 `&req` 复制进多个任务并并发
-// clone Rc 句柄字段，即可违反不变量（UB），须由用户保证。
-unsafe impl Sync for HttpRequest {}
+// Send/Sync 说明：字段原为 hipstr Rc 后端（LocalHipStr/LocalHipByt，非原子
+// 引用计数 !Send），依赖 unsafe impl 承重；hipstr 0.8.1 收紧该不健全 Send
+// 后 CI 编译失败，全字段改用 Arc 后端（HipStr/HipByt，原子引用计数），
+// 本类型随之自动获得 Send + Sync，unsafe 断言删除。
 
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1679,7 +1662,7 @@ impl HttpRequest {
         self.version = 11;
         self.headers.clear();
         self.trailers.clear();
-        self.body = LocalHipByt::new();
+        self.body = HipByt::new();
         self.body_pairs.clear();
         self.body_files.clear();
         self.body_dup_files.clear();
@@ -1699,14 +1682,14 @@ impl HttpRequest {
         Self {
             method: HttpMethod::GET,
             target_form: HttpRequestTargetForm::Origin,
-            url_path: LocalHipStr::from("/"),
+            url_path: HipStr::from("/"),
             url_query: HashMap::new(),
             url_query_raw: None,
             url_path_params: Vec::with_capacity(4),
             version: 11,
             headers: RequestHeaders::with_capacity(header_capacity),
             trailers: RequestHeaders::new(),
-            body: LocalHipByt::new(),
+            body: HipByt::new(),
             body_pairs: HashMap::new(),
             body_files: HashMap::new(),
             body_dup_files: Vec::new(),
@@ -1791,21 +1774,21 @@ impl HttpRequest {
         self.url_query_raw = None;
         match target.find('?') {
             Some(p) => {
-                self.url_path = LocalHipStr::from(&target[..p]);
-                self.url_query_raw = Some(LocalHipStr::from(&target[p + 1..]));
+                self.url_path = HipStr::from(&target[..p]);
+                self.url_query_raw = Some(HipStr::from(&target[p + 1..]));
                 self.url_query = target[p + 1..]
                     .split('&')
                     .map(|s| s.split_once('=').unwrap_or((s, "")))
                     .map(|(a, b)| {
                         (
-                            LocalHipStr::from(a.url_decode()),
-                            LocalHipStr::from(b.url_decode()),
+                            HipStr::from(a.url_decode()),
+                            HipStr::from(b.url_decode()),
                         )
                     })
                     .collect();
             }
             None => {
-                self.url_path = LocalHipStr::from(target);
+                self.url_path = HipStr::from(target);
             }
         }
     }
@@ -1842,7 +1825,7 @@ impl HttpRequest {
             self.target_form = HttpRequestTargetForm::Asterisk;
             self.url_query.clear();
             self.url_query_raw = None;
-            self.url_path = LocalHipStr::from("*");
+            self.url_path = HipStr::from("*");
             return Ok(());
         }
 
@@ -1877,7 +1860,7 @@ impl HttpRequest {
             }
             self.target_form = HttpRequestTargetForm::Authority;
             self.url_query.clear();
-            self.url_path = LocalHipStr::from(target);
+            self.url_path = HipStr::from(target);
             return Ok(());
         }
 
@@ -1901,7 +1884,7 @@ impl HttpRequest {
         req.parse_path_and_query(uri.path_and_query().map(|v| v.as_str()).unwrap_or("/"));
         req.headers.insert(
             HeaderOrHipStr::from_str("Host"),
-            LocalHipStr::from(
+            HipStr::from(
                 uri.authority()
                     .map(|authority| authority.as_str())
                     .unwrap_or("localhost"),
@@ -1915,7 +1898,7 @@ impl HttpRequest {
     pub fn set_header(
         &mut self,
         key: impl Into<HeaderOrHipStr>,
-        value: impl Into<LocalHipStr<'static>>,
+        value: impl Into<HipStr<'static>>,
     ) {
         self.headers.insert(key.into(), value.into());
     }
@@ -1931,7 +1914,7 @@ impl HttpRequest {
     pub fn set_trailer(
         &mut self,
         key: impl Into<HeaderOrHipStr>,
-        value: impl Into<LocalHipStr<'static>>,
+        value: impl Into<HipStr<'static>>,
     ) {
         self.trailers.insert(key.into(), value.into());
     }
@@ -2098,7 +2081,7 @@ impl HttpRequest {
         allowed_trailers: &HashSet<String>,
         max_body_bytes: Option<usize>,
     ) -> anyhow::Result<(
-        LocalHipByt<'static>,
+        HipByt<'static>,
         RequestHeaders,
         usize,
     )> {
@@ -2198,7 +2181,7 @@ impl HttpRequest {
             cursor += chunk_size + 2;
         }
 
-        Ok((LocalHipByt::from(body), trailers, cursor - hdr_len))
+        Ok((HipByt::from(body), trailers, cursor - hdr_len))
     }
 
     pub fn get_header_content_type<'a>(&'a self) -> Option<HttpContentType<'a>> {
@@ -2390,7 +2373,7 @@ impl HttpRequest {
             if content_length > 0 {
                 let body_start = cursor.pos() + hdr_len;
                 req.body =
-                    LocalHipByt::from(&cursor.buf()[body_start..body_start + content_length]);
+                    HipByt::from(&cursor.buf()[body_start..body_start + content_length]);
             }
             content_length
         };
@@ -2429,7 +2412,7 @@ impl HttpRequest {
                         {
                             for (k, v) in obj {
                                 req.body_pairs
-                                    .insert(LocalHipStr::from(k), LocalHipStr::from(v.to_string()));
+                                    .insert(HipStr::from(k), HipStr::from(v.to_string()));
                             }
                         }
                     }
@@ -2494,15 +2477,15 @@ impl HttpRequest {
                                     continue;
                                 }
                                 if k == "name" {
-                                    name = Some(LocalHipStr::from(v));
+                                    name = Some(HipStr::from(v));
                                 } else if k == "filename" {
-                                    filename = Some(LocalHipStr::from(v));
+                                    filename = Some(HipStr::from(v));
                                 }
                             }
                         }
                         if let Some(name) = &name {
                             if let Some(filename) = filename {
-                                let data = LocalHipByt::from(content.to_vec());
+                                let data = HipByt::from(content.to_vec());
                                 if req.body_files.contains_key(name) {
                                     req.body_dup_files.push(name.clone());
                                 }
@@ -2510,7 +2493,7 @@ impl HttpRequest {
                                     .insert(name.clone(), PostFile { filename, data });
                             } else {
                                 let text = String::from_utf8_lossy(content).to_string();
-                                req.body_pairs.insert(name.clone(), LocalHipStr::from(text));
+                                req.body_pairs.insert(name.clone(), HipStr::from(text));
                                 if filename_empty {
                                     req.body_unselected_files.push(name.clone());
                                 }
@@ -2741,7 +2724,7 @@ impl HttpRequest {
                     req.cache_content_length = cl.parse::<usize>().ok();
                     // 校验通过后照常入库：body 读取（parse_header_content_length）
                     // 与下游业务都按存储里的 Content-Length 取值
-                    req.headers.insert(key, LocalHipStr::from(cl));
+                    req.headers.insert(key, HipStr::from(cl));
                 }
                 SpecialHeader::TransferEncoding => {
                     // RFC 9112: a recipient MUST reject messages containing more
@@ -2769,7 +2752,7 @@ impl HttpRequest {
                     };
                     // 校验通过后入库：has_chunked_transfer_encoding 按存储取值
                     req.headers
-                        .insert(key, LocalHipStr::from(normalized_header_value));
+                        .insert(key, HipStr::from(normalized_header_value));
                 }
                 SpecialHeader::Host => {
                     host_header_count += 1;
@@ -2785,7 +2768,7 @@ impl HttpRequest {
                     has_valid_host = true;
                     // 校验通过后入库：get_header_host / 反代等下游按存储取值
                     req.headers
-                        .insert(key, LocalHipStr::from(normalized_header_value));
+                        .insert(key, HipStr::from(normalized_header_value));
                 }
                 SpecialHeader::Expect => {
                     if let Some(existing) = req.headers.get(&key) {
@@ -2793,7 +2776,7 @@ impl HttpRequest {
                         req.cache_expect = None;
                         req.headers.insert(
                             key,
-                            LocalHipStr::from(format!(
+                            HipStr::from(format!(
                                 "{}, {normalized_header_value}",
                                 existing.as_str()
                             )),
@@ -2810,7 +2793,7 @@ impl HttpRequest {
                             None
                         };
                         req.headers
-                            .insert(key, LocalHipStr::from(normalized_header_value));
+                            .insert(key, HipStr::from(normalized_header_value));
                     }
                 }
                 SpecialHeader::AcceptEncoding => {
@@ -2818,7 +2801,7 @@ impl HttpRequest {
                     // last-wins 与头表一致
                     req.cache_accept_encoding =
                         Some(Self::negotiate_accept_encoding(normalized_header_value));
-                    req.headers.insert(key, LocalHipStr::from(normalized_header_value));
+                    req.headers.insert(key, HipStr::from(normalized_header_value));
                 }
                 SpecialHeader::Connection => {
                     // 解析期缓存（from_str 判别 + Close 兜底，与 getter 一致），
@@ -2827,10 +2810,10 @@ impl HttpRequest {
                         HttpConnection::from_str(normalized_header_value)
                             .unwrap_or(HttpConnection::Close),
                     );
-                    req.headers.insert(key, LocalHipStr::from(normalized_header_value));
+                    req.headers.insert(key, HipStr::from(normalized_header_value));
                 }
                 SpecialHeader::Other => {
-                    req.headers.insert(key, LocalHipStr::from(normalized_header_value));
+                    req.headers.insert(key, HipStr::from(normalized_header_value));
                 }
             }
         }

@@ -1219,7 +1219,7 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
                 "PostFile" => {
                     doc_args.push(json!({ "name": arg_name_str, "type": arg_type_str }));
                     quote! {
-                        match req.body_files.get(&potato::utils::refstr::LocalHipStr<'static>::from_str(#arg_query_name)).cloned() {
+                        match req.body_files.get(&potato::hipstr::HipStr::from(#arg_query_name)).cloned() {
                             Some(file) => file,
                             None => return potato::HttpResponse::bad_request(format!("miss arg: {}", #arg_query_name)),
                         }
@@ -1232,11 +1232,11 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
                     quote! {
                         {
                             let __potato_raw = match req.body_pairs
-                                .get(&potato::hipstr::LocalHipStr::from(#arg_query_name))
+                                .get(&potato::hipstr::HipStr::from(#arg_query_name))
                                 .map(|p| p.to_string()) {
                                 Some(val) => val,
                                 None => match req.url_query
-                                    .get(&potato::hipstr::LocalHipStr::from(#arg_query_name))
+                                    .get(&potato::hipstr::HipStr::from(#arg_query_name))
                                     .map(|p| p.as_str().to_string()) {
                                     Some(val) => val,
                                     None => return potato::HttpResponse::bad_request(format!("miss arg: {}", #arg_query_name)),
@@ -1255,10 +1255,10 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
                     );
                     quote! {
                         match req.body_pairs
-                            .get(&potato::hipstr::LocalHipStr::from(#arg_query_name))
+                            .get(&potato::hipstr::HipStr::from(#arg_query_name))
                             .map(|p| p.to_string())
                             .or_else(|| req.url_query
-                                .get(&potato::hipstr::LocalHipStr::from(#arg_query_name))
+                                .get(&potato::hipstr::HipStr::from(#arg_query_name))
                                 .map(|p| p.as_str().to_string()))
                         {
                             Some(val) if !val.is_empty() => {
@@ -1277,11 +1277,11 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
                     );
                     let mut arg_value = quote! {
                         match req.body_pairs
-                            .get(&potato::hipstr::LocalHipStr::from(#arg_query_name))
+                            .get(&potato::hipstr::HipStr::from(#arg_query_name))
                             .map(|p| p.to_string()) {
                             Some(val) => val,
                             None => match req.url_query
-                                .get(&potato::hipstr::LocalHipStr::from(#arg_query_name))
+                                .get(&potato::hipstr::HipStr::from(#arg_query_name))
                                 .map(|p| p.as_str().to_string()) {
                                 Some(val) => val,
                                 None => return potato::HttpResponse::bad_request(format!("miss arg: {}", #arg_query_name)),

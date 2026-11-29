@@ -84,7 +84,7 @@ pub async fn serve_http2_impl(
 
 /// 明文 HTTP/2 入口（h2 prior knowledge，跳过 TLS/ALPN）。
 /// 内网 gRPC 明文 h2c 主流部署形态；请求处理路径与 serve_http2 完全同源。
-pub async fn serve_h2c_impl(
+pub async fn serve_http2_without_encrypt_impl(
     addr: &str,
     pipe_ctx: Arc<PipeContext>,
     reuse_port: bool,
@@ -365,7 +365,7 @@ async fn handle_h2_request(
             .insert(HeaderOrHipStr::from_str("Host"), authority.into());
     }
 
-    // gRPC 拦截点（serve_http2 TLS 与 serve_h2c 共用，唯一一处）：
+    // gRPC 拦截点（serve_http2 TLS 与 serve_http2_without_encrypt 共用，唯一一处）：
     // content-type 是 grpc 家族且方法为 POST 时尝试 gRPC 分发；路径
     // 不在注册表内 → Fallback，原样回落普通 HTTP 管线（共存硬保证）。
     #[cfg(feature = "grpc")]

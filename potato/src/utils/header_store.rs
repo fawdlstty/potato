@@ -11,7 +11,7 @@
 //! 公开方法面（get/add_header/iter 等）保持同名同签名语义。
 
 use crate::utils::refstr::{HeaderItem, HeaderOrHipStr};
-use hipstr::LocalHipStr;
+use hipstr::HipStr;
 use std::borrow::Cow;
 use std::iter::FromIterator;
 
@@ -25,8 +25,8 @@ impl FromIterator<(Cow<'static, str>, Cow<'static, str>)> for ResponseHeaders {
     }
 }
 
-impl FromIterator<(HeaderOrHipStr, LocalHipStr<'static>)> for RequestHeaders {
-    fn from_iter<T: IntoIterator<Item = (HeaderOrHipStr, LocalHipStr<'static>)>>(iter: T) -> Self {
+impl FromIterator<(HeaderOrHipStr, HipStr<'static>)> for RequestHeaders {
+    fn from_iter<T: IntoIterator<Item = (HeaderOrHipStr, HipStr<'static>)>>(iter: T) -> Self {
         let mut ret = Self::default();
         for (k, v) in iter {
             ret.insert(k, v);
@@ -203,10 +203,10 @@ impl ResponseHeaders {
     }
 }
 
-/// 请求头平铺存储（键为 `HeaderOrHipStr`，值为 `LocalHipStr<'static>`）
+/// 请求头平铺存储（键为 `HeaderOrHipStr`，值为 `HipStr<'static>`）
 #[derive(Clone, Debug, Default)]
 pub struct RequestHeaders {
-    entries: Vec<(HeaderOrHipStr, LocalHipStr<'static>)>,
+    entries: Vec<(HeaderOrHipStr, HipStr<'static>)>,
 }
 
 impl RequestHeaders {
@@ -226,8 +226,8 @@ impl RequestHeaders {
     pub fn insert(
         &mut self,
         key: HeaderOrHipStr,
-        value: LocalHipStr<'static>,
-    ) -> Option<LocalHipStr<'static>> {
+        value: HipStr<'static>,
+    ) -> Option<HipStr<'static>> {
         let pos = self.entries.iter().position(|(k, _)| k == &key);
         match pos {
             Some(i) => Some(std::mem::replace(&mut self.entries[i].1, value)),
@@ -239,7 +239,7 @@ impl RequestHeaders {
     }
 
     /// 精确键查找（HeaderItem 判别值比较 / HipStr 内容比较）
-    pub fn get(&self, key: &HeaderOrHipStr) -> Option<&LocalHipStr<'static>> {
+    pub fn get(&self, key: &HeaderOrHipStr) -> Option<&HipStr<'static>> {
         self.entries
             .iter()
             .find(|(k, _)| k == key)
@@ -247,7 +247,7 @@ impl RequestHeaders {
     }
 
     /// 已知标准头快速查找：单次判别值扫描
-    pub fn get_header_item(&self, key: HeaderItem) -> Option<&LocalHipStr<'static>> {
+    pub fn get_header_item(&self, key: HeaderItem) -> Option<&HipStr<'static>> {
         self.entries
             .iter()
             .find(|(k, _)| matches!(k, HeaderOrHipStr::HeaderItem(i) if *i == key))
@@ -255,7 +255,7 @@ impl RequestHeaders {
     }
 
     /// 大小写不敏感字符串查找：已知头先算判别值（单次），再单遍扫描
-    pub fn get_by_str(&self, key: &str) -> Option<&LocalHipStr<'static>> {
+    pub fn get_by_str(&self, key: &str) -> Option<&HipStr<'static>> {
         let known = HeaderItem::try_from_str(key);
         self.entries
             .iter()
@@ -270,16 +270,16 @@ impl RequestHeaders {
         self.get(key).is_some()
     }
 
-    pub fn remove(&mut self, key: &HeaderOrHipStr) -> Option<LocalHipStr<'static>> {
+    pub fn remove(&mut self, key: &HeaderOrHipStr) -> Option<HipStr<'static>> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         Some(self.entries.remove(pos).1)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&HeaderOrHipStr, &LocalHipStr<'static>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&HeaderOrHipStr, &HipStr<'static>)> {
         self.entries.iter().map(|(k, v)| (k, v))
     }
 
-    pub fn retain<F: FnMut(&HeaderOrHipStr, &mut LocalHipStr<'static>) -> bool>(&mut self, mut f: F) {
+    pub fn retain<F: FnMut(&HeaderOrHipStr, &mut HipStr<'static>) -> bool>(&mut self, mut f: F) {
         self.entries.retain_mut(|(k, v)| f(k, v));
     }
 

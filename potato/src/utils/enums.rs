@@ -1,4 +1,4 @@
-use hipstr::LocalHipStr;
+use hipstr::HipStr;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HttpConnection {
@@ -60,7 +60,7 @@ impl HttpConnection {
 pub enum HttpContentType<'a> {
     ApplicationJson,
     ApplicationXWwwFormUrlencoded,
-    MultipartFormData(LocalHipStr<'a>),
+    MultipartFormData(HipStr<'a>),
 }
 
 impl<'a> HttpContentType<'a> {
@@ -84,7 +84,7 @@ impl<'a> HttpContentType<'a> {
                 if boundary.is_empty() {
                     return None;
                 }
-                Some(Self::MultipartFormData(LocalHipStr::from(boundary)))
+                Some(Self::MultipartFormData(HipStr::from(boundary)))
             }
             33 if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") => {
                 Some(Self::ApplicationXWwwFormUrlencoded)
