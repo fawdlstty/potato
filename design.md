@@ -7,7 +7,8 @@
 - `potato/`：框架主体 crate。服务端（HttpServer：HTTP/1.1 keep-alive + 流水线 + writev 合批响应、HTTP/2、HTTP/3）、客户端（get! 等宏）、WebSocket、TLS、OpenAPI、WebDAV、SSH 反向代理、ACME、WebRTC/WebTransport、会话缓存、限流限速等能力，经 feature 开关裁剪（default = std/websocket/openapi/tls，full 全开）。（AI 演绎，依据 Cargo.toml features 与 examples）
 - `potato-macro/`：过程宏 crate，提供 `#[http_get]` 等路由注解宏。（AI 演绎）
 - `examples/`：按编号排列的服务端/客户端示例集。（AI 演绎）
-- `docs/`：VitePress 文档站，发布至 potato.fawdlstty.com。（AI 演绎）
+- `docs/`：VuePress 2 文档站，`npm run docs:build` 构建，发布至 potato.fawdlstty.com。（AI 演绎）
+- `scripts/patch-vuepress-ssr-externals.cjs`：docs 构建链路补丁。@vuepress/bundler-webpack rc.30 的 SSR 打包只外置 `vue`，`@vue/*` 被内联成两份 Vue runtime：`useTemplateRef` 经 external 副本把 navbar 属性定义到内联副本的全局 `EMPTY_OBJ` 哨兵上，首页之后的每页 SSR 丢失 navbar 且每页刷 `Cannot redefine property: navbar`。本补丁把 SSR externals 扩为 `["vue", /^@vue\//]`，经 package.json postinstall 在装依赖后自动重放（上游 rc.33 未修，版本升级需重新确认）。（AI 演绎，修复主人报告的 docs:build 报错）
 - `benchmark/qps_test/`：压测实验台（独立 workspace）。`serve2 <potato|raw> <端口>` 起 potato/raw 双变体（raw 为零解析零分配参考锚；potato 变体支持 `POTATO_PER_CORE=1` 每核拓扑、`POTATO_TEMPLATE=1` 静态模板登记），`serve_{ntex,hyper,axum,actix,may}` 五对手方（potato/raw 18080/18082，对手方 18083~18087），`bench2 [端口] [连接数] [秒数] [depth]` 压测（Content-Length 精确分帧校验；env `BENCH_BIND_IP` 指定连接目标地址，WSL2 mirrored 下 roster 脚本默认走 docker0），`run_bench2.sh <对手方> <depth> [对数]` 微 ABBA 配对采集（结果 /tmp/potato_vs/pairs.csv），`run_ab2.sh` / `run_ab_bin.sh` 新旧二进制 ABBA 对比，`run_strace_d1.sh` syscall 定量，`analyze_pairs.py` 脏对剔除汇总。构建 `cd benchmark/qps_test && cargo build --release`（**plain profile**；实测 LTO=fat 使 potato d8 -10%/d1 -5% 而 actix 无感，属系统性负优化处方，已弃用）；服务端 taskset -c 0-11、客户端 taskset -c 12-19。（AI 演绎）
 - `fuzz/`：cargo-fuzz 模糊测试 crate，覆盖 HTTP/1.1 自研分帧状态机（请求头解析、完整分帧含 chunked body、响应解析）。断言内存安全（ASan）、消耗量不越界、帧边界可复现，并对齐 hyper 的走私防御语义：TE+CL 并存、重复/冲突/非纯数字 CL、重复 TE、非纯 chunked TE、1.1 多 Host 一律拒绝（请求响应两侧同口径）；flush 探测 `buf_holds_complete_request` 与真解析一致性也在断言内。零运行时代价，产物只存在于 fuzz 构建。（用户要求 + AI 演绎，2026-11-25）
 
@@ -78,3 +79,4 @@
 ## 已知事实
 
 - TechEmpower 官方已于 2026-03-24 宣布项目停运（Sunsetting），FrameworkBenchmarks 仓库归档只读，Round 23（2025-03）为最后一轮，官方榜单不再接受新框架与新分值；自托管 TFB 工具链（tfb --verify / --test）仍可用于自测。（AI 演绎，依据官方公告 issue #10932）
+- CI（ubuntu-latest）默认临时端口范围 32768-60999 与集成测试固定端口段重叠时，内核会把该范围端口随机分配给并行测试的出站连接，bind 报 Address already in use；Windows 本地（临时端口 49152 起）测不出，属"本地全过、CI 偶发挂"类问题。故集成测试固定端口一律选 1024-32767 空隙段；`potato/tests/test_port_range_guard.rs` 扫描 tests/*.rs 全部端口字面量强制此约定；server 起动探测超时须 fail-fast 报错（不得静默吞掉 bind 失败）。（AI 演绎，修复 test_path_params CI 偶发失败）

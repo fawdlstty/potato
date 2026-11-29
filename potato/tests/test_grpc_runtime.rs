@@ -88,8 +88,8 @@ fn first_data_payload(body: &[u8]) -> Option<Vec<u8>> {
         .map(|f| f.payload.to_vec())
 }
 
-const H2C_ADDR: &str = "127.0.0.1:35201";
-const H1_ADDR: &str = "127.0.0.1:35202";
+const H2C_ADDR: &str = "127.0.0.1:15601";
+const H1_ADDR: &str = "127.0.0.1:15602";
 
 #[tokio::test]
 async fn grpc_h2c_loopback_unary_stream_status_gzip() {
@@ -168,13 +168,13 @@ async fn grpc_h1_coexistence_and_grpc_web() {
     }
 
     // 普通 HTTP 路由：gRPC 分发不拦截非 grpc content-type 请求
-    let res = potato::get!("http://127.0.0.1:35202/api/grpc_plain").await.expect("plain get");
+    let res = potato::get!("http://127.0.0.1:15602/api/grpc_plain").await.expect("plain get");
     assert_eq!(res.http_code, 200);
 
     // 普通 POST（带点号路径 + 二进制体）：GET 路由不接受 POST，404 即
     // 客户端栈本身可用（不炸协议层）
     let res = potato::post!(
-        "http://127.0.0.1:35202/api/grpc_plain",
+        "http://127.0.0.1:15602/api/grpc_plain",
         b"plain-body".to_vec(),
         Content_Type = "text/plain"
     )
@@ -185,7 +185,7 @@ async fn grpc_h1_coexistence_and_grpc_web() {
     // gRPC-Web 二进制：帧载荷回声
     let body = write_data_frame(b"web echo");
     let mut res = match potato::post!(
-        "http://127.0.0.1:35202/.test.Echo/Unary",
+        "http://127.0.0.1:15602/.test.Echo/Unary",
         body,
         Content_Type = "application/grpc-web+proto"
     )
@@ -201,7 +201,7 @@ async fn grpc_h1_coexistence_and_grpc_web() {
     // gRPC-Web text（base64）：请求与响应体均为 base64 编码帧
     let body = potato::grpc::base64_encode(&write_data_frame(b"text echo")).into_bytes();
     let mut res = potato::post!(
-        "http://127.0.0.1:35202/.test.Echo/Unary",
+        "http://127.0.0.1:15602/.test.Echo/Unary",
         body,
         Content_Type = "application/grpc-web-text+proto"
     )
@@ -216,7 +216,7 @@ async fn grpc_h1_coexistence_and_grpc_web() {
     // JSON codec：content-type +json 后缀 -> dispatch 收到 MessageCodec::Json
     let body = write_data_frame(b"{}");
     let mut res = potato::post!(
-        "http://127.0.0.1:35202/.test.Echo/Unary",
+        "http://127.0.0.1:15602/.test.Echo/Unary",
         body,
         Content_Type = "application/grpc-web+json"
     )

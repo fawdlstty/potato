@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(33000);
+static PORT_COUNTER: AtomicU16 = AtomicU16::new(14000);
 
 fn get_test_port() -> u16 {
     PORT_COUNTER.fetch_add(1, Ordering::Relaxed)

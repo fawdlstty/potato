@@ -11,7 +11,7 @@ use tokio::time::sleep;
 
 // 端口计数器与 get_test_port 不做 http2 门控：默认 features（无 http2）下
 // tls 系测试同样取号，文件级 std+tls 门控已保证引用方存在
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(35500);
+static PORT_COUNTER: AtomicU16 = AtomicU16::new(15400);
 
 fn get_test_port() -> u16 {
     PORT_COUNTER.fetch_add(1, Ordering::Relaxed)

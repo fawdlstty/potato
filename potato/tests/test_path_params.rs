@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::time::sleep;
 
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(34000);
+static PORT_COUNTER: AtomicU16 = AtomicU16::new(15000);
 
 fn get_test_port() -> u16 {
     PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -62,11 +62,17 @@ async fn start_server() -> anyhow::Result<String> {
     };
     // 就绪探测：connect 成功才证明本 server 真在 accept；10 测试并发
     // spawn 时固定 sleep 不够稳（Connection refused 竞速）
+    let mut ready = false;
     for _ in 0..250 {
         if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+            ready = true;
             break;
         }
         sleep(Duration::from_millis(20)).await;
+    }
+    // bind 失败（端口被占等）时 fail-fast 带出根因，避免 Connection refused 掩盖真实错误
+    if !ready {
+        anyhow::bail!("server not ready on {server_addr} within 5s (bind failed or port in use)");
     }
     Ok(server_addr)
 }

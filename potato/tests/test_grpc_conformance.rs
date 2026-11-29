@@ -327,8 +327,8 @@ async fn plain_route() -> potato::HttpResponse {
     potato::HttpResponse::text("plain ok")
 }
 
-const H2C_ADDR: &str = "127.0.0.1:35211";
-const H1_ADDR: &str = "127.0.0.1:35212";
+const H2C_ADDR: &str = "127.0.0.1:15611";
+const H1_ADDR: &str = "127.0.0.1:15612";
 
 async fn wait_port(addr: &str) {
     for _ in 0..100 {
@@ -778,7 +778,7 @@ async fn grpc_conformance_grpc_web_h1() {
     wait_port(H1_ADDR).await;
 
     // 普通路由共存：非 grpc content-type 不被拦截
-    let res = potato::get!("http://127.0.0.1:35212/api/conformance_plain")
+    let res = potato::get!("http://127.0.0.1:15612/api/conformance_plain")
         .await
         .expect("plain get");
     assert_eq!(res.http_code, 200);
@@ -786,7 +786,7 @@ async fn grpc_conformance_grpc_web_h1() {
     // binary：AllScalars 空消息 -> 服务端剥壳回 0 值
     let body = write_data_frame(&encode_scalars(&AllScalars::default()));
     let mut res = potato::post!(
-        "http://127.0.0.1:35212/.conformance.v1.Fields/EchoScalars",
+        "http://127.0.0.1:15612/.conformance.v1.Fields/EchoScalars",
         body,
         Content_Type = "application/grpc-web+proto"
     )
@@ -802,7 +802,7 @@ async fn grpc_conformance_grpc_web_h1() {
     let body = potato::grpc::base64_encode(&write_data_frame(&encode_scalars(&AllScalars::default())))
         .into_bytes();
     let mut res = potato::post!(
-        "http://127.0.0.1:35212/.conformance.v1.Fields/EchoScalars",
+        "http://127.0.0.1:15612/.conformance.v1.Fields/EchoScalars",
         body,
         Content_Type = "application/grpc-web-text+proto"
     )
@@ -820,7 +820,7 @@ async fn grpc_conformance_grpc_web_h1() {
     // +json：请求体为 JSON 对象，响应 canonical JSON
     let body = write_data_frame("{\"f_int32\": 7, \"f_string\": \"j✓\"}".as_bytes());
     let mut res = potato::post!(
-        "http://127.0.0.1:35212/.conformance.v1.Fields/EchoScalars",
+        "http://127.0.0.1:15612/.conformance.v1.Fields/EchoScalars",
         body,
         Content_Type = "application/grpc-web+json"
     )
