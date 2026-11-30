@@ -12,6 +12,7 @@ use pb::conformance::v1::{
     Oneofs, Optionals, Outer, Recursive, ReservedMsg, TopLevelEnum, WellKnowns, ZeroFields,
     nested, outer,
 };
+use potato::grpc::Result;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +42,7 @@ impl Fields for EchoFields {
         f_bool: bool,
         f_string: String,
         f_bytes: Vec<u8>,
-    ) -> Result<AllScalars, potato::grpc::Status> {
+    ) -> Result<AllScalars> {
         Ok(AllScalars {
             f_double: Some(f_double),
             f_float: Some(f_float),
@@ -71,7 +72,7 @@ impl Fields for EchoFields {
         o_bytes: Option<Vec<u8>>,
         o_enum: Option<TopLevelEnum>,
         o_msg: Option<Inner>,
-    ) -> Result<Optionals, potato::grpc::Status> {
+    ) -> Result<Optionals> {
         Ok(Optionals {
             o_int32,
             o_int64,
@@ -94,7 +95,7 @@ impl Fields for EchoFields {
         r_bytes: Vec<Vec<u8>>,
         r_enum: Vec<TopLevelEnum>,
         r_msg: Vec<Inner>,
-    ) -> Result<pb::conformance::v1::Repeateds, potato::grpc::Status> {
+    ) -> Result<pb::conformance::v1::Repeateds> {
         Ok(pb::conformance::v1::Repeateds {
             r_int32,
             r_double,
@@ -119,7 +120,7 @@ impl Fields for EchoFields {
         m_si64_si32: HashMap<i64, i32>,
         m_str_enum: HashMap<String, TopLevelEnum>,
         m_str_msg: HashMap<String, Inner>,
-    ) -> Result<Maps, potato::grpc::Status> {
+    ) -> Result<Maps> {
         Ok(Maps {
             m_str_i32,
             m_str_str,
@@ -138,7 +139,7 @@ impl Fields for EchoFields {
         &self,
         choice: Option<pb::conformance::v1::Choice>,
         before: i32,
-    ) -> Result<Oneofs, potato::grpc::Status> {
+    ) -> Result<Oneofs> {
         Ok(Oneofs {
             before: Some(before),
             choice,
@@ -151,7 +152,7 @@ impl Fields for EchoFields {
         sub: nested::Sub,
         plain: Inner,
         cross_level: outer::Level,
-    ) -> Result<Nested, potato::grpc::Status> {
+    ) -> Result<Nested> {
         Ok(Nested {
             kind: Some(kind),
             sub: Some(sub),
@@ -164,7 +165,7 @@ impl Fields for EchoFields {
         &self,
         mid: Mid,
         direct: outer::Direct,
-    ) -> Result<Deep, potato::grpc::Status> {
+    ) -> Result<Deep> {
         Ok(Deep {
             mid: Some(mid),
             direct: Some(direct),
@@ -175,7 +176,7 @@ impl Fields for EchoFields {
         &self,
         depth: i32,
         child: Recursive,
-    ) -> Result<Recursive, potato::grpc::Status> {
+    ) -> Result<Recursive> {
         Ok(Recursive {
             depth: Some(depth),
             child: Some(Box::new(child)),
@@ -200,7 +201,7 @@ impl Fields for EchoFields {
         w_bool: bool,
         w_string: String,
         w_bytes: Vec<u8>,
-    ) -> Result<WellKnowns, potato::grpc::Status> {
+    ) -> Result<WellKnowns> {
         Ok(WellKnowns {
             ts: Some(ts),
             dur: Some(dur),
@@ -227,7 +228,7 @@ impl Fields for EchoFields {
         ce: ChildEnum,
         reserved: ReservedMsg,
         outer: Outer,
-    ) -> Result<Mixed, potato::grpc::Status> {
+    ) -> Result<Mixed> {
         Ok(Mixed {
             child: Some(child),
             ce: Some(ce),
@@ -236,7 +237,7 @@ impl Fields for EchoFields {
         })
     }
 
-    async fn echo_child(&self, name: String, size: i64) -> Result<ChildMsg, potato::grpc::Status> {
+    async fn echo_child(&self, name: String, size: i64) -> Result<ChildMsg> {
         Ok(ChildMsg {
             name: Some(name),
             size: Some(size),
@@ -247,30 +248,30 @@ impl Fields for EchoFields {
         &self,
         keep: i32,
         kept: String,
-    ) -> Result<ReservedMsg, potato::grpc::Status> {
+    ) -> Result<ReservedMsg> {
         Ok(ReservedMsg {
             keep: Some(keep),
             kept: Some(kept),
         })
     }
 
-    async fn echo_i64(&self, v: i64) -> Result<Option<i64>, potato::grpc::Status> {
+    async fn echo_i64(&self, v: i64) -> Result<Option<i64>> {
         Ok(Some(v))
     }
 
-    async fn echo_str(&self, v: String) -> Result<Option<String>, potato::grpc::Status> {
+    async fn echo_str(&self, v: String) -> Result<Option<String>> {
         Ok(Some(v))
     }
 
-    async fn echo_ts(&self, v: SystemTime) -> Result<SystemTime, potato::grpc::Status> {
+    async fn echo_ts(&self, v: SystemTime) -> Result<SystemTime> {
         Ok(v)
     }
 
-    async fn ping(&self) -> Result<(), potato::grpc::Status> {
+    async fn ping(&self) -> Result<()> {
         Ok(())
     }
 
-    async fn ping_zero(&self) -> Result<ZeroFields, potato::grpc::Status> {
+    async fn ping_zero(&self) -> Result<ZeroFields> {
         Ok(ZeroFields::default())
     }
 
@@ -278,7 +279,7 @@ impl Fields for EchoFields {
         &self,
         value: i32,
         tag: String,
-    ) -> Result<potato::grpc::Streaming<Inner>, potato::grpc::Status> {
+    ) -> Result<potato::grpc::Streaming<Inner>> {
         // 后台泵推送：方法立即返回 rx，避免 send 超过通道缓冲阻塞返回
         let (tx, rx) = potato::grpc::Streaming::channel(4);
         tokio::spawn(async move {
@@ -299,7 +300,7 @@ impl Fields for EchoFields {
         &self,
         count: i32,
         base: TopLevelEnum,
-    ) -> Result<potato::grpc::Streaming<pb::conformance::v1::EnumMsg>, potato::grpc::Status> {
+    ) -> Result<potato::grpc::Streaming<pb::conformance::v1::EnumMsg>> {
         let (tx, rx) = potato::grpc::Streaming::channel(4);
         tokio::spawn(async move {
             for i in 0..count.max(0) {

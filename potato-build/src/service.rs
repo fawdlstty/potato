@@ -1,10 +1,11 @@
 //! 服务 trait 与生成客户端（`XxxClient`）的代码生成。
 //!
 //! trait 形态（Controller 风格，唯一接口）：
-//! - 业务方法：`fn m(&self, args...) -> impl Future<Output = Result<R, Status>> + Send`
+//! - 业务方法：`fn m(&self, args...) -> impl Future<Output = Result<R>> + Send`（`Result` =
+//!   `potato::grpc::Result`，Err 即 Status）
 //!   （实现者可写 async fn；`+ Send` 保证宏包装层可跨任务分发）；
 //! - `__grpc_decode_*`：payload -> 打散参数元组（trait 默认体，生成器展开）；
-//! - `__grpc_finish_*`：`Result<R, Status> -> GrpcResponse`（trait 默认体）。
+//! - `__grpc_finish_*`：`Result<R> -> GrpcResponse`（trait 默认体）。
 //!
 //! 宏生成的包装类型只读方法名与元数即可完成分发，无需感知编解码细节。
 
@@ -105,7 +106,7 @@ fn method_params(g: &Gen, scope: &[String], r: &RpcGen) -> String {
 fn gen_trait_method(g: &Gen, scope: &[String], s: &ServiceGen, r: &RpcGen) -> String {
     let ret = wrapped_resp_ty(g, scope, r);
     format!(
-        "    /// rpc `/{full}/{proto}`{stream}\n    fn {m}(&self{params}) -> impl ::std::future::Future<Output = ::std::result::Result<{ret}, ::potato::grpc::Status>> + Send;\n",
+        "    /// rpc `/{full}/{proto}`{stream}\n    fn {m}(&self{params}) -> impl ::std::future::Future<Output = ::potato::grpc::Result<{ret}>> + Send;\n",
         full = s.full_name,
         proto = r.proto_name,
         stream = if r.server_stream { "（server-streaming）" } else { "" },
@@ -276,12 +277,12 @@ fn stream_item_encode(r: &RpcGen) -> String {
     }
 }
 
-/// `__grpc_finish_*`：Result<R, Status> -> GrpcResponse。
+/// `__grpc_finish_*`：Result<R> -> GrpcResponse。
 fn gen_finish_adapter(g: &Gen, scope: &[String], r: &RpcGen) -> String {
     let mut s = String::new();
     let ret_ty = wrapped_resp_ty(g, scope, r);
     s.push_str(&format!(
-        "    #[doc(hidden)]\n    fn __grpc_finish_{m}(res: ::std::result::Result<{ret_ty}, ::potato::grpc::Status>, codec: ::potato::grpc::MessageCodec) -> ::potato::grpc::GrpcResponse {{\n",
+        "    #[doc(hidden)]\n    fn __grpc_finish_{m}(res: ::potato::grpc::Result<{ret_ty}>, codec: ::potato::grpc::MessageCodec) -> ::potato::grpc::GrpcResponse {{\n",
         m = r.name,
     ));
 
@@ -378,7 +379,7 @@ fn gen_client_method(g: &Gen, scope: &[String], s: &ServiceGen, r: &RpcGen) -> S
     let mut out = String::new();
     let ret = wrapped_resp_ty(g, scope, r);
     out.push_str(&format!(
-        "    fn {m}(&self{params}) -> impl ::std::future::Future<Output = ::std::result::Result<{ret}, ::potato::grpc::Status>> + Send {{\n",
+        "    fn {m}(&self{params}) -> impl ::std::future::Future<Output = ::potato::grpc::Result<{ret}>> + Send {{\n",
         m = r.name,
         params = method_params(g, scope, r),
     ));

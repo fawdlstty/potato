@@ -31,7 +31,7 @@ pub use client::GrpcChannel;
 pub use context::{current_grpc_context, GrpcCtxAccess, GrpcContext, Transport};
 pub use decode_error::DecodeError;
 pub use registry::{BoxGrpcFuture, GrpcDispatch, GrpcResponse, GrpcServiceFlag, MessageCodec};
-pub use status::Status;
+pub use status::{Result, Status};
 pub use streaming::Streaming;
 pub use well_known::{Any, WellKnown, WellKnownMessage};
 
@@ -55,7 +55,7 @@ pub fn base64_decode(data: &str) -> Option<Vec<u8>> {
 
 /// 消息载荷 gzip 解压（`grpc-encoding: gzip` / 帧压缩标志对应）；解压失败
 /// 返回 `Err` 不 panic。公开薄入口：诊断工具与 fuzz 走同一实现。
-pub fn decompress_message(payload: &[u8]) -> Result<Vec<u8>, Status> {
+pub fn decompress_message(payload: &[u8]) -> Result<Vec<u8>> {
     compress::gzip_decompress(payload)
 }
 
@@ -104,7 +104,7 @@ pub fn opt_absent_bool(v: &Option<bool>) -> bool {
 // ===== 生成代码的 canonical proto JSON 数值转码辅助 =====
 
 /// int32 JSON 解码（数字优先，字符串兜底）。
-pub fn json_i32(v: &serde_json::Value) -> Result<i32, String> {
+pub fn json_i32(v: &serde_json::Value) -> std::result::Result<i32, String> {
     if let Some(n) = v.as_i64() {
         return i32::try_from(n).map_err(|_| "int32 out of range".to_string());
     }
@@ -115,7 +115,7 @@ pub fn json_i32(v: &serde_json::Value) -> Result<i32, String> {
 }
 
 /// int64 JSON 解码（canonical 为字符串形态，数字形态兼容）。
-pub fn json_i64(v: &serde_json::Value) -> Result<i64, String> {
+pub fn json_i64(v: &serde_json::Value) -> std::result::Result<i64, String> {
     if let Some(n) = v.as_i64() {
         return Ok(n);
     }
@@ -126,7 +126,7 @@ pub fn json_i64(v: &serde_json::Value) -> Result<i64, String> {
 }
 
 /// uint32 JSON 解码。
-pub fn json_u32(v: &serde_json::Value) -> Result<u32, String> {
+pub fn json_u32(v: &serde_json::Value) -> std::result::Result<u32, String> {
     if let Some(n) = v.as_u64() {
         return u32::try_from(n).map_err(|_| "uint32 out of range".to_string());
     }
@@ -137,7 +137,7 @@ pub fn json_u32(v: &serde_json::Value) -> Result<u32, String> {
 }
 
 /// uint64 JSON 解码（canonical 为字符串形态，数字形态兼容）。
-pub fn json_u64(v: &serde_json::Value) -> Result<u64, String> {
+pub fn json_u64(v: &serde_json::Value) -> std::result::Result<u64, String> {
     if let Some(n) = v.as_u64() {
         return Ok(n);
     }

@@ -52,7 +52,7 @@ Zero-dependency compile-time codegen (no protoc / tonic), coexisting with normal
 ```rust
 #[potato::grpc(MyGreeter)]
 impl Greeter for MyGreeter {
-    async fn say_hello(&self, name: String) -> Result<HelloReply, potato::grpc::Status> {
+    async fn say_hello(&self, name: String) -> potato::grpc::Result<HelloReply> {
         Ok(HelloReply { message: Some(format!("Hello, {name}!")), ..Default::default() })
     }
 }

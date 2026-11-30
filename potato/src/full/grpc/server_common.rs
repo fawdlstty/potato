@@ -4,7 +4,7 @@
 use super::compress::{gzip_decompress, RequestCompression};
 use super::context::GrpcContext;
 use super::registry::{grpc_enabled, lookup_dispatch, GrpcDispatchRef, MessageCodec, GrpcResponse};
-use super::status::Status;
+use super::status::{Result, Status};
 use super::wire;
 use crate::HttpRequest;
 use std::pin::Pin;
@@ -106,7 +106,7 @@ pub(crate) fn extract_request_payload<'a>(
     info: &GrpcRequestInfo,
     request_encoding: RequestCompression,
     base64_decode: impl Fn(&[u8]) -> Option<Vec<u8>>,
-) -> Result<Vec<u8>, Status> {
+) -> Result<Vec<u8>> {
     let frame = frames
         .iter()
         .find(|f| f.flag & wire::FLAG_TRAILERS == 0);
@@ -139,7 +139,7 @@ pub(crate) enum ResponseFlow {
     /// 已编码的单消息（unary 成功）
     Unary(Vec<u8>),
     /// 服务端流
-    Streaming(Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>, Status>> + Send>>),
+    Streaming(Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>>> + Send>>),
     /// 直接错误（无消息）
     Failed(Status),
 }

@@ -6,6 +6,12 @@
 
 use std::fmt;
 
+/// gRPC 调用统一返回类型：`Err` 即 [`Status`]（错误码）。
+///
+/// 生成 trait / 客户端接口与 grpc 模块公开 API 一概用单参数形态
+/// `Result<T>`；非 Status 错误仍写全形 `std::result::Result<T, E>`。
+pub type Result<T> = std::result::Result<T, Status>;
+
 /// gRPC 调用状态：`code` 对齐标准 16 个 gRPC 状态码常量，`message` 为
 /// 人类可读错误描述。
 #[derive(Debug, Clone, PartialEq, Eq)]

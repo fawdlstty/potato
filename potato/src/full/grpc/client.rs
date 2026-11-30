@@ -6,7 +6,7 @@
 //! 两形态；client-streaming/bidi 第三期。
 
 use super::compress::gzip_decompress;
-use super::status::{status_from_http_code, Status};
+use super::status::{status_from_http_code, Result, Status};
 use super::streaming::Streaming;
 use super::wire;
 use crate::client::http2::H2SessionImpl;
@@ -49,7 +49,7 @@ impl ChannelShared {
         )
     }
 
-    async fn connect_session(&self) -> Result<H2SessionImpl, Status> {
+    async fn connect_session(&self) -> Result<H2SessionImpl> {
         let session = if self.tls {
             H2SessionImpl::new(self.host.clone(), self.port).await
         } else {
@@ -62,7 +62,7 @@ impl ChannelShared {
 impl GrpcChannel {
     /// 连接目标：`http://host:port`（h2c）/ `https://host:port`（TLS）。
     /// 连接本身惰性建立，本函数只校验 URL。
-    pub fn connect(url: &str) -> Result<GrpcChannel, Status> {
+    pub fn connect(url: &str) -> Result<GrpcChannel> {
         let uri: http::Uri = url
             .parse()
             .map_err(|_| Status::invalid_argument(format!("invalid grpc url: {url}")))?;
@@ -97,7 +97,7 @@ impl GrpcChannel {
 
     /// 取可用的 h2 sender：优先复用现有会话；失效则重连一次。
     /// sender 被 clone 出锁外再 ready，锁不跨 await。
-    async fn ready_sender(&self) -> Result<h2::client::SendRequest<Bytes>, Status> {
+    async fn ready_sender(&self) -> Result<h2::client::SendRequest<Bytes>> {
         let mut retried = false;
         loop {
             let sender = self.lock_session().as_ref().map(|s| s.sender.clone());
@@ -143,7 +143,7 @@ impl GrpcChannel {
         &self,
         path: &str,
         payload: &[u8],
-    ) -> Result<http::Response<h2::RecvStream>, Status> {
+    ) -> Result<http::Response<h2::RecvStream>> {
         let mut attempt = 0;
         loop {
             let mut sender = self.ready_sender().await?;
@@ -168,7 +168,7 @@ impl GrpcChannel {
     }
 
     /// unary 调用：请求单帧进，取首个响应消息帧，trailers 判定成败。
-    pub async fn invoke_unary(&self, path: &str, payload: Vec<u8>) -> Result<Vec<u8>, Status> {
+    pub async fn invoke_unary(&self, path: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
         let response = self.send(path, &payload).await?;
         finish_unary_response(response).await
     }
@@ -178,7 +178,7 @@ impl GrpcChannel {
         &self,
         path: &str,
         payload: Vec<u8>,
-    ) -> Result<Streaming<Vec<u8>>, Status> {
+    ) -> Result<Streaming<Vec<u8>>> {
         let response = self.send(path, &payload).await?;
         spawn_response_stream(response).await
     }
@@ -212,7 +212,7 @@ impl GrpcChannel {
 /// 读取响应：状态行判定 + 消息帧提取 + trailers 状态判定（unary 收口）。
 async fn finish_unary_response(
     response: http::Response<h2::RecvStream>,
-) -> Result<Vec<u8>, Status> {
+) -> Result<Vec<u8>> {
     if !response.status().is_success() {
         return Err(Status::new(
             status_from_http_code(response.status().as_u16()),
@@ -269,7 +269,7 @@ async fn finish_unary_response(
 /// server-streaming：后台任务泵帧 -> 消息字节流。
 async fn spawn_response_stream(
     response: http::Response<h2::RecvStream>,
-) -> Result<Streaming<Vec<u8>>, Status> {
+) -> Result<Streaming<Vec<u8>>> {
     if !response.status().is_success() {
         return Err(Status::new(
             status_from_http_code(response.status().as_u16()),
@@ -282,7 +282,7 @@ async fn spawn_response_stream(
         }
     }
     // 压缩以帧标志位为准（gRPC 规范 compressed-flag）；响应头 grpc-encoding 仅作协商记录
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Status>>(16);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(16);
     let mut body = response.into_body();
     tokio::spawn(async move {
         let mut buf: Vec<u8> = Vec::new();

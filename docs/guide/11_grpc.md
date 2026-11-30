@@ -66,20 +66,20 @@ pub mod pb {
 
 ```rust
 use pb::demo::v1::{Greeter, HelloReply};
-use potato::grpc::{GrpcCtxAccess, Status, Streaming};
+use potato::grpc::{GrpcCtxAccess, Result, Streaming};
 
 pub struct MyGreeter;
 
 #[potato::grpc(MyGreeter)]
 impl Greeter for MyGreeter {
-    async fn say_hello(&self, name: String) -> Result<HelloReply, Status> {
+    async fn say_hello(&self, name: String) -> Result<HelloReply> {
         let ctx = self.grpc_ctx();          // 客户端地址 / metadata / 超时 / 传输形态
         println!("from {:?} via {:?}", ctx.client_addr(), ctx.transport());
         Ok(HelloReply { message: Some(format!("Hello, {name}!")), ..Default::default() })
     }
 
     // server-streaming：返回 Streaming<T>；推荐后台泵推送，避免 send 阻塞返回
-    async fn lots_of_replies(&self, name: String) -> Result<Streaming<HelloReply>, Status> {
+    async fn lots_of_replies(&self, name: String) -> Result<Streaming<HelloReply>> {
         let (tx, rx) = Streaming::channel(16);
         tokio::spawn(async move {
             for i in 0..5 {
@@ -149,7 +149,7 @@ while let Some(item) = stream.recv().await {
 | well-known 顶层类型 | 原生映射（`Timestamp`→`SystemTime`、Wrapper→裸值 / `Option<T>`、`Empty`→无参） |
 | 零字段消息 | 无参 |
 
-返回值不打散：unary 返回 `Result<消息, Status>`，server-streaming 返回 `Result<Streaming<消息>, Status>`。
+返回值不打散：一概 `potato::grpc::Result<T>`（`Err` 即 Status，T 只写一个类型）——unary 返回 `Result<消息>`，server-streaming 返回 `Result<Streaming<消息>>`。
 
 ## 字段类型支持
 

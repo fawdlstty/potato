@@ -6,7 +6,7 @@
 //! 并做 gRPC 路径与普通 HTTP 路由的启动期冲突检测。
 
 use super::context::GrpcContext;
-use super::status::Status;
+use super::status::{Result, Status};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -28,7 +28,7 @@ pub enum MessageCodec {
 /// 具体消息类型；`MessageCodec` 决定载荷是 proto 二进制还是 JSON。
 pub enum GrpcResponse {
     Message(Vec<u8>),
-    Stream(Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>, Status>> + Send>>),
+    Stream(Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>>> + Send>>),
     Error(Status),
 }
 

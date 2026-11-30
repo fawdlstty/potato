@@ -1,6 +1,6 @@
 // grpc_demo server：serve_http2_without_encrypt + 同端口普通路由共存。
 use pb::demo::v1::{Greeter, HelloReply};
-use potato::grpc::{GrpcCtxAccess, Status, Streaming};
+use potato::grpc::{GrpcCtxAccess, Result, Streaming};
 
 mod pb {
     include!(concat!(env!("OUT_DIR"), "/potato_grpc.rs"));
@@ -13,7 +13,7 @@ pub struct MyGreeter;
 // GrpcDispatch 包装 + inventory 注册。
 #[potato::grpc(MyGreeter)]
 impl Greeter for MyGreeter {
-    async fn say_hello(&self, name: String) -> Result<HelloReply, Status> {
+    async fn say_hello(&self, name: String) -> Result<HelloReply> {
         let ctx = self.grpc_ctx();
         println!(
             "say_hello from {:?} via {:?}",
@@ -27,7 +27,7 @@ impl Greeter for MyGreeter {
     }
 
     // DoubleValue 请求裸传 f64，响应 Option<f64>
-    async fn square(&self, v: f64) -> Result<Option<f64>, Status> {
+    async fn square(&self, v: f64) -> Result<Option<f64>> {
         Ok(Some(v * v))
     }
 
@@ -35,7 +35,7 @@ impl Greeter for MyGreeter {
         &self,
         name: String,
         count: i32,
-    ) -> Result<Streaming<HelloReply>, Status> {
+    ) -> Result<Streaming<HelloReply>> {
         let (tx, rx) = Streaming::channel(16);
         for i in 0..count.max(0) {
             let msg = HelloReply {
@@ -50,7 +50,7 @@ impl Greeter for MyGreeter {
     }
 
     // Empty -> 无参 / 返回 ()
-    async fn ping(&self) -> Result<(), Status> {
+    async fn ping(&self) -> Result<()> {
         Ok(())
     }
 }

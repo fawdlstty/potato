@@ -27,7 +27,7 @@
 
 use pb::demo::v1::{Greeter, HelloReply, StreamReq};
 
-use potato::grpc::{GrpcCtxAccess, Status, Streaming};
+use potato::grpc::{GrpcCtxAccess, Result, Streaming};
 
 /// gRPC 服务实现（长生命周期单例，方法一律 &self）；
 /// 上下文（客户端 IP / metadata / grpc-timeout / 传输形态）经 self.grpc_ctx() 获取。
@@ -40,7 +40,7 @@ pub struct MyGreeter;
 impl Greeter for MyGreeter {
     /// rpc SayHello(HelloRequest) returns (HelloReply)
     /// HelloRequest { string name = 1; } -> 打散为单参数 name: String
-    async fn say_hello(&self, name: String) -> Result<HelloReply, Status> {
+    async fn say_hello(&self, name: String) -> Result<HelloReply> {
         let ctx = self.grpc_ctx();
         let transport = ctx.transport();
         println!("say_hello from {:?} via {transport:?}", ctx.client_addr());
@@ -52,13 +52,13 @@ impl Greeter for MyGreeter {
 
     /// rpc Square(google.protobuf.DoubleValue) returns (google.protobuf.DoubleValue)
     /// Wrapper 请求裸传 f64；响应为 Option<f64>（None = 未设置）
-    async fn square(&self, v: f64) -> Result<Option<f64>, Status> {
+    async fn square(&self, v: f64) -> Result<Option<f64>> {
         Ok(Some(v * v))
     }
 
     /// rpc LotsOfReplies(StreamReq) returns (stream HelloReply)
     /// server-streaming：Streaming::channel 构造响应流
-    async fn lots_of_replies(&self, name: String, count: i32) -> Result<Streaming<HelloReply>, Status> {
+    async fn lots_of_replies(&self, name: String, count: i32) -> Result<Streaming<HelloReply>> {
         let (tx, rx) = Streaming::channel(16);
         for i in 0..count.max(0) {
             let msg = HelloReply {
@@ -74,7 +74,7 @@ impl Greeter for MyGreeter {
 
     /// rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty)
     /// Empty 请求 -> 无参；Empty 响应 -> ()
-    async fn ping(&self) -> Result<(), Status> {
+    async fn ping(&self) -> Result<()> {
         Ok(())
     }
 }

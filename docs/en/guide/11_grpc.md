@@ -66,13 +66,13 @@ Implement the generated trait and register it with `#[potato::grpc(constructor e
 
 ```rust
 use pb::demo::v1::{Greeter, HelloReply};
-use potato::grpc::{GrpcCtxAccess, Status, Streaming};
+use potato::grpc::{GrpcCtxAccess, Result, Streaming};
 
 pub struct MyGreeter;
 
 #[potato::grpc(MyGreeter)]
 impl Greeter for MyGreeter {
-    async fn say_hello(&self, name: String) -> Result<HelloReply, Status> {
+    async fn say_hello(&self, name: String) -> Result<HelloReply> {
         let ctx = self.grpc_ctx();          // client addr / metadata / timeout / transport
         println!("from {:?} via {:?}", ctx.client_addr(), ctx.transport());
         Ok(HelloReply { message: Some(format!("Hello, {name}!")), ..Default::default() })
@@ -80,7 +80,7 @@ impl Greeter for MyGreeter {
 
     // Server-streaming: return Streaming<T>; prefer a background pump so sends
     // cannot block the response from returning
-    async fn lots_of_replies(&self, name: String) -> Result<Streaming<HelloReply>, Status> {
+    async fn lots_of_replies(&self, name: String) -> Result<Streaming<HelloReply>> {
         let (tx, rx) = Streaming::channel(16);
         tokio::spawn(async move {
             for i in 0..5 {
@@ -150,7 +150,7 @@ Top-level request fields are spread one level deep (not recursively). Rust type 
 | Well-known top-level types | Native mapping (`Timestamp`→`SystemTime`, Wrapper→bare value / `Option<T>`, `Empty`→no parameter) |
 | Zero-field message | No parameters |
 
-Return values are never spread: unary returns `Result<Message, Status>`, server-streaming returns `Result<Streaming<Message>, Status>`.
+Return values are never spread: always `potato::grpc::Result<T>` (`Err` is `Status`, one type parameter) — unary returns `Result<Message>`, server-streaming returns `Result<Streaming<Message>>`.
 
 ## Supported Field Types
 

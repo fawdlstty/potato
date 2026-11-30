@@ -4,6 +4,8 @@
 //! 解码后的消息。同时实现 `futures_core::Stream`（生态兼容）与原生
 //! `recv()`（免 futures-util 依赖）。
 
+use super::Result;
+#[cfg(test)]
 use super::Status;
 use futures_core::Stream;
 use std::future::Future;
@@ -28,31 +30,31 @@ pub(crate) fn next_item<S: ?Sized + Stream>(stream: Pin<&mut S>) -> NextItem<'_,
     NextItem { stream }
 }
 
-/// `Stream<Item = Result<T, Status>>` 实现：服务端推送响应流、客户端消费
+/// `Stream<Item = Result<T>>` 实现：服务端推送响应流、客户端消费
 /// 服务端流。`recv()` 提供免 Stream trait 的拉取入口；流结束（对端关闭）
 /// 返回 `None`。
 pub struct Streaming<T> {
-    rx: mpsc::Receiver<Result<T, Status>>,
+    rx: mpsc::Receiver<Result<T>>,
 }
 
 impl<T> Streaming<T> {
     /// 构造一对（发送端, 响应流）。`buffer` 为通道缓冲大小。
-    pub fn channel(buffer: usize) -> (mpsc::Sender<Result<T, Status>>, Streaming<T>) {
+    pub fn channel(buffer: usize) -> (mpsc::Sender<Result<T>>, Streaming<T>) {
         let (tx, rx) = mpsc::channel(buffer.max(1));
         (tx, Streaming { rx })
     }
 
-    pub(crate) fn from_receiver(rx: mpsc::Receiver<Result<T, Status>>) -> Self {
+    pub(crate) fn from_receiver(rx: mpsc::Receiver<Result<T>>) -> Self {
         Streaming { rx }
     }
 
     /// 拉取下一条消息；流结束返回 `None`。
-    pub async fn recv(&mut self) -> Option<Result<T, Status>> {
+    pub async fn recv(&mut self) -> Option<Result<T>> {
         self.rx.recv().await
     }
 
     /// 非阻塞拉取。
-    pub fn try_recv(&mut self) -> Option<Result<T, Status>> {
+    pub fn try_recv(&mut self) -> Option<Result<T>> {
         self.rx.try_recv().ok()
     }
 
@@ -62,7 +64,7 @@ impl<T> Streaming<T> {
     where
         T: Send + 'static,
         U: Send + 'static,
-        F: Fn(T) -> Result<U, Status> + Send + 'static,
+        F: Fn(T) -> Result<U> + Send + 'static,
     {
         let (tx, rx) = mpsc::channel(16);
         let mut inner = self.rx;
@@ -82,7 +84,7 @@ impl<T> Streaming<T> {
 }
 
 impl<T> Stream for Streaming<T> {
-    type Item = Result<T, Status>;
+    type Item = Result<T>;
 
     fn poll_next(
         mut self: Pin<&mut Self>,

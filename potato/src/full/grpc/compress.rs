@@ -1,10 +1,10 @@
 //! grpc 消息载荷压缩（grpc-encoding: gzip）与 base64 辅助。
 
-use super::status::Status;
+use super::status::{Result, Status};
 use std::io::{Read, Write};
 
 /// gzip 压缩（grpc-encoding: gzip）
-pub(crate) fn gzip_compress(data: &[u8]) -> Result<Vec<u8>, Status> {
+pub(crate) fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder
         .write_all(data)
@@ -13,7 +13,7 @@ pub(crate) fn gzip_compress(data: &[u8]) -> Result<Vec<u8>, Status> {
 }
 
 /// gzip 解压（MultiGzDecoder 容忍拼接流）
-pub(crate) fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, Status> {
+pub(crate) fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = flate2::read::MultiGzDecoder::new(data);
     let mut out = Vec::new();
     decoder
