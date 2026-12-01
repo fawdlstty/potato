@@ -2224,6 +2224,12 @@ impl HttpRequest {
             // ≥3KB 备用容量，单次 read 系统调用语义不变。
             let n = stream.read_into_vec(cursor.buf_mut()).await?;
             if n == 0 {
+                // EOF 且游标无未消费残留 = 对端在本请求尚无任何字节时关闭
+                // （keep-alive 空闲正常断连、或连接后未发数据即断），用独立
+                // 错误文案与半截请求截断区分开，调用方据此静默结束连接
+                if cursor.pos() == cursor.len() {
+                    return Err(anyhow::Error::msg("idle connection closed"));
+                }
                 return Err(anyhow::Error::msg("connection closed"));
             }
         };

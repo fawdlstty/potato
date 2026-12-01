@@ -3109,6 +3109,11 @@ impl HttpServer {
                         bench_phases::add(&bench_phases::READ_PARSE_NS, t_read);
                         n
                     }
+                    // 对端在本请求尚无任何字节时正常关闭（keep-alive 空闲
+                    // 断连）：静默结束连接，不记错误日志、不回包
+                    Err(Some(ref err_msg)) if err_msg.contains("idle connection closed") => {
+                        break;
+                    }
                     Err(Some(err_msg)) => {
                         eprintln!("[potato] request parse error: {err_msg}");
                         let mut res = if err_msg.contains("request body too large") {
