@@ -432,14 +432,8 @@ impl Resolver {
                 }
             };
             let output = match self.resolve_ref(package, &rpc.output)? {
-                Sym::Msg(i) => {
-                    if self.messages[i].fields.is_empty() && self.messages[i].oneofs.is_empty() {
-                        // 零字段生成消息：返回类型保留 struct（诚实生成物）
-                        RespKind::Bare(FKind::Msg(i))
-                    } else {
-                        RespKind::Bare(FKind::Msg(i))
-                    }
-                }
+                // 消息（含零字段生成消息）一律保留 struct 返回（诚实生成物）
+                Sym::Msg(i) => RespKind::Bare(FKind::Msg(i)),
                 Sym::Wk(WkKind::Empty) => RespKind::None,
                 Sym::Wk(WkKind::Wrapper(p)) => RespKind::Opt(FKind::Wk(WkKind::Wrapper(p))),
                 Sym::Wk(w) => RespKind::Bare(FKind::Wk(w)),
@@ -614,6 +608,8 @@ pub fn pascal(name: &str) -> String {
 }
 
 /// snake_case（camelCase / SCREAMING_SNAKE / 原生 snake 都收敛）。
+/// 与 potato-macro/src/grpc.rs 的 `to_snake_case` 保持逐字一致的实现
+/// （两 crate 无依赖关系，不共享代码，改动任一侧需同步另一侧）。
 pub fn to_snake_case(name: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = name.chars().collect();

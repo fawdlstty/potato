@@ -146,24 +146,6 @@ impl ResponseHeaders {
         self.find_pos(key).is_some()
     }
 
-    pub fn remove(&mut self, key: &str) -> Option<Cow<'static, str>> {
-        let i = self.find_pos(key)?;
-        let (_, value) = self.entries.remove(i);
-        // 被删位置之后的标准头下标整体左移一位，指向被删位的槽位失效
-        for slot in 0..STD_SLOTS {
-            let bit = 1u16 << slot;
-            if self.std_mask & bit != 0 {
-                let idx = self.std_idx[slot] as usize;
-                if idx == i {
-                    self.std_mask &= !bit;
-                } else if idx > i {
-                    self.std_idx[slot] = (idx - 1) as u16;
-                }
-            }
-        }
-        Some(value)
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = (&Cow<'static, str>, &Cow<'static, str>)> {
         self.entries.iter().map(|(k, v)| (k, v))
     }
@@ -268,11 +250,6 @@ impl RequestHeaders {
 
     pub fn contains_key(&self, key: &HeaderOrHipStr) -> bool {
         self.get(key).is_some()
-    }
-
-    pub fn remove(&mut self, key: &HeaderOrHipStr) -> Option<HipStr<'static>> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        Some(self.entries.remove(pos).1)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&HeaderOrHipStr, &HipStr<'static>)> {

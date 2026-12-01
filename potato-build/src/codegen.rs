@@ -264,7 +264,7 @@ impl<'a> Gen<'a> {
                 self.enum_path(scope, *t)
             ),
             FKind::Msg(t) => format!(
-                "::potato::grpc::wire::put_uvarint(buf, {var}.encoded_len() as u64);\n                    {}::encode_fields({var}, buf);",
+                "::potato::grpc::wire::put_uvarint(buf, {var}.encoded_len() as u64);\n                    {}::encode({var}, buf);",
                 self.msg_path(scope, *t)
             ),
             // XxxValue 包装字段：映射本身即 Option（此处 var 已解包为 &prim），
@@ -537,11 +537,8 @@ impl<'a> Gen<'a> {
         let mut s = String::new();
         s.push_str(&format!("impl {} {{\n", m.name));
 
-        // encode
-        s.push_str(
-            "    /// proto 二进制编码（payload 直写缓冲）\n    pub fn encode(&self, buf: &mut ::std::vec::Vec<u8>) {\n        self.encode_fields(buf);\n    }\n\n",
-        );
-        s.push_str("    pub(crate) fn encode_fields(&self, buf: &mut ::std::vec::Vec<u8>) {\n");
+        // encode（父消息嵌套编码同样调用本方法，不再另设 encode_fields 双名）
+        s.push_str("    /// proto 二进制编码（payload 直写缓冲）\n    pub fn encode(&self, buf: &mut ::std::vec::Vec<u8>) {\n");
         for f in &plain {
             s.push_str(&self.gen_encode_field(scope, f));
         }

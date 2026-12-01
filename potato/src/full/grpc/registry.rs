@@ -12,6 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use tokio::sync::mpsc;
 
 /// 请求/响应消息的编解码形态（由请求 content-type 后缀协商）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +29,9 @@ pub enum MessageCodec {
 /// 具体消息类型；`MessageCodec` 决定载荷是 proto 二进制还是 JSON。
 pub enum GrpcResponse {
     Message(Vec<u8>),
-    Stream(Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>>> + Send>>),
+    /// 服务端流：逐消息载荷通道（tokio 标准 mpsc 接收端），发送端全部
+    /// drop 后传输层收尾写 trailers
+    Stream(mpsc::Receiver<Result<Vec<u8>>>),
     Error(Status),
 }
 
@@ -124,11 +127,6 @@ pub(crate) fn lookup_dispatch(path: &str) -> Option<Arc<dyn GrpcDispatch>> {
     GRPC_SERVICES.get(path).map(|flag| Arc::clone(&**flag.dispatch) as Arc<dyn GrpcDispatch>)
 }
 
-/// 注册的方法路径总数（诊断用）。
-pub fn service_path_count() -> usize {
-    GRPC_SERVICES.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,7 +160,6 @@ mod tests {
     fn registry_collects_inventory_entries() {
         startup_prepare();
         assert!(grpc_enabled());
-        assert!(service_path_count() >= 1);
         let d = lookup_dispatch("/test.pkg.Echo/Echo").expect("echo service registered");
         assert_eq!(d.paths(), &["/test.pkg.Echo/Echo"]);
         assert!(lookup_dispatch("/test.pkg.Echo/Nope").is_none());

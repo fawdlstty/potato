@@ -2,7 +2,7 @@
 //!
 //! 处理WebRTC信令的WebSocket连接和消息路由
 
-use crate::webrtc::server::WebRTCSFU;
+use crate::webrtc::server::{PeerSenders, WebRTCSFU};
 use crate::webrtc::signaling::{
     IceCandidateParams, JoinRoomParams, PublishParams, SignalingMessage, SignalingMethod,
     SignalingParams, SubscribeParams,
@@ -11,7 +11,6 @@ use crate::HttpRequest;
 use crate::Websocket;
 use crate::WsFrame;
 use anyhow::Result;
-use serde_json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,8 +24,8 @@ static NEXT_SIGNALING_CONN_ID: AtomicU64 = AtomicU64::new(1);
 /// WebRTC信令处理器
 pub struct WebRtcSignalingHandler {
     sfu: Arc<WebRTCSFU>,
-    /// 维护peer_id到消息发送通道的映射（用于ICE候选转发）
-    peer_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    /// peer_id到消息发送通道的映射（用于ICE候选转发）
+    peer_senders: PeerSenders,
     /// peer_id -> (connection id, room id)。peer 身份由服务端绑定到建立它的
     /// 信令连接，其它连接不能冒充、踢人或以任意 peer_id 订阅。
     conn_bindings: Arc<Mutex<HashMap<String, (u64, String)>>>,
@@ -35,11 +34,9 @@ pub struct WebRtcSignalingHandler {
 impl WebRtcSignalingHandler {
     /// 创建新的信令处理器
     pub fn new(sfu: Arc<WebRTCSFU>) -> Self {
-        let peer_senders = Arc::new(Mutex::new(HashMap::new()));
-
         Self {
+            peer_senders: sfu.peer_senders(),
             sfu,
-            peer_senders,
             conn_bindings: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -71,32 +68,27 @@ impl WebRtcSignalingHandler {
         ws.send_text(&response.to_string()).await
     }
 
+    /// 将 peer 从房间、归属绑定与消息通道中整体移除
+    ///
+    /// 断连清理与 LeaveRoom 信令共用；remove_peer 会关闭 PeerConnection
+    /// 并清理轨道与 RTP 转发器。
+    async fn detach_peer(&self, peer_id: &str, room_id: &str) {
+        if let Some(room) = self.sfu.get_room(room_id).await {
+            if let Err(e) = room.remove_peer(peer_id).await {
+                eprintln!("从房间移除peer失败: {e}");
+            }
+        }
+        self.conn_bindings.lock().await.remove(peer_id);
+        self.peer_senders.lock().await.remove(peer_id);
+    }
+
     /// 处理WebSocket升级请求
     pub async fn handle_websocket(&self, req: &mut HttpRequest) -> Result<()> {
         // 升级到WebSocket
         let mut ws = req.upgrade_websocket().await?;
 
-        // 修复问题4：在WebSocket连接建立时，将peer_senders注册到SFU
-        // 这样SFU的on_ice_candidate回调就能使用peer_senders发送ICE候选
-        // 注意：只需要注册一次，使用try_write避免重复设置
-        {
-            let peer_senders = self.peer_senders.clone();
-            // 检查是否已经设置过，避免重复设置
-            let sfu_peer_senders = self.sfu.get_peer_senders();
-            let peer_senders_guard = sfu_peer_senders.read().await;
-            if peer_senders_guard.is_none() {
-                drop(peer_senders_guard);
-                // 注册peer_senders到SFU
-                self.sfu.set_peer_senders(peer_senders);
-                println!("Peer senders已注册到SFU");
-            } else {
-                drop(peer_senders_guard);
-                println!("Peer senders已经注册，跳过");
-            }
-        }
-
-        // 处理WebSocket消息。每个连接拿到一个服务端分配的 id，peer_id 的
-        // 注册与操作都校验归属；连接断开时释放全部绑定并清理残留 peer。
+        // 每个连接拿到一个服务端分配的 id，peer_id 的注册与操作都校验归属；
+        // 连接断开时释放全部绑定并清理残留 peer。
         let conn_id = NEXT_SIGNALING_CONN_ID.fetch_add(1, Ordering::Relaxed);
 
         // 启动后台空房间清理（幂等）
@@ -105,7 +97,7 @@ impl WebRtcSignalingHandler {
         let result = self.handle_ws_messages(&mut ws, conn_id).await;
 
         // 连接已断开：移除该连接注册的所有 peer（关闭 PeerConnection、
-        // 广播离开事件），并释放 peer_id 绑定与消息通道。
+        // 释放 peer_id 绑定与消息通道）。
         let owned_peers: Vec<(String, String)> = {
             let mut bindings = self.conn_bindings.lock().await;
             let owned: Vec<(String, String)> = bindings
@@ -117,12 +109,7 @@ impl WebRtcSignalingHandler {
             owned
         };
         for (peer_id, room_id) in owned_peers {
-            if let Some(room) = self.sfu.get_room(&room_id).await {
-                let _ = room.broadcast_peer_left(&peer_id).await;
-                let _ = room.remove_peer(&peer_id).await;
-            }
-            let mut senders = self.peer_senders.lock().await;
-            senders.remove(&peer_id);
+            self.detach_peer(&peer_id, &room_id).await;
         }
 
         result
@@ -134,9 +121,6 @@ impl WebRtcSignalingHandler {
 
         // 创建消息通道，用于接收ICE候选等异步消息
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
-        // 注意：ICE候选的转发依赖于handle_ice_candidate中的实现
-        // 这里我们只需要处理WebSocket消息即可
 
         loop {
             tokio::select! {
@@ -150,10 +134,8 @@ impl WebRtcSignalingHandler {
                                 eprintln!("处理信令消息失败: {e}");
                             }
                         }
-                        WsFrame::Binary(_) => {
-                            // 忽略二进制消息
-                            continue;
-                        }
+                        // 忽略二进制消息
+                        WsFrame::Binary(_) => {}
                     }
                 }
                 // 接收异步发送的消息（如ICE候选转发）
@@ -185,78 +167,39 @@ impl WebRtcSignalingHandler {
 
         let request_id = msg.id;
 
-        match msg.method {
-            SignalingMethod::JoinRoom => {
-                if let SignalingParams::JoinRoom(params) = msg.params {
-                    self.handle_join_room(ws, params, request_id, ws_tx, conn_id)
+        // params 已在反序列化时按 method 分发，这里的二元组匹配必然成对命中
+        match (msg.method, msg.params) {
+            (SignalingMethod::JoinRoom, SignalingParams::JoinRoom(params)) => {
+                self.handle_join_room(ws, params, request_id, ws_tx, conn_id)
+                    .await?;
+            }
+            (SignalingMethod::Publish, SignalingParams::Publish(params)) => {
+                self.handle_publish(ws, params, request_id, conn_id).await?;
+            }
+            (SignalingMethod::Subscribe, SignalingParams::Subscribe(params)) => {
+                self.handle_subscribe(ws, params, request_id, ws_tx, conn_id)
+                    .await?;
+            }
+            (SignalingMethod::IceCandidate, SignalingParams::IceCandidate(params)) => {
+                if !self.peer_belongs_to_conn(&params.peer_id, conn_id).await {
+                    Self::send_error(ws, "peer not registered on this connection", request_id)
                         .await?;
+                    return Ok(());
                 }
+                self.handle_ice_candidate(&params).await?;
             }
-            SignalingMethod::Publish => {
-                if let SignalingParams::Publish(params) = msg.params {
-                    self.handle_publish(ws, params, request_id, conn_id).await?;
-                }
-            }
-            SignalingMethod::Subscribe => {
-                if let SignalingParams::Subscribe(params) = msg.params {
-                    self.handle_subscribe(ws, params, request_id, ws_tx, conn_id)
+            (SignalingMethod::LeaveRoom, SignalingParams::LeaveRoom(params)) => {
+                // 只能移除本连接注册的 peer，防止任意连接踢人
+                if !self.peer_belongs_to_conn(&params.peer_id, conn_id).await {
+                    Self::send_error(ws, "peer not registered on this connection", request_id)
                         .await?;
+                    return Ok(());
                 }
-            }
-            SignalingMethod::IceCandidate => {
-                if let SignalingParams::IceCandidate(params) = msg.params {
-                    if !self.peer_belongs_to_conn(&params.peer_id, conn_id).await {
-                        Self::send_error(ws, "peer not registered on this connection", request_id)
-                            .await?;
-                        return Ok(());
-                    }
-                    self.handle_ice_candidate(&params).await?;
-                }
-            }
-            SignalingMethod::LeaveRoom => {
-                if let SignalingParams::LeaveRoom(params) = msg.params {
-                    // 只能移除本连接注册的 peer，防止任意连接踢人
-                    if !self.peer_belongs_to_conn(&params.peer_id, conn_id).await {
-                        Self::send_error(ws, "peer not registered on this connection", request_id)
-                            .await?;
-                        return Ok(());
-                    }
-                    println!("Peer {} 离开房间 {}", params.peer_id, params.room_id);
-
-                    // 从房间中移除peer（这会关闭PeerConnection并清理资源）
-                    if let Some(room) = self.sfu.get_room(&params.room_id).await {
-                        // 先广播peer离开事件
-                        if let Err(e) = room.broadcast_peer_left(&params.peer_id).await {
-                            eprintln!("广播peer离开事件失败: {e}");
-                        }
-
-                        // 从房间中移除peer
-                        if let Err(e) = room.remove_peer(&params.peer_id).await {
-                            eprintln!("从房间移除peer失败: {e}");
-                        }
-
-                        // 清理RTP转发器
-                        let mut forwarders = room.rtp_forwarders.lock().await;
-                        forwarders.remove(&format!("{}_rtp", params.peer_id));
-                        drop(forwarders);
-
-                        // 清理轨道
-                        let mut tracks = room.tracks.lock().await;
-                        tracks.remove(&params.peer_id);
-                        drop(tracks);
-                    }
-
-                    // 释放绑定并清理peer的消息发送通道
-                    {
-                        let mut bindings = self.conn_bindings.lock().await;
-                        bindings.remove(&params.peer_id);
-                    }
-                    let mut senders = self.peer_senders.lock().await;
-                    senders.remove(&params.peer_id);
-                }
+                println!("Peer {} 离开房间 {}", params.peer_id, params.room_id);
+                self.detach_peer(&params.peer_id, &params.room_id).await;
             }
             _ => {
-                println!("未处理的信令方法: {:?}", msg.method);
+                println!("未处理的信令方法");
             }
         }
 
@@ -342,9 +285,6 @@ impl WebRtcSignalingHandler {
             });
 
             ws.send_text(&response.to_string()).await?;
-
-            // 广播Peer加入事件
-            room.broadcast_peer_joined(&params.peer_id).await?;
         }
 
         Ok(())
@@ -471,7 +411,7 @@ impl WebRtcSignalingHandler {
             params.peer_id, params.room_id
         );
 
-        // 修复问题1：将ICE候选添加到对应的PeerConnection
+        // 将ICE候选添加到对应的PeerConnection
         if let Some(room) = self.sfu.get_room(&params.room_id).await {
             let peers = room.peers.lock().await;
 
@@ -497,26 +437,8 @@ impl WebRtcSignalingHandler {
                     eprintln!("添加ICE候选失败: {e}");
                 }
             }
-
-            drop(peers);
         }
 
         Ok(())
     }
-
-    /// 获取peer_senders的引用（用于SFU注册ICE候选发送器）
-    pub fn get_peer_senders(&self) -> Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> {
-        self.peer_senders.clone()
-    }
-}
-
-/// 创建WebRTC WebSocket处理器的HTTP响应
-/// 这个函数可以在自定义路由中使用
-#[allow(dead_code)]
-pub async fn create_webrtc_websocket_handler(
-    req: &mut HttpRequest,
-    sfu: Arc<WebRTCSFU>,
-) -> Result<()> {
-    let handler = WebRtcSignalingHandler::new(sfu);
-    handler.handle_websocket(req).await
 }

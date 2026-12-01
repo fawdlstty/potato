@@ -1,11 +1,7 @@
-use rand::RngExt;
-use std::sync::LazyLock;
-
 pub trait StringExt {
     fn http_std_case(&self) -> String;
     fn url_encode(&self) -> String;
     fn url_decode(&self) -> String;
-    fn starts_with_ignore_ascii_case(&self, other: &str) -> bool;
 }
 
 impl StringExt for str {
@@ -60,13 +56,6 @@ impl StringExt for str {
         }
         String::from_utf8(ret).unwrap_or("".to_string())
     }
-
-    fn starts_with_ignore_ascii_case(&self, other: &str) -> bool {
-        if self.len() < other.len() {
-            return false;
-        }
-        self[..other.len()].eq_ignore_ascii_case(other)
-    }
 }
 
 impl StringExt for String {
@@ -80,35 +69,6 @@ impl StringExt for String {
 
     fn url_decode(&self) -> String {
         self[..].url_decode()
-    }
-
-    fn starts_with_ignore_ascii_case(&self, other: &str) -> bool {
-        self[..].starts_with_ignore_ascii_case(other)
-    }
-}
-
-pub static ALPHANUM_CHARS: LazyLock<Vec<char>> = LazyLock::new(|| {
-    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        .chars()
-        .collect()
-});
-
-pub struct StringUtil;
-
-impl StringUtil {
-    pub fn rand(num: usize) -> String {
-        let mut rng = rand::rng();
-        std::iter::repeat(())
-            .map(|()| ALPHANUM_CHARS[(rng.random::<u64>() as usize) % ALPHANUM_CHARS.len()])
-            .take(num)
-            .collect()
-    }
-
-    pub fn rand_name(num: usize) -> String {
-        if num == 0 {
-            return "".to_string();
-        }
-        format!("_{}", Self::rand(num - 1))
     }
 }
 

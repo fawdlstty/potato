@@ -118,6 +118,53 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+/// 规范 JSON：9 位小数裁掉尾部零（Timestamp/Duration 共用）
+fn trim_nanos_frac(frac: String) -> String {
+    let mut frac = frac;
+    while frac.ends_with('0') {
+        frac.pop();
+    }
+    frac
+}
+
+/// secs + nanos 两字段子消息形态（Timestamp/Duration 共用）的编码
+fn encode_secs_nanos(buf: &mut Vec<u8>, secs: u64, nanos: u32) {
+    wire::put_tag(buf, 1, wire::WIRE_VARINT);
+    wire::put_uvarint(buf, secs);
+    if nanos != 0 {
+        wire::put_tag(buf, 2, wire::WIRE_VARINT);
+        wire::put_uvarint(buf, nanos as u64);
+    }
+}
+
+fn secs_nanos_len(secs: u64, nanos: u32) -> usize {
+    wire::tag_len(1) + wire::uvarint_len(secs)
+        + if nanos != 0 {
+            wire::tag_len(2) + wire::uvarint_len(nanos as u64)
+        } else {
+            0
+        }
+}
+
+/// secs + nanos 两字段子消息解码（Timestamp/Duration 共用；nanos 进位归一）
+fn decode_secs_nanos(buf: &mut &[u8], depth: u8) -> Result<(i64, u32), DecodeError> {
+    let mut secs: i64 = 0;
+    let mut nanos: u32 = 0;
+    while !buf.is_empty() {
+        let (field, w) = wire::get_tag(buf)?;
+        match (field, w) {
+            (1, wire::WIRE_VARINT) => secs = wire::get_uvarint(buf)? as i64,
+            (2, wire::WIRE_VARINT) => nanos = wire::get_uvarint(buf)? as u32,
+            (_, wt) => wire::skip_field(buf, wt, depth)?,
+        }
+    }
+    if nanos >= 1_000_000_000 {
+        secs += (nanos / 1_000_000_000) as i64;
+        nanos %= 1_000_000_000;
+    }
+    Ok((secs, nanos))
+}
+
 fn format_timestamp(secs: i64, nanos: u32) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
@@ -125,13 +172,8 @@ fn format_timestamp(secs: i64, nanos: u32) -> String {
     let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let mut out = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
     if nanos != 0 {
-        // 规范 JSON：9 位小数裁掉尾部零，全零则无小数段
-        let mut frac = format!("{:09}", nanos);
-        while frac.ends_with('0') {
-            frac.pop();
-        }
         out.push('.');
-        out.push_str(&frac);
+        out.push_str(&trim_nanos_frac(format!("{:09}", nanos)));
     }
     out.push('Z');
     out
@@ -232,39 +274,16 @@ fn parse_timestamp(s: &str) -> Result<SystemTime, String> {
 impl WellKnown for SystemTime {
     fn wb_encode(&self, buf: &mut Vec<u8>) {
         let (secs, nanos) = time_to_epoch(*self);
-        wire::put_tag(buf, 1, wire::WIRE_VARINT);
-        wire::put_uvarint(buf, secs as u64);
-        if nanos != 0 {
-            wire::put_tag(buf, 2, wire::WIRE_VARINT);
-            wire::put_uvarint(buf, nanos as u64);
-        }
+        encode_secs_nanos(buf, secs as u64, nanos);
     }
 
     fn wb_encoded_len(&self) -> usize {
         let (secs, nanos) = time_to_epoch(*self);
-        wire::tag_len(1) + wire::uvarint_len(secs as u64)
-            + if nanos != 0 {
-                wire::tag_len(2) + wire::uvarint_len(nanos as u64)
-            } else {
-                0
-            }
+        secs_nanos_len(secs as u64, nanos)
     }
 
-    fn wb_decode(buf: &mut &[u8], _depth: u8) -> Result<Self, DecodeError> {
-        let mut secs: i64 = 0;
-        let mut nanos: u32 = 0;
-        while !buf.is_empty() {
-            let (field, w) = wire::get_tag(buf)?;
-            match (field, w) {
-                (1, wire::WIRE_VARINT) => secs = wire::get_uvarint(buf)? as i64,
-                (2, wire::WIRE_VARINT) => nanos = wire::get_uvarint(buf)? as u32,
-                (_, wt) => wire::skip_field(buf, wt, _depth)?,
-            }
-        }
-        if nanos >= 1_000_000_000 {
-            secs += (nanos / 1_000_000_000) as i64;
-            nanos %= 1_000_000_000;
-        }
+    fn wb_decode(buf: &mut &[u8], depth: u8) -> Result<Self, DecodeError> {
+        let (secs, nanos) = decode_secs_nanos(buf, depth)?;
         Ok(epoch_to_time(secs, nanos))
     }
 
@@ -291,50 +310,21 @@ fn format_duration(d: Duration) -> String {
     if nanos == 0 {
         format!("{secs}s")
     } else {
-        // 规范 JSON：9 位小数裁掉尾部零
-        let mut frac = format!("{:09}", nanos);
-        while frac.ends_with('0') {
-            frac.pop();
-        }
-        format!("{secs}.{frac}s")
+        format!("{secs}.{}s", trim_nanos_frac(format!("{:09}", nanos)))
     }
 }
 
 impl WellKnown for Duration {
     fn wb_encode(&self, buf: &mut Vec<u8>) {
-        wire::put_tag(buf, 1, wire::WIRE_VARINT);
-        wire::put_uvarint(buf, self.as_secs());
-        if self.subsec_nanos() != 0 {
-            wire::put_tag(buf, 2, wire::WIRE_VARINT);
-            wire::put_uvarint(buf, self.subsec_nanos() as u64);
-        }
+        encode_secs_nanos(buf, self.as_secs(), self.subsec_nanos());
     }
 
     fn wb_encoded_len(&self) -> usize {
-        wire::tag_len(1)
-            + wire::uvarint_len(self.as_secs())
-            + if self.subsec_nanos() != 0 {
-                wire::tag_len(2) + wire::uvarint_len(self.subsec_nanos() as u64)
-            } else {
-                0
-            }
+        secs_nanos_len(self.as_secs(), self.subsec_nanos())
     }
 
-    fn wb_decode(buf: &mut &[u8], _depth: u8) -> Result<Self, DecodeError> {
-        let mut secs: i64 = 0;
-        let mut nanos: u32 = 0;
-        while !buf.is_empty() {
-            let (field, w) = wire::get_tag(buf)?;
-            match (field, w) {
-                (1, wire::WIRE_VARINT) => secs = wire::get_uvarint(buf)? as i64,
-                (2, wire::WIRE_VARINT) => nanos = wire::get_uvarint(buf)? as u32,
-                (_, wt) => wire::skip_field(buf, wt, _depth)?,
-            }
-        }
-        if nanos >= 1_000_000_000 {
-            secs += (nanos / 1_000_000_000) as i64;
-            nanos %= 1_000_000_000;
-        }
+    fn wb_decode(buf: &mut &[u8], depth: u8) -> Result<Self, DecodeError> {
+        let (secs, nanos) = decode_secs_nanos(buf, depth)?;
         if secs < 0 {
             return Err(DecodeError::invalid_well_known(
                 "negative google.protobuf.Duration is not representable as std::time::Duration",
@@ -785,62 +775,6 @@ impl WellKnownMessage for () {
 
 // ===== XxxValue 包装 → Option<T> =====
 
-macro_rules! wk_wrapper_message {
-    ($ty:ty) => {
-        impl WellKnownMessage for Option<$ty> {
-            fn msg_encode(&self, buf: &mut Vec<u8>) {
-                if let Some(v) = self {
-                    wire::put_tag(buf, 1, <$ty as PrimitiveWire>::WIRE_TYPE);
-                    v.prim_encode(buf);
-                }
-            }
-            fn msg_encoded_len(&self) -> usize {
-                match self {
-                    Some(v) => wire::tag_len(1) + v.prim_encoded_len(),
-                    None => 0,
-                }
-            }
-            fn msg_decode(buf: &[u8]) -> Result<Self, DecodeError> {
-                let mut out: Option<$ty> = None;
-                let mut slice = buf;
-                while !slice.is_empty() {
-                    let (field, w) = wire::get_tag(&mut slice)?;
-                    match (field, w) {
-                        (1, wt) if wt == <$ty as PrimitiveWire>::WIRE_TYPE => {
-                            out = Some(<$ty as PrimitiveWire>::prim_decode(&mut slice)?);
-                        }
-                        (_, wt) => wire::skip_field(&mut slice, wt, MAX_RECURSION_DEPTH)?,
-                    }
-                }
-                Ok(out)
-            }
-            fn msg_to_json(&self) -> serde_json::Value {
-                match self {
-                    Some(v) => serde_json::json!(v),
-                    None => serde_json::Value::Null,
-                }
-            }
-            fn msg_from_json(v: &serde_json::Value) -> Result<Self, String> {
-                match v {
-                    serde_json::Value::Null => Ok(None),
-                    other => serde_json::from_value::<$ty>(other.clone())
-                        .map(Some)
-                        .map_err(|e| e.to_string()),
-                }
-            }
-        }
-    };
-}
-
-wk_wrapper_message!(f64);
-wk_wrapper_message!(f32);
-wk_wrapper_message!(i64);
-wk_wrapper_message!(u64);
-wk_wrapper_message!(i32);
-wk_wrapper_message!(u32);
-wk_wrapper_message!(bool);
-wk_wrapper_message!(String);
-
 // XxxValue 包装作为消息字段时：映射本身即 Option<T>（字段层 Option presence，
 // 子消息为单字段 {1: value}），wire/JSON 编解码与独立消息形态同构。
 macro_rules! wk_wrapper_field {
@@ -898,48 +832,20 @@ wk_wrapper_field!(u32);
 wk_wrapper_field!(bool);
 wk_wrapper_field!(String);
 
-// BytesValue 的 JSON 形态是 base64 字符串（规范 bytes 映射），手工实现
-impl WellKnownMessage for Option<Vec<u8>> {
-    fn msg_encode(&self, buf: &mut Vec<u8>) {
-        if let Some(v) = self {
-            wire::put_tag(buf, 1, <Vec<u8> as PrimitiveWire>::WIRE_TYPE);
-            v.prim_encode(buf);
-        }
-    }
-    fn msg_encoded_len(&self) -> usize {
-        match self {
-            Some(v) => wire::tag_len(1) + v.prim_encoded_len(),
-            None => 0,
-        }
-    }
-    fn msg_decode(buf: &[u8]) -> Result<Self, DecodeError> {
-        let mut out: Option<Vec<u8>> = None;
-        let mut slice = buf;
-        while !slice.is_empty() {
-            let (field, w) = wire::get_tag(&mut slice)?;
-            match (field, w) {
-                (1, wire::WIRE_LEN) => out = Some(<Vec<u8> as PrimitiveWire>::prim_decode(&mut slice)?),
-                (_, wt) => wire::skip_field(&mut slice, wt, MAX_RECURSION_DEPTH)?,
-            }
-        }
-        Ok(out)
-    }
-    fn msg_to_json(&self) -> serde_json::Value {
-        match self {
-            Some(v) => serde_json::Value::String(crate::full::grpc::base64_encode(v)),
-            None => serde_json::Value::Null,
-        }
-    }
-    fn msg_from_json(v: &serde_json::Value) -> Result<Self, String> {
-        match v {
-            serde_json::Value::Null => Ok(None),
-            serde_json::Value::String(s) => crate::full::grpc::base64_decode(s)
-                .map(Some)
-                .ok_or_else(|| "invalid base64 in bytes value".to_string()),
-            other => Err(format!("bytes value must be a base64 string, got {other}")),
-        }
-    }
-}
+// 包装类型作为独立消息的编解码经 wk_message_via_wb 桥接到同构的
+// WellKnown 实现（生成体与字段形态完全一致）
+wk_message_via_wb!(Option<f64>);
+wk_message_via_wb!(Option<f32>);
+wk_message_via_wb!(Option<i64>);
+wk_message_via_wb!(Option<u64>);
+wk_message_via_wb!(Option<i32>);
+wk_message_via_wb!(Option<u32>);
+wk_message_via_wb!(Option<bool>);
+wk_message_via_wb!(Option<String>);
+
+// BytesValue 的 JSON 形态是 base64 字符串（规范 bytes 映射）；独立消息
+// 形态经 wk_message_via_wb 桥接到下方同构的字段实现
+wk_message_via_wb!(Option<Vec<u8>>);
 
 // BytesValue 作为消息字段：同构映射（JSON base64 形态与独立消息一致）
 impl WellKnown for Option<Vec<u8>> {

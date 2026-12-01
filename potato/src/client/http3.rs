@@ -61,6 +61,50 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
+/// 由 TLS 配置创建 QUIC endpoint 并绑定默认客户端配置
+fn make_h3_endpoint(tls_config: tokio_rustls::rustls::ClientConfig) -> anyhow::Result<quinn::Endpoint> {
+    let mut endpoint = quinn::Endpoint::client("[::]:0".parse()?)?;
+    let client_config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?,
+    ));
+    endpoint.set_default_client_config(client_config);
+    Ok(endpoint)
+}
+
+/// QUIC 连接（带 10s 超时，加密与无加密路径共用）
+async fn quic_connect(
+    endpoint: &quinn::Endpoint,
+    socket_addr: std::net::SocketAddr,
+    host: &str,
+) -> anyhow::Result<quinn::Connection> {
+    let connecting = endpoint
+        .connect(socket_addr, host)
+        .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
+    let quic_conn = tokio::time::timeout(std::time::Duration::from_secs(10), connecting)
+        .await
+        .map_err(|e| anyhow!("QUIC connection timeout: {e}"))?
+        .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
+    Ok(quic_conn)
+}
+
+/// 初始化 HTTP/3 客户端并启动驱动任务
+async fn init_h3_client(
+    quic_conn: quinn::Connection,
+) -> anyhow::Result<(
+    h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(quic_conn))
+        .await
+        .map_err(|e| anyhow!("HTTP/3 client initialization failed: {e}"))?;
+
+    // 启动驱动任务
+    let driver_handle = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    Ok((send_request, driver_handle))
+}
+
 pub struct H3SessionImpl {
     pub unique_host: (String, u16),
     pub endpoint: quinn::Endpoint,
@@ -72,41 +116,16 @@ pub struct H3SessionImpl {
 impl H3SessionImpl {
     pub async fn new(host: String, port: u16) -> anyhow::Result<Self> {
         // 创建 TLS 配置，ALPN 协议设置为 h3
-        let mut root_cert = tokio_rustls::rustls::RootCertStore::empty();
-        root_cert.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls_config = tokio_rustls::rustls::ClientConfig::builder()
-            .with_root_certificates(root_cert)
-            .with_no_client_auth();
-        tls_config.alpn_protocols = vec![b"h3".to_vec()];
-
-        // 创建 QUIC endpoint
-        let mut endpoint = quinn::Endpoint::client("[::]:0".parse()?)?;
-        let client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?,
-        ));
-        endpoint.set_default_client_config(client_config);
+        let tls_config = super::client_tls_config(vec![b"h3".to_vec()]);
+        let endpoint = make_h3_endpoint(tls_config)?;
 
         // 连接到服务器（域名先做 DNS 解析，quinn 需要 SocketAddr）
         let socket_addr = tokio::net::lookup_host((host.as_str(), port))
             .await?
             .next()
             .ok_or_else(|| anyhow!("DNS resolution returned no address for {host}"))?;
-        // 与无加密路径一致：连接阶段加 10s 超时
-        let connecting = endpoint.connect(socket_addr, &host)?;
-        let quic_conn = tokio::time::timeout(std::time::Duration::from_secs(10), connecting)
-            .await
-            .map_err(|e| anyhow!("QUIC connection timeout: {e}"))?
-            .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
-
-        // 初始化 HTTP/3 客户端
-        let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(quic_conn))
-            .await
-            .map_err(|e| anyhow!("HTTP/3 client initialization failed: {e}"))?;
-
-        // 启动驱动任务
-        let driver_handle = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
+        let quic_conn = quic_connect(&endpoint, socket_addr, &host).await?;
+        let (send_request, driver_handle) = init_h3_client(quic_conn).await?;
 
         Ok(H3SessionImpl {
             unique_host: (host, port),
@@ -124,44 +143,16 @@ impl H3SessionImpl {
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
             .with_no_client_auth();
         tls_config.alpn_protocols = vec![b"h3".to_vec()];
-
-        // 创建 QUIC endpoint
-        let mut endpoint = quinn::Endpoint::client("[::]:0".parse()?)?;
-        let client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?,
-        ));
-        endpoint.set_default_client_config(client_config);
+        let endpoint = make_h3_endpoint(tls_config)?;
 
         // 直接构造地址，避免DNS解析延迟
         // 注意：需要先将localhost解析为127.0.0.1，因为SocketAddr不支持主机名
-        let socket_addr: std::net::SocketAddr = if host == "localhost" {
-            let addr = format!("127.0.0.1:{port}");
-            addr.parse()
-                .map_err(|e| anyhow!("Invalid address {addr}: {e}"))?
-        } else {
-            let addr = format!("{host}:{port}");
-            addr.parse()
-                .map_err(|e| anyhow!("Invalid address {addr}: {e}"))?
-        };
-
-        // 连接到服务器，设置合理的超时
-        let connecting = endpoint
-            .connect(socket_addr, &host)
-            .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
-        let quic_conn = tokio::time::timeout(std::time::Duration::from_secs(10), connecting)
-            .await
-            .map_err(|e| anyhow!("QUIC connection timeout: {e}"))?
-            .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
-
-        // 初始化 HTTP/3 客户端
-        let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(quic_conn))
-            .await
-            .map_err(|e| anyhow!("HTTP/3 client initialization failed: {e}"))?;
-
-        // 启动驱动任务
-        let driver_handle = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
+        let host_addr = if host == "localhost" { "127.0.0.1" } else { host.as_str() };
+        let socket_addr: std::net::SocketAddr = format!("{host_addr}:{port}")
+            .parse()
+            .map_err(|e| anyhow!("Invalid address {host_addr}:{port}: {e}"))?;
+        let quic_conn = quic_connect(&endpoint, socket_addr, &host).await?;
+        let (send_request, driver_handle) = init_h3_client(quic_conn).await?;
 
         Ok(H3SessionImpl {
             unique_host: (host, port),
@@ -177,57 +168,8 @@ pub struct H3Session {
     pub sess_impl: Option<H3SessionImpl>,
 }
 
-macro_rules! define_h3_session_method {
-    ($fn_name:ident, $method:ident) => {
-        pub async fn $fn_name(
-            &mut self,
-            url: &str,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            let (mut req, _) = self.new_request(HttpMethod::$method, url).await?;
-            for arg in args.into_iter() {
-                req.apply_header(arg);
-            }
-            self.do_request(req).await
-        }
-    };
-
-    ($fn_name:ident, $fn_name2:ident, $fn_name3:ident, $method:ident) => {
-        pub async fn $fn_name(
-            &mut self,
-            url: &str,
-            body: Vec<u8>,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            let (mut req, _) = self.new_request(HttpMethod::$method, url).await?;
-            req.body = body.into();
-            for arg in args.into_iter() {
-                req.apply_header(arg);
-            }
-            self.do_request(req).await
-        }
-
-        pub async fn $fn_name2(
-            &mut self,
-            url: &str,
-            body: serde_json::Value,
-            mut args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            args.push(Headers::Content_Type("application/json".into()));
-            self.$fn_name(url, serde_json::to_vec(&body)?, args).await
-        }
-
-        pub async fn $fn_name3(
-            &mut self,
-            url: &str,
-            body: String,
-            mut args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            args.push(Headers::Content_Type("application/json".into()));
-            self.$fn_name(url, body.into_bytes(), args).await
-        }
-    };
-}
+use super::define_session_method;
+use super::{build_response, content_type_is_event_stream, define_client_method, http_method_of};
 
 impl Default for H3Session {
     fn default() -> Self {
@@ -340,18 +282,7 @@ impl H3Session {
             uri_str.parse()?
         };
 
-        let method_str = match req.method {
-            HttpMethod::GET => http::Method::GET,
-            HttpMethod::POST => http::Method::POST,
-            HttpMethod::PUT => http::Method::PUT,
-            HttpMethod::DELETE => http::Method::DELETE,
-            HttpMethod::HEAD => http::Method::HEAD,
-            HttpMethod::OPTIONS => http::Method::OPTIONS,
-            HttpMethod::PATCH => http::Method::PATCH,
-            HttpMethod::CONNECT => http::Method::CONNECT,
-            HttpMethod::TRACE => http::Method::TRACE,
-            _ => http::Method::GET,
-        };
+        let method_str = http_method_of(&req.method);
 
         let mut builder = http::Request::builder().method(method_str).uri(uri);
 
@@ -410,13 +341,7 @@ impl H3Session {
         let is_sse = response_headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map(|(_, value)| {
-                value
-                    .split(';')
-                    .next()
-                    .map(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
-                    .unwrap_or(false)
-            })
+            .map(|(_, value)| content_type_is_event_stream(value))
             .unwrap_or(false);
 
         if is_sse {
@@ -438,14 +363,11 @@ impl H3Session {
                 }
             });
 
-            let mut res = HttpResponse::new();
-            res.http_code = status;
-            for (name, value) in response_headers.iter() {
-                res.headers
-                    .insert(name.clone().into(), value.clone().into());
-            }
-            res.body = HttpResponseBody::Stream(rx);
-            Ok(res)
+            Ok(build_response(
+                status,
+                &response_headers,
+                HttpResponseBody::Stream(rx),
+            ))
         } else {
             // 处理普通响应
             let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
@@ -465,70 +387,34 @@ impl H3Session {
                 }
             }
 
-            let mut res = HttpResponse::new();
-            res.http_code = status;
-            for (name, value) in response_headers.iter() {
-                res.headers
-                    .insert(name.clone().into(), value.clone().into());
-            }
-            res.body = HttpResponseBody::Data(body_data);
-            Ok(res)
+            Ok(build_response(
+                status,
+                &response_headers,
+                HttpResponseBody::Data(body_data),
+            ))
         }
     }
 
-    define_h3_session_method!(get, GET);
-    define_h3_session_method!(post, post_json, post_json_str, POST);
-    define_h3_session_method!(put, put_json, put_json_str, PUT);
-    define_h3_session_method!(delete, DELETE);
-    define_h3_session_method!(head, HEAD);
-    define_h3_session_method!(options, OPTIONS);
-    define_h3_session_method!(patch, PATCH);
-    define_h3_session_method!(connect, CONNECT);
-    define_h3_session_method!(trace, TRACE);
+    define_session_method!(do_request, new_request, get, GET);
+    define_session_method!(do_request, new_request, post, post_json, post_json_str, POST);
+    define_session_method!(do_request, new_request, put, put_json, put_json_str, PUT);
+    define_session_method!(do_request, new_request, delete, DELETE);
+    define_session_method!(do_request, new_request, head, HEAD);
+    define_session_method!(do_request, new_request, options, OPTIONS);
+    define_session_method!(do_request, new_request, patch, PATCH);
+    define_session_method!(do_request, new_request, connect, CONNECT);
+    define_session_method!(do_request, new_request, trace, TRACE);
 }
 
-macro_rules! define_h3_client_method {
-    ($fn_name:ident) => {
-        pub async fn $fn_name(url: &str, args: Vec<Headers>) -> anyhow::Result<HttpResponse> {
-            H3Session::new().$fn_name(url, args).await
-        }
-    };
-    ($fn_name:ident, $fn_name2:ident, $fn_name3:ident) => {
-        pub async fn $fn_name(
-            url: &str,
-            body: Vec<u8>,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            H3Session::new().$fn_name(url, body, args).await
-        }
-
-        pub async fn $fn_name2(
-            url: &str,
-            body: serde_json::Value,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            H3Session::new().$fn_name2(url, body, args).await
-        }
-
-        pub async fn $fn_name3(
-            url: &str,
-            body: String,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            H3Session::new().$fn_name3(url, body, args).await
-        }
-    };
-}
-
-define_h3_client_method!(get);
-define_h3_client_method!(post, post_json, post_json_str);
-define_h3_client_method!(put, put_json, put_json_str);
-define_h3_client_method!(delete);
-define_h3_client_method!(head);
-define_h3_client_method!(options);
-define_h3_client_method!(patch);
-define_h3_client_method!(connect);
-define_h3_client_method!(trace);
+define_client_method!(H3Session, get);
+define_client_method!(H3Session, post, post_json, post_json_str);
+define_client_method!(H3Session, put, put_json, put_json_str);
+define_client_method!(H3Session, delete);
+define_client_method!(H3Session, head);
+define_client_method!(H3Session, options);
+define_client_method!(H3Session, patch);
+define_client_method!(H3Session, connect);
+define_client_method!(H3Session, trace);
 
 /// 实验性 WebTransport 客户端；会话协议尚未完整实现。
 #[cfg(feature = "webtransport")]
@@ -556,22 +442,8 @@ impl WebTransport {
         let port = uri.port_u16().unwrap_or(443);
         let path = uri.path().to_string();
 
-        // 创建 TLS 配置
-        use tokio_rustls::rustls;
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        let mut tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls_config.alpn_protocols = vec![b"h3".to_vec()];
-
-        // 创建 QUIC 端点
-        let mut endpoint = quinn::Endpoint::client("[::]:0".parse()?)?;
-        let client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?,
-        ));
-        endpoint.set_default_client_config(client_config);
+        // 创建 TLS 配置与 QUIC 端点
+        let endpoint = make_h3_endpoint(super::client_tls_config(vec![b"h3".to_vec()]))?;
 
         // 连接到服务器
         let connection = endpoint
@@ -580,15 +452,7 @@ impl WebTransport {
             .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
 
         // 发送 HTTP/3 CONNECT 请求以建立 WebTransport 会话
-        let (mut driver, mut send_request) =
-            h3::client::new(h3_quinn::Connection::new(connection.clone()))
-                .await
-                .map_err(|e| anyhow!("HTTP/3 client initialization failed: {e}"))?;
-
-        // 启动驱动任务
-        let driver_handle = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
+        let (mut send_request, driver_handle) = init_h3_client(connection.clone()).await?;
 
         // 构建 CONNECT 请求
         let req = http::Request::builder()

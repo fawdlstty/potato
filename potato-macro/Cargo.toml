@@ -1,6 +1,6 @@
 [package]
 name = "potato-macro"
-version = "0.4.11"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -15,8 +15,6 @@ default = []
 std = []
 
 [dependencies]
-chrono = "0.4.45"
-inventory = "0.3.24"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 rand = "0.10.2"

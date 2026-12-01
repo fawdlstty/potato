@@ -1,13 +1,9 @@
 #![cfg(feature = "http2")]
 
-use crate::utils::refstr::HeaderOrHipStr;
-use crate::utils::string::StringExt;
-use crate::{HttpMethod, HttpRequest, HttpRequestTargetForm};
+use crate::{HttpMethod, HttpRequest};
 use h2::server as h2_server;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio_rustls::rustls;
-use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
 use super::PipeContext;
@@ -27,7 +23,7 @@ pub async fn serve_http2_impl(
     crate::grpc::startup_prepare();
 
     let addr: SocketAddr = addr.parse()?;
-    let acceptor = tls_acceptor_with_alpn(
+    let acceptor = super::HttpServer::tls_acceptor_with_alpn(
         cert_file,
         key_file,
         Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
@@ -140,18 +136,24 @@ pub async fn serve_http2_without_encrypt_impl(
     }
 }
 
+/// h2 连接级资源限制（与 HTTP/3 server 对齐）：限制单连接并发流数量与
+/// 头表大小，防止单连接放大内存压力。TLS 与 h2c 两入口共用。
+fn h2_server_builder() -> h2_server::Builder {
+    let mut h2_builder = h2_server::Builder::new();
+    h2_builder
+        .max_concurrent_streams(128)
+        .max_header_list_size(16 * 1024)
+        .max_frame_size(16 * 1024);
+    h2_builder
+}
+
 /// 明文 h2 单连接处理：直接 h2 握手（prior knowledge）→ 请求流循环。
 async fn handle_h2c_connection(
     pipe_ctx: Arc<PipeContext>,
     client_addr: SocketAddr,
     stream: tokio::net::TcpStream,
 ) {
-    let mut h2_builder = h2_server::Builder::new();
-    h2_builder
-        .max_concurrent_streams(128)
-        .max_header_list_size(16 * 1024)
-        .max_frame_size(16 * 1024);
-    let mut h2_conn = match h2_builder.handshake(stream).await {
+    let mut h2_conn = match h2_server_builder().handshake(stream).await {
         Ok(conn) => conn,
         Err(_) => return,
     };
@@ -204,15 +206,7 @@ async fn handle_http2_connection(
         return;
     }
 
-    // Explicit resource limits (aligned with the HTTP/3 server):
-    // bound concurrent streams per connection and header list size so
-    // a single connection cannot amplify memory pressure.
-    let mut h2_builder = h2_server::Builder::new();
-    h2_builder
-        .max_concurrent_streams(128)
-        .max_header_list_size(16 * 1024)
-        .max_frame_size(16 * 1024);
-    let mut h2_conn = match h2_builder.handshake(stream).await {
+    let mut h2_conn = match h2_server_builder().handshake(stream).await {
         Ok(conn) => conn,
         Err(_) => return,
     };
@@ -231,84 +225,6 @@ async fn handle_http2_connection(
     }
 }
 
-fn tls_acceptor_with_alpn(
-    cert_file: &str,
-    key_file: &str,
-    alpn: Option<Vec<Vec<u8>>>,
-) -> anyhow::Result<TlsAcceptor> {
-    // 初始化 rustls CryptoProvider（如果尚未初始化）
-    {
-        use rustls::crypto::ring::default_provider;
-        use rustls::crypto::CryptoProvider;
-        let _ = CryptoProvider::install_default(default_provider());
-    }
-
-    let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(key_file)?;
-
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-
-    if let Some(alpn) = alpn {
-        server_config.alpn_protocols = alpn;
-    }
-
-    Ok(TlsAcceptor::from(Arc::new(server_config)))
-}
-
-fn h2_method_to_http_method(method: &http::Method) -> anyhow::Result<HttpMethod> {
-    Ok(match method.as_str() {
-        "GET" => HttpMethod::GET,
-        "PUT" => HttpMethod::PUT,
-        "COPY" => HttpMethod::COPY,
-        "HEAD" => HttpMethod::HEAD,
-        "LOCK" => HttpMethod::LOCK,
-        "MOVE" => HttpMethod::MOVE,
-        "POST" => HttpMethod::POST,
-        "MKCOL" => HttpMethod::MKCOL,
-        "PATCH" => HttpMethod::PATCH,
-        "DELETE" => HttpMethod::DELETE,
-        "UNLOCK" => HttpMethod::UNLOCK,
-        "OPTIONS" => HttpMethod::OPTIONS,
-        "PROPFIND" => HttpMethod::PROPFIND,
-        "PROPPATCH" => HttpMethod::PROPPATCH,
-        "TRACE" => HttpMethod::TRACE,
-        _ => anyhow::bail!("Unsupported HTTP method: {method}"),
-    })
-}
-
-fn is_h2_h3_forbidden_response_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || name.eq_ignore_ascii_case("proxy-connection")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("trailer")
-}
-
-fn is_forbidden_trailer_for_h2_h3(name: &str) -> bool {
-    name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("trailer")
-        || name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("proxy-authenticate")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("www-authenticate")
-}
-
-fn should_suppress_response_body(status: u16, request_method: HttpMethod) -> bool {
-    (100..200).contains(&status)
-        || status == 204
-        || status == 304
-        || request_method == HttpMethod::HEAD
-}
-
 // grpc 拦截点把 req_head/respond 移入 try_handle_h2 后经 Fallback 带回，
 // 参数本身的 mut 在 grpc 形态下不再使用
 #[cfg_attr(feature = "grpc", allow(unused_mut))]
@@ -318,52 +234,24 @@ async fn handle_h2_request(
     pipe_ctx: Arc<PipeContext>,
     client_addr: SocketAddr,
 ) -> anyhow::Result<()> {
-    let mut req = HttpRequest::new();
-    req.method = h2_method_to_http_method(req_head.method())?;
-    req.target_form = HttpRequestTargetForm::Origin;
-    req.version = 20;
-    req.client_addr = Some(client_addr);
-
-    let path_and_query = req_head
-        .uri()
-        .path_and_query()
-        .map(|v| v.as_str())
-        .unwrap_or("/");
-    match path_and_query.split_once('?') {
-        Some((path, query)) => {
-            req.url_path = path.into();
-            req.url_query = query
-                .split('&')
-                .map(|s| s.split_once('=').unwrap_or((s, "")))
-                .map(|(a, b)| (a.url_decode().into(), b.url_decode().into()))
-                .collect();
+    let mut req = match super::build_h2_like_request(
+        super::h2_method_to_http_method(req_head.method())?,
+        req_head.uri(),
+        req_head.headers(),
+        20,
+        client_addr,
+    ) {
+        Ok(req) => req,
+        Err(()) => {
+            // Host 头与 :authority 不一致 → 400
+            let response = http::Response::builder()
+                .status(400)
+                .body(())
+                .map_err(|e| anyhow::anyhow!("Failed to build response: {e}"))?;
+            let _ = respond.send_response(response, true);
+            return Ok(());
         }
-        None => {
-            req.url_path = path_and_query.into();
-        }
-    }
-
-    let authority = req_head.uri().authority().map(|v| v.as_str().to_string());
-    for (key, value) in req_head.headers().iter() {
-        if let Ok(value) = value.to_str() {
-            req.headers
-                .insert(HeaderOrHipStr::from_str(key.as_str()), value.into());
-        }
-    }
-    if let Some(authority) = authority {
-        if let Some(host) = req.get_header("Host") {
-            if !host.eq_ignore_ascii_case(&authority) {
-                let response = http::Response::builder()
-                    .status(400)
-                    .body(())
-                    .map_err(|e| anyhow::anyhow!("Failed to build response: {e}"))?;
-                let _ = respond.send_response(response, true);
-                return Ok(());
-            }
-        }
-        req.headers
-            .insert(HeaderOrHipStr::from_str("Host"), authority.into());
-    }
+    };
 
     // gRPC 拦截点（serve_http2 TLS 与 serve_http2_without_encrypt 共用，唯一一处）：
     // content-type 是 grpc 家族且方法为 POST 时尝试 gRPC 分发；路径
@@ -431,28 +319,18 @@ async fn handle_h2_request(
 
     let res = PipeContext::handle_request(pipe_ctx.as_ref(), &mut req, 0).await;
 
-    let mut response_builder = http::Response::builder().status(res.http_code);
-    for (key, value) in res.headers.iter() {
-        if is_h2_h3_forbidden_response_header(key) {
-            continue;
-        }
-        // 清洗控制字符，与 h1 路径行为一致；非法值不再丢弃整个响应
-        let sanitized = crate::full::sanitize_header_str(value);
-        response_builder = response_builder.header(key.as_ref(), sanitized.as_ref());
-    }
-    for (key, value) in res.multi_headers.iter() {
-        if is_h2_h3_forbidden_response_header(key) {
-            continue;
-        }
-        let sanitized = crate::full::sanitize_header_str(value);
-        response_builder = response_builder.header(key.as_ref(), sanitized.as_ref());
-    }
-    let response = response_builder
-        .body(())
-        .map_err(|e| anyhow::anyhow!("Failed to build response: {e}"))?;
+    let response = super::push_h2_like_response_headers(
+        http::Response::builder().status(res.http_code),
+        &res,
+    )
+    .body(())
+    .map_err(|e| anyhow::anyhow!("Failed to build response: {e}"))?;
 
-    let suppress_body = should_suppress_response_body(res.http_code, req.method);
+    let suppress_body = super::should_suppress_response_body(res.http_code, req.method);
     let eos = suppress_body && res.trailers.is_empty();
+
+    // trailers 先行过滤构建（res.body 部分移动前完成整体借用）
+    let trailers = super::build_h2_like_trailers(&res);
 
     let mut stream = respond.send_response(response, eos)?;
 
@@ -497,17 +375,6 @@ async fn handle_h2_request(
     }
 
     if !res.trailers.is_empty() {
-        let mut trailers = http::HeaderMap::new();
-        for (key, value) in res.trailers.iter() {
-            if is_forbidden_trailer_for_h2_h3(key) {
-                continue;
-            }
-            if let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) {
-                if let Ok(value) = http::HeaderValue::from_str(value) {
-                    trailers.insert(name, value);
-                }
-            }
-        }
         if trailers.is_empty() {
             // 所有 trailer 均被过滤时退化为空数据帧收尾
             stream
@@ -522,4 +389,3 @@ async fn handle_h2_request(
 
     Ok(())
 }
-

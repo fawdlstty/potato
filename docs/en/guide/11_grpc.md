@@ -81,7 +81,7 @@ impl Greeter for MyGreeter {
     // Server-streaming: return Streaming<T>; prefer a background pump so sends
     // cannot block the response from returning
     async fn lots_of_replies(&self, name: String) -> Result<Streaming<HelloReply>> {
-        let (tx, rx) = Streaming::channel(16);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {
             for i in 0..5 {
                 if tx.send(Ok(HelloReply { message: Some(format!("[{i}] hi, {name}")), ..Default::default() })).await.is_err() {

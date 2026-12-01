@@ -18,6 +18,7 @@ use syn::Token;
 use utils::StringExt as _;
 
 /// CORS配置结构体(宏内部使用)
+#[derive(Default)]
 struct CorsAttrConfig {
     origin: Option<String>,
     methods: Option<String>,
@@ -29,31 +30,15 @@ struct CorsAttrConfig {
 
 /// 解析CORS属性
 fn parse_cors_attr(tokens: &proc_macro2::TokenStream) -> CorsAttrConfig {
-    let config = CorsAttrConfig {
-        origin: None,
-        methods: None,
-        headers: None,
-        max_age: None,
-        credentials: false,
-        expose_headers: None,
-    };
-
     if tokens.is_empty() {
-        return config; // 返回最小限制配置(origin="*", headers="*", methods自动计算)
+        return CorsAttrConfig::default(); // 返回最小限制配置(origin="*", headers="*", methods自动计算)
     }
 
     // 解析 key = value 格式
     use syn::parse::Parser;
 
     fn parse_inner(input: syn::parse::ParseStream) -> syn::Result<CorsAttrConfig> {
-        let mut config = CorsAttrConfig {
-            origin: None,
-            methods: None,
-            headers: None,
-            max_age: None,
-            credentials: false,
-            expose_headers: None,
-        };
+        let mut config = CorsAttrConfig::default();
 
         let vars =
             syn::punctuated::Punctuated::<syn::MetaNameValue, Token![,]>::parse_terminated(input)?;
@@ -92,6 +77,75 @@ fn parse_cors_attr(tokens: &proc_macro2::TokenStream) -> CorsAttrConfig {
     }
 }
 
+/// 判定属性是否为指定的 potato 标注（支持 `#[xxx]` 与 `#[potato::xxx]` 两种形式）
+fn is_potato_attr(attr: &syn::Attribute, name: &str) -> bool {
+    if attr.path().is_ident(name) {
+        return true;
+    }
+    let segs: Vec<_> = attr.path().segments.iter().collect();
+    segs.len() == 2 && segs[0].ident == "potato" && segs[1].ident == name
+}
+
+/// 解析路由属性里的路径：支持 `"...path..."` 与 `path = "...path..."` 两种形态
+/// （与既有展开行为一致：多个字面量时取最后一个）。历史上与路径并列书写的
+/// `Send` 标志从未参与展开，此处同样作为裸标识静默跳过。
+fn parse_route_path_attr(attr: proc_macro2::TokenStream) -> String {
+    use syn::parse::Parser;
+    if attr.is_empty() {
+        return String::new();
+    }
+    let parser = |input: syn::parse::ParseStream| -> syn::Result<String> {
+        let mut path = String::new();
+        while !input.is_empty() {
+            if input.peek(syn::Ident) {
+                let ident: Ident = input.parse()?;
+                if ident == "path" {
+                    input.parse::<Token![=]>()?;
+                    path = input.parse::<syn::LitStr>()?.value();
+                }
+            } else if input.peek(syn::LitStr) {
+                path = input.parse::<syn::LitStr>()?.value();
+            } else {
+                return Err(input.error("expected route path string literal"));
+            }
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(path)
+    };
+    parser
+        .parse2(attr)
+        .unwrap_or_else(|e| panic!("invalid route attribute: {e}"))
+}
+
+/// (has_once_cache, has_session_cache) -> (内层签名缓存形参, 调用实参,
+/// wrapper 解包实参)三段片段；preprocess/postprocess 适配器共用的组合派生。
+fn cache_adapter_fragments(
+    has_once_cache: bool,
+    has_session_cache: bool,
+) -> (
+    Vec<proc_macro2::TokenStream>,
+    Vec<proc_macro2::TokenStream>,
+    Vec<proc_macro2::TokenStream>,
+) {
+    let mut sig_params = Vec::new();
+    let mut call_args = Vec::new();
+    let mut unwrap_args = Vec::new();
+    if has_once_cache {
+        sig_params.push(quote! { once_cache: &mut potato::OnceCache });
+        call_args.push(quote! { once_cache });
+        unwrap_args.push(quote! { once_cache.expect("OnceCache required but not provided") });
+    }
+    if has_session_cache {
+        sig_params.push(quote! { session_cache: &mut potato::SessionCache });
+        call_args.push(quote! { session_cache });
+        unwrap_args
+            .push(quote! { session_cache.expect("SessionCache required but not provided") });
+    }
+    (sig_params, call_args, unwrap_args)
+}
+
 static ARG_TYPES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
         "String", "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
@@ -125,13 +179,8 @@ fn parse_path_params(path: &str) -> Vec<String> {
     ret
 }
 
-/// Controller 字段类型
-/// 验证 Controller 结构体字段
-fn validate_controller_struct(
-    item_struct: &syn::ItemStruct,
-) -> (bool, bool, Vec<syn::Ident>, Vec<syn::Ident>) {
-    let mut has_once_cache = false;
-    let mut has_session_cache = false;
+/// 验证 Controller 结构体字段，返回 (OnceCache 字段名列表, SessionCache 字段名列表)
+fn validate_controller_struct(item_struct: &syn::ItemStruct) -> (Vec<syn::Ident>, Vec<syn::Ident>) {
     let mut once_cache_fields = Vec::new();
     let mut session_cache_fields = Vec::new();
 
@@ -145,10 +194,8 @@ fn validate_controller_struct(
 
             // 验证类型必须是 &OnceCache 或 &SessionCache（支持生命周期参数）
             if field_type_str.contains("OnceCache") {
-                has_once_cache = true;
                 once_cache_fields.push(field_ident);
             } else if field_type_str.contains("SessionCache") {
-                has_session_cache = true;
                 session_cache_fields.push(field_ident);
             } else {
                 panic!(
@@ -159,12 +206,7 @@ fn validate_controller_struct(
         }
     }
 
-    (
-        has_once_cache,
-        has_session_cache,
-        once_cache_fields,
-        session_cache_fields,
-    )
+    (once_cache_fields, session_cache_fields)
 }
 
 /// 解析 header 标注的 tokens，返回 (key, value)
@@ -444,122 +486,32 @@ fn preprocess_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     let is_async = root_fn.sig.asyncness.is_some();
     let (ret_type, has_once_cache, has_session_cache) = validate_preprocess_signature(&root_fn);
 
-    // 根据是否需要缓存生成不同的函数签名
-    let wrap_signature = match (has_once_cache, has_session_cache) {
-        (true, true) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-                once_cache: &mut potato::OnceCache,
-                session_cache: &mut potato::SessionCache,
-            ) -> anyhow::Result<Option<potato::HttpResponse>>
-        },
-        (true, false) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-                once_cache: &mut potato::OnceCache,
-            ) -> anyhow::Result<Option<potato::HttpResponse>>
-        },
-        (false, true) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-                session_cache: &mut potato::SessionCache,
-            ) -> anyhow::Result<Option<potato::HttpResponse>>
-        },
-        (false, false) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-            ) -> anyhow::Result<Option<potato::HttpResponse>>
-        },
+    // 缓存形参/实参片段按组合派生（原 4×4 手写分支收敛到公共 helper）
+    let (sig_params, call_args, unwrap_args) =
+        cache_adapter_fragments(has_once_cache, has_session_cache);
+    let wrap_signature = quote! {
+        async fn #wrap_name_inner(
+            req: &mut potato::HttpRequest,
+            #(#sig_params,)*
+        ) -> anyhow::Result<Option<potato::HttpResponse>>
     };
 
     // 根据实际使用情况调用函数
-    let call_body = if is_async {
-        match &ret_type[..] {
-            "Result<Option<HttpResponse>>" => match (has_once_cache, has_session_cache) {
-                (true, true) => {
-                    quote! { #fn_name(req, once_cache, session_cache).await }
-                }
-                (true, false) => quote! { #fn_name(req, once_cache).await },
-                (false, true) => quote! { #fn_name(req, session_cache).await },
-                (false, false) => quote! { #fn_name(req).await },
-            },
-            "Option<HttpResponse>" => match (has_once_cache, has_session_cache) {
-                (true, true) => quote! { Ok(#fn_name(req, once_cache, session_cache).await) },
-                (true, false) => quote! { Ok(#fn_name(req, once_cache).await) },
-                (false, true) => quote! { Ok(#fn_name(req, session_cache).await) },
-                (false, false) => quote! { Ok(#fn_name(req).await) },
-            },
-            "Result<()>" => match (has_once_cache, has_session_cache) {
-                (true, true) => {
-                    quote! { #fn_name(req, once_cache, session_cache).await.map(|_| None) }
-                }
-                (true, false) => quote! { #fn_name(req, once_cache).await.map(|_| None) },
-                (false, true) => quote! { #fn_name(req, session_cache).await.map(|_| None) },
-                (false, false) => quote! { #fn_name(req).await.map(|_| None) },
-            },
-            "()" => match (has_once_cache, has_session_cache) {
-                (true, true) => quote! { #fn_name(req, once_cache, session_cache).await; Ok(None) },
-                (true, false) => quote! { #fn_name(req, once_cache).await; Ok(None) },
-                (false, true) => quote! { #fn_name(req, session_cache).await; Ok(None) },
-                (false, false) => quote! { #fn_name(req).await; Ok(None) },
-            },
-            _ => unreachable!(),
-        }
+    let call = if is_async {
+        quote! { #fn_name(req, #(#call_args,)*).await }
     } else {
-        match &ret_type[..] {
-            "Result<Option<HttpResponse>>" => match (has_once_cache, has_session_cache) {
-                (true, true) => quote! { #fn_name(req, once_cache, session_cache) },
-                (true, false) => quote! { #fn_name(req, once_cache) },
-                (false, true) => quote! { #fn_name(req, session_cache) },
-                (false, false) => quote! { #fn_name(req) },
-            },
-            "Option<HttpResponse>" => match (has_once_cache, has_session_cache) {
-                (true, true) => quote! { Ok(#fn_name(req, once_cache, session_cache)) },
-                (true, false) => quote! { Ok(#fn_name(req, once_cache)) },
-                (false, true) => quote! { Ok(#fn_name(req, session_cache)) },
-                (false, false) => quote! { Ok(#fn_name(req)) },
-            },
-            "Result<()>" => match (has_once_cache, has_session_cache) {
-                (true, true) => quote! { #fn_name(req, once_cache, session_cache).map(|_| None) },
-                (true, false) => quote! { #fn_name(req, once_cache).map(|_| None) },
-                (false, true) => quote! { #fn_name(req, session_cache).map(|_| None) },
-                (false, false) => quote! { #fn_name(req).map(|_| None) },
-            },
-            "()" => match (has_once_cache, has_session_cache) {
-                (true, true) => quote! { #fn_name(req, once_cache, session_cache); Ok(None) },
-                (true, false) => quote! { #fn_name(req, once_cache); Ok(None) },
-                (false, true) => quote! { #fn_name(req, session_cache); Ok(None) },
-                (false, false) => quote! { #fn_name(req); Ok(None) },
-            },
-            _ => unreachable!(),
-        }
+        quote! { #fn_name(req, #(#call_args,)*) }
+    };
+    let call_body = match &ret_type[..] {
+        "Result<Option<HttpResponse>>" => quote! { #call },
+        "Option<HttpResponse>" => quote! { Ok(#call) },
+        "Result<()>" => quote! { #call.map(|_| None) },
+        "()" => quote! { { #call; Ok(None) } },
+        _ => unreachable!(),
     };
 
     // 生成wrapper函数，根据cache需求调用inner函数
-    let wrapper_body = match (has_once_cache, has_session_cache) {
-        (true, true) => quote! {
-            #wrap_name_inner(
-                req,
-                once_cache.expect("OnceCache required but not provided"),
-                session_cache.expect("SessionCache required but not provided"),
-            ).await
-        },
-        (true, false) => quote! {
-            #wrap_name_inner(
-                req,
-                once_cache.expect("OnceCache required but not provided"),
-            ).await
-        },
-        (false, true) => quote! {
-            #wrap_name_inner(
-                req,
-                session_cache.expect("SessionCache required but not provided"),
-            ).await
-        },
-        (false, false) => quote! {
-            #wrap_name_inner(req).await
-        },
-    };
+    let wrapper_body = quote! { #wrap_name_inner(req, #(#unwrap_args,)*).await };
 
     quote! {
         #root_fn
@@ -594,161 +546,31 @@ fn postprocess_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     let is_async = root_fn.sig.asyncness.is_some();
     let (ret_type, has_once_cache, has_session_cache) = validate_postprocess_signature(&root_fn);
 
-    // 根据是否需要缓存生成不同的函数签名
-    let wrap_signature = match (has_once_cache, has_session_cache) {
-        (true, true) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-                res: &mut potato::HttpResponse,
-                once_cache: &mut potato::OnceCache,
-                session_cache: &mut potato::SessionCache,
-            ) -> anyhow::Result<()>
-        },
-        (true, false) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-                res: &mut potato::HttpResponse,
-                once_cache: &mut potato::OnceCache,
-            ) -> anyhow::Result<()>
-        },
-        (false, true) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-                res: &mut potato::HttpResponse,
-                session_cache: &mut potato::SessionCache,
-            ) -> anyhow::Result<()>
-        },
-        (false, false) => quote! {
-            async fn #wrap_name_inner(
-                req: &mut potato::HttpRequest,
-                res: &mut potato::HttpResponse,
-            ) -> anyhow::Result<()>
-        },
+    // 缓存形参/实参片段按组合派生（原 4×2×2 手写分支收敛到公共 helper）
+    let (sig_params, call_args, unwrap_args) =
+        cache_adapter_fragments(has_once_cache, has_session_cache);
+    let wrap_signature = quote! {
+        async fn #wrap_name_inner(
+            req: &mut potato::HttpRequest,
+            res: &mut potato::HttpResponse,
+            #(#sig_params,)*
+        ) -> anyhow::Result<()>
     };
 
     // 根据实际使用情况调用函数
-    let call_body = if is_async {
-        match &ret_type[..] {
-            "Result<()>" => {
-                if has_once_cache && has_session_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache, session_cache).await
-                    }
-                } else if has_once_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache).await
-                    }
-                } else if has_session_cache {
-                    quote! {
-                        #fn_name(req, res, session_cache).await
-                    }
-                } else {
-                    quote! {
-                        #fn_name(req, res).await
-                    }
-                }
-            }
-            "()" => {
-                if has_once_cache && has_session_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache, session_cache).await;
-                        Ok(())
-                    }
-                } else if has_once_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache).await;
-                        Ok(())
-                    }
-                } else if has_session_cache {
-                    quote! {
-                        #fn_name(req, res, session_cache).await;
-                        Ok(())
-                    }
-                } else {
-                    quote! {
-                        #fn_name(req, res).await;
-                        Ok(())
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
+    let call = if is_async {
+        quote! { #fn_name(req, res, #(#call_args,)*).await }
     } else {
-        match &ret_type[..] {
-            "Result<()>" => {
-                if has_once_cache && has_session_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache, session_cache)
-                    }
-                } else if has_once_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache)
-                    }
-                } else if has_session_cache {
-                    quote! {
-                        #fn_name(req, res, session_cache)
-                    }
-                } else {
-                    quote! {
-                        #fn_name(req, res)
-                    }
-                }
-            }
-            "()" => {
-                if has_once_cache && has_session_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache, session_cache);
-                        Ok(())
-                    }
-                } else if has_once_cache {
-                    quote! {
-                        #fn_name(req, res, once_cache);
-                        Ok(())
-                    }
-                } else if has_session_cache {
-                    quote! {
-                        #fn_name(req, res, session_cache);
-                        Ok(())
-                    }
-                } else {
-                    quote! {
-                        #fn_name(req, res);
-                        Ok(())
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
+        quote! { #fn_name(req, res, #(#call_args,)*) }
+    };
+    let call_body = match &ret_type[..] {
+        "Result<()>" => quote! { #call },
+        "()" => quote! { { #call; Ok(()) } },
+        _ => unreachable!(),
     };
 
     // 生成wrapper函数，根据cache需求调用inner函数
-    let wrapper_body = match (has_once_cache, has_session_cache) {
-        (true, true) => quote! {
-            #wrap_name_inner(
-                req,
-                res,
-                once_cache.expect("OnceCache required but not provided"),
-                session_cache.expect("SessionCache required but not provided"),
-            ).await
-        },
-        (true, false) => quote! {
-            #wrap_name_inner(
-                req,
-                res,
-                once_cache.expect("OnceCache required but not provided"),
-            ).await
-        },
-        (false, true) => quote! {
-            #wrap_name_inner(
-                req,
-                res,
-                session_cache.expect("SessionCache required but not provided"),
-            ).await
-        },
-        (false, false) => quote! {
-            #wrap_name_inner(req, res).await
-        },
-    };
+    let wrapper_body = quote! { #wrap_name_inner(req, res, #(#unwrap_args,)*).await };
 
     quote! {
         #root_fn
@@ -777,74 +599,16 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
     let req_name_str = req_name;
     let req_name = Ident::new(req_name, Span::call_site());
 
-    // 解析函数，检查是否有 receiver（&self / &mut self）
-    let root_fn_for_check = syn::parse::<syn::ItemFn>(input.clone());
-    let has_receiver = if let Ok(ref func) = root_fn_for_check {
-        func.sig
-            .inputs
-            .iter()
-            .any(|arg| matches!(arg, syn::FnArg::Receiver(_)))
-    } else {
-        false
-    };
+    // 只解析一次函数；同时检查是否有 receiver（&self / &mut self）
+    let mut root_fn = syn::parse_macro_input!(input as syn::ItemFn);
+    let has_receiver = root_fn
+        .sig
+        .inputs
+        .iter()
+        .any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
 
-    let (route_path, _is_send) = {
-        let mut oroute_path: Option<String> = None;
-        let mut is_send = true; // 默认使用Send
-
-        // 首先尝试解析为逗号分隔的列表：path_str, Send 或 path_str
-        let attr_stream: proc_macro2::TokenStream = attr.into();
-        let tokens: Vec<_> = attr_stream.into_iter().collect();
-        let mut i = 0;
-        while i < tokens.len() {
-            let token = &tokens[i];
-            // 尝试解析为字符串字面量（路径）
-            if let proc_macro2::TokenTree::Literal(lit) = token {
-                let lit_str = lit.to_string();
-                // 移除引号
-                if lit_str.starts_with('"') && lit_str.ends_with('"') {
-                    let path = &lit_str[1..lit_str.len() - 1];
-                    oroute_path = Some(path.to_string());
-                }
-                i += 1;
-            } else if let proc_macro2::TokenTree::Ident(ident) = token {
-                if ident == "Send" {
-                    is_send = true;
-                    i += 1;
-                } else if ident == "path" {
-                    // 处理 path = "/api/path" 格式
-                    if i + 2 < tokens.len() {
-                        if let proc_macro2::TokenTree::Punct(punct) = &tokens[i + 1] {
-                            if punct.as_char() == '=' {
-                                if let proc_macro2::TokenTree::Literal(lit) = &tokens[i + 2] {
-                                    let lit_str = lit.to_string();
-                                    if lit_str.starts_with('"') && lit_str.ends_with('"') {
-                                        let path = &lit_str[1..lit_str.len() - 1];
-                                        oroute_path = Some(path.to_string());
-                                    }
-                                    i += 3;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            } else {
-                i += 1;
-            }
-        }
-
-        // 如果没有找到路径且有 receiver，可能是 controller 方法
-        if oroute_path.is_none() && has_receiver {
-            // 这将在后续代码中处理，先设置为空
-        } else if oroute_path.is_none() {
-            panic!("`path` argument is required for non-controller methods");
-        }
-
-        let route_path = oroute_path.unwrap_or_default();
+    let route_path = {
+        let route_path = parse_route_path_attr(attr.into());
 
         // 如果是 controller 方法，需要处理路径拼接
         let route_path = if has_receiver {
@@ -866,36 +630,18 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         if !route_path.is_empty() && !route_path.starts_with('/') {
             panic!("route path must start with '/'");
         }
-        (route_path, is_send)
+        route_path
     };
 
     // 解析函数上的 #[potato::header(...)] 标注
-    let mut root_fn = syn::parse_macro_input!(input as syn::ItemFn);
     let mut fn_headers: Vec<(String, String)> = Vec::new();
     let mut cors_config: Option<CorsAttrConfig> = None;
     let mut max_concurrency: Option<usize> = None;
     let mut remaining_attrs = Vec::new();
 
     for attr in root_fn.attrs.iter() {
-        // 检查是否是 header 标注（支持 #[header(...)] 和 #[potato::header(...)] 两种形式）
-        let is_header_attr = attr.path().is_ident("header")
-            || (attr.path().segments.len() == 2
-                && attr
-                    .path()
-                    .segments
-                    .iter()
-                    .next()
-                    .map(|s| s.ident.to_string())
-                    == Some("potato".to_string())
-                && attr
-                    .path()
-                    .segments
-                    .iter()
-                    .next_back()
-                    .map(|s| s.ident.to_string())
-                    == Some("header".to_string()));
-
-        if is_header_attr {
+        // header 标注（支持 #[header(...)] 和 #[potato::header(...)] 两种形式）
+        if is_potato_attr(attr, "header") {
             if let syn::Meta::List(meta_list) = &attr.meta {
                 // 解析 header(Cache_Control = "no-store, no-cache, max-age=0") 或 header(Custom("key") = "value")
                 if let Ok((key, value)) = parse_header_attr(&meta_list.tokens) {
@@ -905,60 +651,19 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             continue;
         }
 
-        // 检查是否是 cors 标注
-        let is_cors_attr = attr.path().is_ident("cors")
-            || (attr.path().segments.len() == 2
-                && attr
-                    .path()
-                    .segments
-                    .iter()
-                    .next()
-                    .map(|s| s.ident.to_string())
-                    == Some("potato".to_string())
-                && attr
-                    .path()
-                    .segments
-                    .iter()
-                    .next_back()
-                    .map(|s| s.ident.to_string())
-                    == Some("cors".to_string()));
-
-        if is_cors_attr {
+        // cors 标注
+        if is_potato_attr(attr, "cors") {
             if let syn::Meta::List(meta_list) = &attr.meta {
                 cors_config = Some(parse_cors_attr(&meta_list.tokens));
             } else {
                 // 无参数时使用最小限制配置
-                cors_config = Some(CorsAttrConfig {
-                    origin: None,
-                    methods: None,
-                    headers: None,
-                    max_age: None,
-                    credentials: false,
-                    expose_headers: None,
-                });
+                cors_config = Some(CorsAttrConfig::default());
             }
             continue;
         }
 
-        // 检查是否是 max_concurrency 标注
-        let is_max_concurrency_attr = attr.path().is_ident("max_concurrency")
-            || (attr.path().segments.len() == 2
-                && attr
-                    .path()
-                    .segments
-                    .iter()
-                    .next()
-                    .map(|s| s.ident.to_string())
-                    == Some("potato".to_string())
-                && attr
-                    .path()
-                    .segments
-                    .iter()
-                    .next_back()
-                    .map(|s| s.ident.to_string())
-                    == Some("max_concurrency".to_string()));
-
-        if is_max_concurrency_attr {
+        // max_concurrency 标注
+        if is_potato_attr(attr, "max_concurrency") {
             if let syn::Meta::List(meta_list) = &attr.meta {
                 let tokens = &meta_list.tokens;
                 // 直接解析为数字
@@ -1078,13 +783,6 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
     let fn_name = root_fn.sig.ident.clone();
     let is_async = root_fn.sig.asyncness.is_some();
 
-    // 检测是否有 receiver（&self / &mut self）- controller 方法
-    let has_receiver = root_fn
-        .sig
-        .inputs
-        .iter()
-        .any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
-
     // 生成最终路径（如果是 controller 方法，需要拼接）
     // 注意：由于路由注册需要编译期常量，路径拼接必须在宏展开时完成
     // 但 controller 宏和 http_get 宏是独立展开的，无法直接共享信息
@@ -1135,14 +833,8 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         }
     }
 
-    // 生成 tag 表达式
-    let tag_expr = if has_receiver {
-        // 使用类型名来生成唯一的常量名
-        // 这个将在 impl controller 宏中被替换为实际的常量引用
-        quote! { "" }
-    } else {
-        quote! { "" }
-    };
+    // 生成 tag 表达式（controller 方法的 tag 在 impl controller 宏展开时以类型名指定）
+    let tag_expr = quote! { "" };
 
     let wrap_func_name = random_ident();
     let mut args = vec![];
@@ -1331,73 +1023,38 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         })
         .collect();
 
-    let call_expr = if has_receiver {
-        // Controller 方法：直接调用方法（暂不支持字段注入）
-        // 注意：当前版本不支持 controller 字段，方法应该是静态方法
-        // 如果要支持字段，需要在包装函数中实例化 controller
-        match args.len() {
-            0 => quote! { #fn_name() },
-            1 => {
-                let arg_name = &arg_names[0];
-                let arg = &args[0];
-                let arg_type = &arg_types[0];
-                if arg_type == "& mut HttpRequest" {
-                    quote! { #fn_name(req) }
-                } else {
-                    quote! {{
-                        let #arg_name = #arg;
-                        #fn_name(#arg_name)
-                    }}
-                }
-            }
-            _ => {
-                let let_bindings: Vec<_> = arg_types
-                    .iter()
-                    .zip(arg_names.iter())
-                    .zip(args.iter())
-                    .filter(|((arg_type, _), _)| *arg_type != "& mut HttpRequest")
-                    .map(|((_, arg_name), arg)| quote! { let #arg_name = #arg; })
-                    .collect();
-
+    // 生成调用表达式（controller 方法与普通函数的展开完全一致，方法解析交给
+    // 生成的调用上下文；暂不支持 controller 字段注入）
+    let call_expr = match args.len() {
+        0 => quote! { #fn_name() },
+        1 => {
+            let arg_name = &arg_names[0];
+            let arg = &args[0];
+            let arg_type = &arg_types[0];
+            // 检查是否是 HttpRequest 类型
+            if arg_type == "& mut HttpRequest" {
+                quote! { #fn_name(req) }
+            } else {
                 quote! {{
-                    #(#let_bindings)*
-                    #fn_name(#(#call_args),*)
+                    let #arg_name = #arg;
+                    #fn_name(#arg_name)
                 }}
             }
         }
-    } else {
-        // 普通方法：直接调用函数
-        match args.len() {
-            0 => quote! { #fn_name() },
-            1 => {
-                let arg_name = &arg_names[0];
-                let arg = &args[0];
-                let arg_type = &arg_types[0];
-                // 检查是否是 HttpRequest 类型
-                if arg_type == "& mut HttpRequest" {
-                    quote! { #fn_name(req) }
-                } else {
-                    quote! {{
-                        let #arg_name = #arg;
-                        #fn_name(#arg_name)
-                    }}
-                }
-            }
-            _ => {
-                // 只为非 HttpRequest 类型的参数创建中间变量
-                let let_bindings: Vec<_> = arg_types
-                    .iter()
-                    .zip(arg_names.iter())
-                    .zip(args.iter())
-                    .filter(|((arg_type, _), _)| *arg_type != "& mut HttpRequest")
-                    .map(|((_, arg_name), arg)| quote! { let #arg_name = #arg; })
-                    .collect();
+        _ => {
+            // 只为非 HttpRequest 类型的参数创建中间变量
+            let let_bindings: Vec<_> = arg_types
+                .iter()
+                .zip(arg_names.iter())
+                .zip(args.iter())
+                .filter(|((arg_type, _), _)| *arg_type != "& mut HttpRequest")
+                .map(|((_, arg_name), arg)| quote! { let #arg_name = #arg; })
+                .collect();
 
-                quote! {{
-                    #(#let_bindings)*
-                    #fn_name(#(#call_args),*)
-                }}
-            }
+            quote! {{
+                #(#let_bindings)*
+                #fn_name(#(#call_args),*)
+            }}
         }
     };
     let handler_wrap_func_body = generate_response_handler(call_expr, &ret_type, is_async);
@@ -1533,461 +1190,139 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         None
     };
 
-    let wrap_func_body = if is_async {
-        if max_concurrency.is_some() {
-            let semaphore_name =
-                format_ident!("__POTATO_SEMAPHORE_{}", fn_name.to_string().to_uppercase());
-            quote! {
-                let __potato_permit = #semaphore_name.acquire().await;
-
-                // 获取自定义错误处理器
-                let __potato_error_handler: Option<potato::ErrorHandler> = {
-                    let mut handler = None;
-                    for flag in potato::inventory::iter::<potato::ErrorHandlerFlag> {
-                        handler = Some(flag.handler.clone());
-                        break;
-                    }
-                    handler
-                };
-
-                // 按需创建缓存对象
-                let mut __potato_once_cache: Option<potato::OnceCache> = if #need_once_cache {
-                    Some(potato::OnceCache::new())
-                } else {
-                    None
-                };
-                let mut __potato_session_cache: Option<potato::SessionCache> = if #need_session_cache {
-                    // 从 Authorization header 中提取 Bearer token 并加载 session
-                    if let Some(h) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Authorization")) {
-                        let header_value = h.as_str();
-                        if let Some(token) = header_value.strip_prefix("Bearer ") {
-                            potato::SessionCache::from_token(token).await.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                // 如果 handler 需要 SessionCache 但没有提供 Authorization header，返回 401
-                if #need_session_cache && __potato_session_cache.is_none() {
-                    let mut __potato_resp = potato::HttpResponse::text("Unauthorized: Missing or invalid Authorization header");
-                    __potato_resp.http_code = 401;
-                    return __potato_resp;
-                }
-
-                // 自动解析请求中的Cookie
-                if let Some(ref mut session_cache) = __potato_session_cache {
-                    if let Some(cookie_header) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Cookie")) {
-                        session_cache.parse_request_cookies(cookie_header.as_str());
-                    }
-                }
-
-                let mut __potato_pre_response: Option<potato::HttpResponse> = None;
-                #(
-                    if __potato_pre_response.is_none() {
-                        __potato_pre_response = match #preprocess_adapters(
-                            req,
-                            __potato_once_cache.as_mut(),
-                            __potato_session_cache.as_mut(),
-                        ).await {
-                            Ok(Some(ret)) => Some(ret),
-                            Ok(None) => None,
-                            Err(err) => {
-                                let handler = &__potato_error_handler;
-                                Some(match handler {
-                                    Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                    Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                    None => potato::HttpResponse::error("Internal Server Error"),
-                                })
-                            }
-                        };
-                    }
-                )*
-
-                let mut __potato_response = match __potato_pre_response {
-                    Some(ret) => ret,
-                    None => match #handler_wrap_func_body {
-                        Ok(resp) => resp,
-                        Err(err) => {
-                            let handler = &__potato_error_handler;
-                            match handler {
-                                Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                None => potato::HttpResponse::error("Internal Server Error"),
-                            }
-                        }
-                    },
-                };
-
-                #(
-                    if let Err(err) = #postprocess_adapters(
-                        req,
-                        &mut __potato_response,
-                        __potato_once_cache.as_mut(),
-                        __potato_session_cache.as_mut(),
-                    ).await {
-                        drop(__potato_permit);
-                        let handler = &__potato_error_handler;
-                        return match handler {
-                            Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                            Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                            None => potato::HttpResponse::error("Internal Server Error"),
-                        };
-                    }
-                )*
-
-                #add_headers_code
-                #cors_headers_code
-
-                // 自动应用SessionCache中的cookies到响应
-                if let Some(ref session_cache) = __potato_session_cache {
-                    session_cache.apply_cookies(&mut __potato_response);
-                }
-
-                drop(__potato_permit);
-                __potato_response
-            }
-        } else {
-            quote! {
-                // 获取自定义错误处理器
-                let __potato_error_handler: Option<potato::ErrorHandler> = {
-                    let mut handler = None;
-                    for flag in potato::inventory::iter::<potato::ErrorHandlerFlag> {
-                        handler = Some(flag.handler.clone());
-                        break;
-                    }
-                    handler
-                };
-
-                // 按需创建缓存对象
-                let mut __potato_once_cache: Option<potato::OnceCache> = if #need_once_cache {
-                    Some(potato::OnceCache::new())
-                } else {
-                    None
-                };
-                let mut __potato_session_cache: Option<potato::SessionCache> = if #need_session_cache {
-                    // 从 Authorization header 中提取 Bearer token 并加载 session
-                    if let Some(h) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Authorization")) {
-                        let header_value = h.as_str();
-                        if let Some(token) = header_value.strip_prefix("Bearer ") {
-                            potato::SessionCache::from_token(token).await.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                // 如果 handler 需要 SessionCache 但没有提供 Authorization header，返回 401
-                if #need_session_cache && __potato_session_cache.is_none() {
-                    let mut __potato_resp = potato::HttpResponse::text("Unauthorized: Missing or invalid Authorization header");
-                    __potato_resp.http_code = 401;
-                    return __potato_resp;
-                }
-
-                // 自动解析请求中的Cookie
-                if let Some(ref mut session_cache) = __potato_session_cache {
-                    if let Some(cookie_header) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Cookie")) {
-                        session_cache.parse_request_cookies(cookie_header.as_str());
-                    }
-                }
-
-                let mut __potato_pre_response: Option<potato::HttpResponse> = None;
-                #(
-                    if __potato_pre_response.is_none() {
-                        __potato_pre_response = match #preprocess_adapters(
-                            req,
-                            __potato_once_cache.as_mut(),
-                            __potato_session_cache.as_mut(),
-                        ).await {
-                            Ok(Some(ret)) => Some(ret),
-                            Ok(None) => None,
-                            Err(err) => {
-                                let handler = &__potato_error_handler;
-                                Some(match handler {
-                                    Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                    Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                    None => potato::HttpResponse::error("Internal Server Error"),
-                                })
-                            }
-                        };
-                    }
-                )*
-
-                let mut __potato_response = match __potato_pre_response {
-                    Some(ret) => ret,
-                    None => match #handler_wrap_func_body {
-                        Ok(resp) => resp,
-                        Err(err) => {
-                            let handler = &__potato_error_handler;
-                            match handler {
-                                Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                None => potato::HttpResponse::error("Internal Server Error"),
-                            }
-                        }
-                    },
-                };
-
-                #(
-                    if let Err(err) = #postprocess_adapters(
-                        req,
-                        &mut __potato_response,
-                        __potato_once_cache.as_mut(),
-                        __potato_session_cache.as_mut(),
-                    ).await {
-                        let handler = &__potato_error_handler;
-                        return match handler {
-                            Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                            Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                            None => potato::HttpResponse::error("Internal Server Error"),
-                        };
-                    }
-                )*
-
-                #add_headers_code
-                #cors_headers_code
-
-                __potato_response
-            }
-        }
+    // 统一生成包装函数体（原 async/sync × 有无信号量 四路手写分支收敛）：
+    // 分支间差异仅在信号量 permit 的获取/释放两处——此前 async 且无
+    // max_concurrency 分支漏掉了结尾的 apply_cookies（SessionCache 的
+    // Set-Cookie 不会写入响应），本统一版本顺带修复该走样。
+    let (permit_acquire, permit_drop_err, permit_drop_end) = if max_concurrency.is_some() {
+        let semaphore_name =
+            format_ident!("__POTATO_SEMAPHORE_{}", fn_name.to_string().to_uppercase());
+        (
+            quote! { let __potato_permit = #semaphore_name.acquire().await; },
+            quote! { drop(__potato_permit); },
+            quote! { drop(__potato_permit); },
+        )
     } else {
-        if max_concurrency.is_some() {
-            let semaphore_name =
-                format_ident!("__POTATO_SEMAPHORE_{}", fn_name.to_string().to_uppercase());
-            quote! {
-                let __potato_permit = #semaphore_name.acquire().await;
+        (quote! {}, quote! {}, quote! {})
+    };
 
-                // 获取自定义错误处理器
-                let __potato_error_handler: Option<potato::ErrorHandler> = {
-                    let mut handler = None;
-                    for flag in potato::inventory::iter::<potato::ErrorHandlerFlag> {
-                        handler = Some(flag.handler.clone());
-                        break;
-                    }
-                    handler
-                };
+    let wrap_func_body = quote! {
+        #permit_acquire
 
-                // 按需创建缓存对象
-                let mut __potato_once_cache: Option<potato::OnceCache> = if #need_once_cache {
-                    Some(potato::OnceCache::new())
+        // 自定义错误处理器：进程内唯一，经 LazyLock 首次访问时从 inventory
+        // 收集一次（原实现每次请求都遍历 inventory 并克隆）
+        static __POTATO_ERROR_HANDLER: std::sync::LazyLock<Option<potato::ErrorHandler>> =
+            std::sync::LazyLock::new(|| {
+                let mut handler = None;
+                for flag in potato::inventory::iter::<potato::ErrorHandlerFlag> {
+                    handler = Some(flag.handler.clone());
+                    break;
+                }
+                handler
+            });
+        let __potato_error_handler: Option<potato::ErrorHandler> =
+            __POTATO_ERROR_HANDLER.clone();
+
+        // 按需创建缓存对象
+        let mut __potato_once_cache: Option<potato::OnceCache> = if #need_once_cache {
+            Some(potato::OnceCache::new())
+        } else {
+            None
+        };
+        let mut __potato_session_cache: Option<potato::SessionCache> = if #need_session_cache {
+            // 从 Authorization header 中提取 Bearer token 并加载 session
+            if let Some(h) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Authorization")) {
+                let header_value = h.as_str();
+                if let Some(token) = header_value.strip_prefix("Bearer ") {
+                    potato::SessionCache::from_token(token).await.ok()
                 } else {
                     None
-                };
-                let mut __potato_session_cache: Option<potato::SessionCache> = if #need_session_cache {
-                    // 从 Authorization header 中提取 Bearer token 并加载 session
-                    if let Some(h) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Authorization")) {
-                        let header_value = h.as_str();
-                        if let Some(token) = header_value.strip_prefix("Bearer ") {
-                            potato::SessionCache::from_token(token).await.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                // 如果 handler 需要 SessionCache 但没有提供 Authorization header，返回 401
-                if #need_session_cache && __potato_session_cache.is_none() {
-                    let mut __potato_resp = potato::HttpResponse::text("Unauthorized: Missing or invalid Authorization header");
-                    __potato_resp.http_code = 401;
-                    return __potato_resp;
                 }
-
-                // 自动解析请求中的Cookie
-                if let Some(ref mut session_cache) = __potato_session_cache {
-                    if let Some(cookie_header) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Cookie")) {
-                        session_cache.parse_request_cookies(cookie_header.as_str());
-                    }
-                }
-
-                let mut __potato_pre_response: Option<potato::HttpResponse> = None;
-                #(
-                    if __potato_pre_response.is_none() {
-                        __potato_pre_response = match #preprocess_adapters(
-                            req,
-                            __potato_once_cache.as_mut(),
-                            __potato_session_cache.as_mut(),
-                        ).await {
-                            Ok(Some(ret)) => Some(ret),
-                            Ok(None) => None,
-                            Err(err) => {
-                                let handler = &__potato_error_handler;
-                                Some(match handler {
-                                    Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                    Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                    None => potato::HttpResponse::error("Internal Server Error"),
-                                })
-                            }
-                        };
-                    }
-                )*
-
-                let mut __potato_response = match __potato_pre_response {
-                    Some(ret) => ret,
-                    None => match #handler_wrap_func_body {
-                        Ok(resp) => resp,
-                        Err(err) => {
-                            let handler = &__potato_error_handler;
-                            match handler {
-                                Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                None => potato::HttpResponse::error("Internal Server Error"),
-                            }
-                        }
-                    },
-                };
-
-                #(
-                    if let Err(err) = #postprocess_adapters(
-                        req,
-                        &mut __potato_response,
-                        __potato_once_cache.as_mut(),
-                        __potato_session_cache.as_mut(),
-                    ).await {
-                        drop(__potato_permit);
-                        let handler = &__potato_error_handler;
-                        return match handler {
-                            Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                            Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                            None => potato::HttpResponse::error("Internal Server Error"),
-                        };
-                    }
-                )*
-
-                #add_headers_code
-                #cors_headers_code
-
-                // 自动应用SessionCache中的cookies到响应
-                if let Some(ref session_cache) = __potato_session_cache {
-                    session_cache.apply_cookies(&mut __potato_response);
-                }
-
-                drop(__potato_permit);
-                __potato_response
+            } else {
+                None
             }
         } else {
-            quote! {
-                // 获取自定义错误处理器
-                let __potato_error_handler: Option<potato::ErrorHandler> = {
-                    let mut handler = None;
-                    for flag in potato::inventory::iter::<potato::ErrorHandlerFlag> {
-                        handler = Some(flag.handler.clone());
-                        break;
-                    }
-                    handler
-                };
+            None
+        };
 
-                // 按需创建缓存对象
-                let mut __potato_once_cache: Option<potato::OnceCache> = if #need_once_cache {
-                    Some(potato::OnceCache::new())
-                } else {
-                    None
-                };
-                let mut __potato_session_cache: Option<potato::SessionCache> = if #need_session_cache {
-                    // 从 Authorization header 中提取 Bearer token 并加载 session
-                    if let Some(h) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Authorization")) {
-                        let header_value = h.as_str();
-                        if let Some(token) = header_value.strip_prefix("Bearer ") {
-                            potato::SessionCache::from_token(token).await.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+        // 如果 handler 需要 SessionCache 但没有提供 Authorization header，返回 401
+        if #need_session_cache && __potato_session_cache.is_none() {
+            let mut __potato_resp = potato::HttpResponse::text("Unauthorized: Missing or invalid Authorization header");
+            __potato_resp.http_code = 401;
+            return __potato_resp;
+        }
 
-                // 如果 handler 需要 SessionCache 但没有提供 Authorization header，返回 401
-                if #need_session_cache && __potato_session_cache.is_none() {
-                    let mut __potato_resp = potato::HttpResponse::text("Unauthorized: Missing or invalid Authorization header");
-                    __potato_resp.http_code = 401;
-                    return __potato_resp;
-                }
+        // 自动解析请求中的Cookie
+        if let Some(ref mut session_cache) = __potato_session_cache {
+            if let Some(cookie_header) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Cookie")) {
+                session_cache.parse_request_cookies(cookie_header.as_str());
+            }
+        }
 
-                // 自动解析请求中的Cookie
-                if let Some(ref mut session_cache) = __potato_session_cache {
-                    if let Some(cookie_header) = req.headers.get(&potato::utils::refstr::HeaderOrHipStr::from_str("Cookie")) {
-                        session_cache.parse_request_cookies(cookie_header.as_str());
-                    }
-                }
-
-                let mut __potato_pre_response: Option<potato::HttpResponse> = None;
-                #(
-                    if __potato_pre_response.is_none() {
-                        __potato_pre_response = match #preprocess_adapters(
-                            req,
-                            __potato_once_cache.as_mut(),
-                            __potato_session_cache.as_mut(),
-                        ).await {
-                            Ok(Some(ret)) => Some(ret),
-                            Ok(None) => None,
-                            Err(err) => {
-                                let handler = &__potato_error_handler;
-                                Some(match handler {
-                                    Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                    Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                    None => potato::HttpResponse::error("Internal Server Error"),
-                                })
-                            }
-                        };
-                    }
-                )*
-
-                let mut __potato_response = match __potato_pre_response {
-                    Some(ret) => ret,
-                    None => match #handler_wrap_func_body {
-                        Ok(resp) => resp,
-                        Err(err) => {
-                            let handler = &__potato_error_handler;
-                            match handler {
-                                Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
-                                Some(potato::ErrorHandler::Sync(h)) => h(req, err),
-                                None => potato::HttpResponse::error("Internal Server Error"),
-                            }
-                        }
-                    },
-                };
-
-                #(
-                    if let Err(err) = #postprocess_adapters(
-                        req,
-                        &mut __potato_response,
-                        __potato_once_cache.as_mut(),
-                        __potato_session_cache.as_mut(),
-                    ).await {
+        let mut __potato_pre_response: Option<potato::HttpResponse> = None;
+        #(
+            if __potato_pre_response.is_none() {
+                __potato_pre_response = match #preprocess_adapters(
+                    req,
+                    __potato_once_cache.as_mut(),
+                    __potato_session_cache.as_mut(),
+                ).await {
+                    Ok(Some(ret)) => Some(ret),
+                    Ok(None) => None,
+                    Err(err) => {
                         let handler = &__potato_error_handler;
-                        return match handler {
+                        Some(match handler {
                             Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
                             Some(potato::ErrorHandler::Sync(h)) => h(req, err),
                             None => potato::HttpResponse::error("Internal Server Error"),
-                        };
+                        })
                     }
-                )*
-
-                #add_headers_code
-                #cors_headers_code
-
-                // 自动应用SessionCache中的cookies到响应
-                if let Some(ref session_cache) = __potato_session_cache {
-                    session_cache.apply_cookies(&mut __potato_response);
-                }
-
-                __potato_response
+                };
             }
+        )*
+
+        let mut __potato_response = match __potato_pre_response {
+            Some(ret) => ret,
+            None => match #handler_wrap_func_body {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let handler = &__potato_error_handler;
+                    match handler {
+                        Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
+                        Some(potato::ErrorHandler::Sync(h)) => h(req, err),
+                        None => potato::HttpResponse::error("Internal Server Error"),
+                    }
+                }
+            },
+        };
+
+        #(
+            if let Err(err) = #postprocess_adapters(
+                req,
+                &mut __potato_response,
+                __potato_once_cache.as_mut(),
+                __potato_session_cache.as_mut(),
+            ).await {
+                #permit_drop_err
+                let handler = &__potato_error_handler;
+                return match handler {
+                    Some(potato::ErrorHandler::Async(h)) => h(req, err).await,
+                    Some(potato::ErrorHandler::Sync(h)) => h(req, err),
+                    None => potato::HttpResponse::error("Internal Server Error"),
+                };
+            }
+        )*
+
+        #add_headers_code
+        #cors_headers_code
+
+        // 自动应用SessionCache中的cookies到响应
+        if let Some(ref session_cache) = __potato_session_cache {
+            session_cache.apply_cookies(&mut __potato_response);
         }
+
+        #permit_drop_end
+        __potato_response
     };
 
     let handler_definition = if !is_async
@@ -2295,9 +1630,9 @@ fn controller_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
         }
     };
 
-    // 验证结构体字段并获取字段信息
-    let (has_once_cache, has_session_cache, once_cache_fields, session_cache_fields) =
-        validate_controller_struct(&item_struct);
+    // 验证结构体字段并获取字段信息（has_session_cache 由字段列表非空推导）
+    let (once_cache_fields, session_cache_fields) = validate_controller_struct(&item_struct);
+    let has_session_cache = !session_cache_fields.is_empty();
     let struct_name = &item_struct.ident;
     let struct_name_str = struct_name.to_string();
     let once_cache_inits: Vec<_> = once_cache_fields
@@ -2435,17 +1770,6 @@ fn controller_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
         #[doc(hidden)]
         const #controller_name_const: &str = #struct_name_str;
 
-        // 提交 Controller 结构体字段信息到 inventory
-        potato::inventory::submit! {
-            potato::ControllerStructFlag::new(
-                #struct_name_str,
-                potato::ControllerStructFieldInfo {
-                    has_once_cache: #has_once_cache,
-                    has_session_cache: #has_session_cache,
-                }
-            )
-        }
-
         // 生成隐藏的 controller 创建辅助函数
         impl #impl_generics #struct_name #type_generics #where_clause {
             #controller_creation_fn
@@ -2453,6 +1777,27 @@ fn controller_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     };
 
     output.into()
+}
+
+/// controller 方法上 http_* 标注识别表：(属性名子串, HTTP 方法名)。
+/// 沿用既有的子串匹配语义（`potato::http_get` 等限定路径同样命中）。
+const HTTP_ATTR_METHODS: [(&str, &str); 7] = [
+    ("http_get", "GET"),
+    ("http_post", "POST"),
+    ("http_put", "PUT"),
+    ("http_delete", "DELETE"),
+    ("http_head", "HEAD"),
+    ("http_patch", "PATCH"),
+    ("http_options", "OPTIONS"),
+];
+
+/// 返回属性对应的 HTTP 方法名（非 http_* 标注返回 None）
+fn http_attr_method(attr: &syn::Attribute) -> Option<&'static str> {
+    let path_str = attr.path().to_token_stream().to_string();
+    HTTP_ATTR_METHODS
+        .iter()
+        .find(|(name, _)| path_str.contains(name))
+        .map(|(_, method)| *method)
 }
 
 /// 处理 impl 块的 controller 宏
@@ -2504,16 +1849,7 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
     for item in &item_impl.items {
         if let syn::ImplItem::Fn(method) = item {
             // 检查是否有 http_* 标注
-            let has_http_attr = method.attrs.iter().any(|attr| {
-                let attr_name = attr.path().to_token_stream().to_string();
-                attr_name.contains("http_get")
-                    || attr_name.contains("http_post")
-                    || attr_name.contains("http_put")
-                    || attr_name.contains("http_delete")
-                    || attr_name.contains("http_head")
-                    || attr_name.contains("http_patch")
-                    || attr_name.contains("http_options")
-            });
+            let has_http_attr = method.attrs.iter().any(|attr| http_attr_method(attr).is_some());
 
             if has_http_attr {
                 // 有 http_* 标注，创建清理后的方法（移除 http_* 标注）
@@ -2521,16 +1857,7 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                 cleaned_method.attrs = method
                     .attrs
                     .iter()
-                    .filter(|attr| {
-                        let attr_name = attr.path().to_token_stream().to_string();
-                        !attr_name.contains("http_get")
-                            && !attr_name.contains("http_post")
-                            && !attr_name.contains("http_put")
-                            && !attr_name.contains("http_delete")
-                            && !attr_name.contains("http_head")
-                            && !attr_name.contains("http_patch")
-                            && !attr_name.contains("http_options")
-                    })
+                    .filter(|attr| http_attr_method(attr).is_none())
                     .cloned()
                     .collect();
 
@@ -2538,61 +1865,11 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
 
                 // 为每个 http_* 标注生成包装函数和路由注册
                 for attr in &method.attrs {
-                    let attr_name = attr.path().to_token_stream().to_string();
-                    if attr_name.contains("http_get")
-                        || attr_name.contains("http_post")
-                        || attr_name.contains("http_put")
-                        || attr_name.contains("http_delete")
-                        || attr_name.contains("http_head")
-                        || attr_name.contains("http_patch")
-                        || attr_name.contains("http_options")
-                    {
-                        // 提取 HTTP 方法名
-                        let http_method = if attr_name.contains("http_get") {
-                            "GET"
-                        } else if attr_name.contains("http_post") {
-                            "POST"
-                        } else if attr_name.contains("http_put") {
-                            "PUT"
-                        } else if attr_name.contains("http_delete") {
-                            "DELETE"
-                        } else if attr_name.contains("http_head") {
-                            "HEAD"
-                        } else if attr_name.contains("http_patch") {
-                            "PATCH"
-                        } else {
-                            "OPTIONS"
-                        };
-
-                        // 提取 path 参数和 Send 标志
-                        let (method_path, _is_send) = match &attr.meta {
-                            syn::Meta::List(list) => {
-                                let tokens: Vec<_> = list.tokens.clone().into_iter().collect();
-                                let mut path = String::new();
-                                let mut send = true; // 默认使用Send
-
-                                let mut i = 0;
-                                while i < tokens.len() {
-                                    if let proc_macro2::TokenTree::Literal(lit) = &tokens[i] {
-                                        let lit_str = lit.to_string();
-                                        if lit_str.starts_with('"') && lit_str.ends_with('"') {
-                                            path = lit_str[1..lit_str.len() - 1].to_string();
-                                        }
-                                        i += 1;
-                                    } else if let proc_macro2::TokenTree::Ident(ident) = &tokens[i]
-                                    {
-                                        if ident == "Send" {
-                                            send = true;
-                                        }
-                                        i += 1;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-
-                                (path, send)
-                            }
-                            _ => (String::new(), true),
+                    if let Some(http_method) = http_attr_method(attr) {
+                        // 提取 path 参数（历史上的 Send 标志不参与展开，静默跳过）
+                        let method_path = match &attr.meta {
+                            syn::Meta::List(list) => parse_route_path_attr(list.tokens.clone()),
+                            _ => String::new(),
                         };
 
                         // 拼接路径（在宏展开时完成）
@@ -3006,8 +2283,9 @@ pub fn handle_error(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// limit_size 属性宏 - 为 handler 设置独立的请求体大小限制
 ///
 /// **语义说明**：该检查在 handler 执行前、但请求体已被连接层完整读入内存
-/// 之后执行（事后检查）。若需要读取期限制（超限即断，不缓冲），请使用
-/// `PipeContext::use_limit_size`。
+/// 之后执行（事后检查）。header 限制按解析后的头表键值字节数合计，
+/// 与连接层按原始头块字节数的口径略有差异。若需要读取期限制
+/// （超限即断，不缓冲），请使用 `PipeContext::use_limit_size`。
 ///
 /// # 参数
 /// * 单个值: `#[potato::limit_size(1024 * 1024 * 1024)]` - 仅限制 body 为 1GB
@@ -3036,7 +2314,7 @@ pub fn limit_size(attr: TokenStream, input: TokenStream) -> TokenStream {
 
 fn limit_size_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     // 解析参数
-    let (_max_header, max_body) = {
+    let (max_header, max_body) = {
         let attr_tokens: proc_macro2::TokenStream = attr.clone().into();
         if attr_tokens.is_empty() {
             // 默认值: 不限制 header，使用全局 body 限制
@@ -3087,6 +2365,29 @@ fn limit_size_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
 
     let root_fn = syn::parse_macro_input!(input as syn::ItemFn);
 
+    // 生成 header 检查代码（按解析后的头表键值字节数合计；与连接层
+    // use_limit_size 的原始头块字节数口径略有差异，属 handler 级双重保险）
+    let header_check = if let Some(header_expr) = max_header {
+        quote! {
+            // 检查 header 大小
+            let header_len: usize = req
+                .headers
+                .iter()
+                .map(|(k, v)| k.to_str().len() + v.as_str().len())
+                .sum();
+            if header_len > #header_expr {
+                let mut res = potato::HttpResponse::text(format!(
+                    "Payload Too Large: header size {} bytes exceeds limit {} bytes",
+                    header_len, #header_expr
+                ));
+                res.http_code = 413;
+                return res;
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     // 生成检查代码
     let body_check = if let Some(body_expr) = max_body {
         quote! {
@@ -3109,6 +2410,7 @@ fn limit_size_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     let mut wrapped_fn = root_fn.clone();
     let original_block = root_fn.block.as_ref();
     let new_block: syn::Block = syn::parse_quote!({
+        #header_check
         #body_check
         #original_block
     });

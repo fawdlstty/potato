@@ -112,7 +112,6 @@ impl Builder {
         // import 闭包展开（well-known 七件套内建，其余必须在集合内）
         let mut queue: Vec<String> = self.files.keys().cloned().collect();
         let mut parsed: BTreeMap<String, ast::File> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::new();
         while let Some(name) = queue.pop() {
             if parsed.contains_key(&name) {
                 continue;
@@ -139,9 +138,7 @@ impl Builder {
                 queue.push(imp.clone());
             }
             parsed.insert(name.clone(), file);
-            order.push(name);
         }
-        let _ = order;
 
         let files: Vec<ast::File> = parsed.into_values().collect();
         let model = resolve::resolve(files).map_err(BuildError)?;

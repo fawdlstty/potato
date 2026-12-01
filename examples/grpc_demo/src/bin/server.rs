@@ -1,4 +1,16 @@
 // grpc_demo server：serve_http2_without_encrypt + 同端口普通路由共存。
+// gRPC / gRPC-Web 服务端示例（potato-build 生成 + #[potato::grpc] 注册），
+// 配套 protos/greeter.proto 与 build.rs（examples/server/35/36 文档示例已
+// 并入本工程，此处为唯一维护副本）。
+//
+// 生成契约（potato-build 打散规则）：
+// - 请求消息顶层字段逐个打散为方法参数（一层不递归）；Empty/零字段消息 -> 无参；
+//   oneof -> 其成员枚举单参数；optional -> Option；implicit -> 裸类型；
+// - 返回值不打散；server-streaming 返回 Streaming<Resp>；
+// - well-known types 原生映射（Timestamp -> SystemTime、StringValue -> Option<T> 等）。
+//
+// 传输：gRPC 分发只认本服务注册的路径表；同端口普通 HTTP 路由零影响（共存）。
+// 运行：cargo run -p grpc_demo --bin server（客户端见 client bin）
 use pb::demo::v1::{Greeter, HelloReply};
 use potato::grpc::{GrpcCtxAccess, Result, Streaming};
 
@@ -36,7 +48,7 @@ impl Greeter for MyGreeter {
         name: String,
         count: i32,
     ) -> Result<Streaming<HelloReply>> {
-        let (tx, rx) = Streaming::channel(16);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
         for i in 0..count.max(0) {
             let msg = HelloReply {
                 message: Some(format!("[{i}] hi, {name}")),

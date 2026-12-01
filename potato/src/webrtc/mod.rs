@@ -2,8 +2,6 @@
 //!
 //! 提供 WebSocket 信令、SFU、PeerConnection 与媒体/DataChannel 转发支持。
 
-#![cfg(feature = "webrtc")]
-
 pub mod client;
 pub mod datachannel;
 pub mod media;

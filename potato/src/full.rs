@@ -46,6 +46,7 @@ use hipstr::{HipByt, HipStr};
 use http::uri::Scheme;
 use http::Uri;
 use rust_embed::Embed;
+use crate::utils::chunked::{parse_chunked_size, read_chunked_line_end, read_chunked_payload};
 use crate::utils::header_store::{RequestHeaders, ResponseHeaders};
 use sha1::{Digest, Sha1};
 use std::any::{Any, TypeId};
@@ -98,23 +99,6 @@ impl OnceCache {
             .and_then(|boxed| boxed.downcast_ref::<T>())
     }
 
-    /// 获取值或返回默认值（需要类型实现Clone）
-    pub fn get_or_default<T: Any + Send + Sync + Clone + 'static>(
-        &self,
-        name: &str,
-        default: T,
-    ) -> T {
-        self.get::<T>(name).cloned().unwrap_or(default)
-    }
-
-    /// 获取可变引用
-    pub fn get_mut<T: Any + Send + Sync + 'static>(&mut self, name: &str) -> Option<&mut T> {
-        let key = (name.to_string(), TypeId::of::<T>());
-        self.data
-            .get_mut(&key)
-            .and_then(|boxed| boxed.downcast_mut::<T>())
-    }
-
     /// 插入或更新值
     pub fn set<T: Any + Send + Sync + 'static>(&mut self, name: &str, value: T) {
         let key = (name.to_string(), TypeId::of::<T>());
@@ -128,27 +112,6 @@ impl OnceCache {
             .remove(&key)
             .and_then(|boxed| boxed.downcast::<T>().ok())
             .map(|boxed| *boxed)
-    }
-
-    /// 检查是否包含指定的键
-    pub fn contains_key<T: Any + Send + Sync + 'static>(&self, name: &str) -> bool {
-        let key = (name.to_string(), TypeId::of::<T>());
-        self.data.contains_key(&key)
-    }
-
-    /// 清空所有缓存
-    pub fn clear(&mut self) {
-        self.data.clear();
-    }
-
-    /// 获取缓存项数量
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    /// 判断缓存是否为空
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
     }
 }
 
@@ -623,19 +586,6 @@ impl SessionCache {
         SESSION_CACHE_MANAGER.remove(&token_key);
     }
 
-    /// 内部方法:清理过期的session缓存（已废弃，使用后台清理任务替代）
-    #[allow(dead_code)]
-    fn cleanup_expired_internal() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        // 每100次调用触发一次清理
-        if CALL_COUNTER.fetch_add(1, Ordering::Relaxed).is_multiple_of(100) {
-            let now = Instant::now();
-            SESSION_CACHE_MANAGER.retain(|_, (_, expires_at)| *expires_at > now);
-        }
-    }
-
     /// 内部方法:提供对session manager的访问，用于后台清理任务
     /// 注意：这是一个完全私有的内部方法，仅供服务器清理任务使用
     pub(crate) fn cleanup_expired_sessions() {
@@ -666,7 +616,7 @@ fn parse_declared_trailer_names(raw: Option<&str>) -> HashSet<String> {
     .unwrap_or_default()
 }
 
-fn is_forbidden_trailer_field(name: &str) -> bool {
+pub(crate) fn is_forbidden_trailer_field(name: &str) -> bool {
     // RFC 9110/9112: trailers must not carry framing or hop-by-hop control fields.
     matches!(
         name,
@@ -789,6 +739,69 @@ macro_rules! push_header_kv_bytes {
         let __v = sanitize_header_str($value);
         $ret.extend_from_slice(__v.as_bytes());
         $ret.extend_from_slice(b"\r\n");
+    }};
+}
+
+/// 热路径头行序列化宏（`SmallString` 缓冲版，write! 形态）：与
+/// [`push_header_kv_bytes`] 字节形态一致（sanitize(k) + ": " +
+/// sanitize(v) + CRLF），供 write_to_stream 的栈上序列化轨道使用。
+macro_rules! write_header_kv_smallstr {
+    ($ret:expr, $key:expr, $value:expr) => {{
+        let _ = write!(
+            $ret,
+            "{}: {}\r\n",
+            sanitize_header_str($key),
+            sanitize_header_str($value)
+        );
+    }};
+}
+
+/// 响应头序列化共用骨架（`as_bytes_into` 与 `write_to_stream` 双轨去重）：
+/// 6 标准头快速路径（`$fast=false` 时恒假短路，编译期剔除）+ 通用头循环 +
+/// multi_headers 循环。写入介质经 `$emit` 宏注入（Vec extend / SmallString
+/// write!），两轨线上字节形态保持一致；Content-Length/Transfer-Encoding 由
+/// 序列化层统一补齐，循环内跳过。
+macro_rules! push_response_headers {
+    ($ret:expr, $headers:expr, $multi_headers:expr, $fast:expr, $emit:ident) => {{
+        let __headers = &$headers;
+        let __multi_headers = &$multi_headers;
+        if $fast && __headers.len() == 6 && __multi_headers.is_empty() {
+            if let (Some(date), Some(server), Some(connection), Some(content_type), Some(pragma), Some(cache_control)) = (
+                __headers.get("Date"),
+                __headers.get("Server"),
+                __headers.get("Connection"),
+                __headers.get("Content-Type"),
+                __headers.get("Pragma"),
+                __headers.get("Cache-Control"),
+            ) {
+                $emit!($ret, "Date", date);
+                $emit!($ret, "Server", server);
+                $emit!($ret, "Connection", connection);
+                $emit!($ret, "Content-Type", content_type);
+                $emit!($ret, "Pragma", pragma);
+                $emit!($ret, "Cache-Control", cache_control);
+            } else {
+                for (key, value) in __headers.iter() {
+                    if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
+                        continue;
+                    }
+                    $emit!($ret, key, value);
+                }
+            }
+        } else {
+            for (key, value) in __headers.iter() {
+                if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
+                    continue;
+                }
+                $emit!($ret, key, value);
+            }
+        }
+        for (key, value) in __multi_headers.iter() {
+            if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
+                continue;
+            }
+            $emit!($ret, key, value);
+        }
     }};
 }
 
@@ -915,16 +928,14 @@ fn validate_authority_str(s: &str) -> bool {
     true
 }
 
-fn parse_transfer_encoding_tokens(raw: &str) -> anyhow::Result<Vec<String>> {
-    let codings = raw
-        .split(',')
-        .map(|part| part.trim().to_ascii_lowercase())
+/// TE 头分词迭代器：逗号拆分 + trim + 滤空（免中间 Vec/String 分配；
+/// 大小写判定由调用方 `eq_ignore_ascii_case` 完成，与旧「先小写再全等」
+/// 语义一致）。请求侧 `has_chunked_transfer_encoding`、响应侧
+/// `transfer_encoding_has_chunked` 与请求序列化 `as_bytes` 三处共用。
+fn transfer_encoding_tokens(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(',')
+        .map(|part| part.trim())
         .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    if codings.is_empty() {
-        Err(anyhow!("empty Transfer-Encoding header"))?;
-    }
-    Ok(codings)
 }
 
 /// HTTP date parsing error
@@ -1103,29 +1114,6 @@ impl ErrorHandlerFlag {
 
 inventory::collect!(ErrorHandlerFlag);
 
-/// Controller 结构体字段信息
-pub struct ControllerStructFieldInfo {
-    pub has_once_cache: bool,
-    pub has_session_cache: bool,
-}
-
-/// Controller 结构体标志，用于在 impl 宏中传递字段信息
-pub struct ControllerStructFlag {
-    pub struct_name: &'static str,
-    pub field_info: ControllerStructFieldInfo,
-}
-
-impl ControllerStructFlag {
-    pub const fn new(struct_name: &'static str, field_info: ControllerStructFieldInfo) -> Self {
-        ControllerStructFlag {
-            struct_name,
-            field_info,
-        }
-    }
-}
-
-inventory::collect!(ControllerStructFlag);
-
 #[derive(Clone, Copy, Debug, Display, Eq, Hash, PartialEq)]
 pub enum HttpMethod {
     GET,
@@ -1172,19 +1160,6 @@ pub struct Websocket {
 }
 
 impl Websocket {
-    /// 克隆一个共享同一底层流的新句柄（服务端读写拆分任务场景）：读端在
-    /// 独立任务里整帧循环 `recv`（不被取消、天然帧对齐安全），写端在另一
-    /// 任务里逐帧 `send_*`；内部 stream 互斥锁按完整帧粒度串行化两个方向
-    /// 的 I/O，TCP 全双工下互不干扰。读缓冲按「clone 后只有读向句柄 recv」
-    /// 的约定拷贝给新句柄（断点续读；写向句柄的拷贝永不消费，无害）。
-    pub fn clone_handle(&self) -> Self {
-        Self {
-            stream: Arc::clone(&self.stream),
-            rbuf: self.rbuf.clone(),
-            is_client: self.is_client,
-        }
-    }
-
     pub async fn connect(url: &str, args: Vec<Headers>) -> anyhow::Result<Self> {
         let mut sess = Session::new();
         let mut req = sess.new_request(HttpMethod::GET, url).await?;
@@ -1229,14 +1204,7 @@ impl Websocket {
         stream: &mut HttpStream,
         n: usize,
     ) -> anyhow::Result<Vec<u8>> {
-        while rbuf.len() < n {
-            let mut tmp = [0u8; 8192];
-            let nread = stream.read(&mut tmp).await?;
-            if nread == 0 {
-                anyhow::bail!("connection closed while reading websocket frame");
-            }
-            rbuf.extend_from_slice(&tmp[..nread]);
-        }
+        Self::fill_buffer(rbuf, stream, n).await?;
         Ok(rbuf.drain(..n).collect())
     }
 
@@ -2060,18 +2028,12 @@ impl HttpRequest {
         let Some(raw_val) = self.get_header_key(HeaderItem::Transfer_Encoding) else {
             return Ok(false);
         };
-        let codings: Vec<String> = raw_val
-            .split(',')
-            .map(|part| part.trim().to_ascii_lowercase())
-            .filter(|part| !part.is_empty())
-            .collect();
-        if codings.is_empty() {
-            anyhow::bail!("empty Transfer-Encoding header");
+        let mut tokens = transfer_encoding_tokens(raw_val);
+        match tokens.next() {
+            None => anyhow::bail!("empty Transfer-Encoding header"),
+            Some(c) if c.eq_ignore_ascii_case("chunked") && tokens.next().is_none() => Ok(true),
+            Some(_) => anyhow::bail!("unsupported Transfer-Encoding: {raw_val}"),
         }
-        if codings.len() == 1 && codings[0] == "chunked" {
-            return Ok(true);
-        }
-        anyhow::bail!("unsupported Transfer-Encoding: {raw_val}")
     }
 
     async fn read_chunked_body(
@@ -2089,56 +2051,24 @@ impl HttpRequest {
         let mut body = Vec::new();
         let mut trailers = RequestHeaders::with_capacity(4);
         let mut tmp_buf = [0u8; 4096];
-        const MAX_METADATA_LINE_BYTES: usize = 16 * 1024;
 
         loop {
-            let line_end = loop {
-                if let Some(pos) = buf[cursor..].windows(2).position(|part| part == b"\r\n") {
-                    break cursor + pos;
-                }
-                if buf.len() - cursor >= MAX_METADATA_LINE_BYTES {
-                    anyhow::bail!("chunk metadata line too large");
-                }
-                let n = stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    Err(anyhow::Error::msg("connection closed"))?;
-                }
-                buf.extend(&tmp_buf[..n]);
-            };
-
-            let chunk_size = {
-                let size_line = str::from_utf8(&buf[cursor..line_end])?;
-                let size_token = size_line
-                    .split_once(';')
-                    .map_or(size_line, |(size, _)| size)
-                    .trim();
-                if size_token.is_empty() {
-                    Err(anyhow!("invalid chunk size"))?;
-                }
-                usize::from_str_radix(size_token, 16)?
-            };
+            let line_end = read_chunked_line_end(buf, stream, cursor, &mut tmp_buf, "metadata")
+                .await?
+                .ok_or_else(|| anyhow::Error::msg("connection closed"))?;
+            let chunk_size = parse_chunked_size(buf, cursor, line_end)?;
             cursor = line_end + 2;
 
             if chunk_size == 0 {
-                let trailer_end = loop {
+                loop {
                     let line_start = cursor;
-                    let line_end = loop {
-                        if let Some(pos) = buf[cursor..].windows(2).position(|part| part == b"\r\n")
-                        {
-                            break cursor + pos;
-                        }
-                        if buf.len() - cursor >= MAX_METADATA_LINE_BYTES {
-                            anyhow::bail!("chunk trailer line too large");
-                        }
-                        let n = stream.read(&mut tmp_buf).await?;
-                        if n == 0 {
-                            Err(anyhow::Error::msg("connection closed"))?;
-                        }
-                        buf.extend(&tmp_buf[..n]);
-                    };
+                    let line_end =
+                        read_chunked_line_end(buf, stream, cursor, &mut tmp_buf, "trailer")
+                            .await?
+                            .ok_or_else(|| anyhow::Error::msg("connection closed"))?;
                     cursor = line_end + 2;
                     if line_end == line_start {
-                        break cursor;
+                        break;
                     }
 
                     let (name, value) = parse_trailer_line(&buf[line_start..line_end])?;
@@ -2150,8 +2080,7 @@ impl HttpRequest {
                         Err(anyhow!("unexpected trailer field: {name}"))?;
                     }
                     trailers.insert(HeaderOrHipStr::from_str(&name), value.into());
-                };
-                cursor = trailer_end;
+                }
                 break;
             }
 
@@ -2163,21 +2092,10 @@ impl HttpRequest {
                 }
             }
 
-            let Some(chunk_end) = cursor.checked_add(chunk_size).and_then(|v| v.checked_add(2))
-            else {
-                anyhow::bail!("chunk size overflow");
-            };
-            while buf.len() < chunk_end {
-                let n = stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    Err(anyhow::Error::msg("connection closed"))?;
-                }
-                buf.extend(&tmp_buf[..n]);
+            if !read_chunked_payload(buf, stream, cursor, chunk_size, &mut tmp_buf).await? {
+                Err(anyhow::Error::msg("connection closed"))?;
             }
             body.extend_from_slice(&buf[cursor..cursor + chunk_size]);
-            if &buf[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
-                Err(anyhow!("invalid chunk terminator"))?;
-            }
             cursor += chunk_size + 2;
         }
 
@@ -2504,20 +2422,6 @@ impl HttpRequest {
                 None => {}
             }
         }
-    }
-
-    pub async fn from_stream(
-        buf: &mut Vec<u8>,
-        stream: Arc<Mutex<HttpStream>>,
-    ) -> anyhow::Result<(Self, usize)> {
-        let mut stream = stream.lock().await;
-        let mut req = Self::new();
-        let mut slots = [httparse::EMPTY_HEADER; 48];
-        let mut cursor = HttpBufCursor::new(buf);
-        let consumed =
-            Self::from_stream_impl_into(&mut cursor, &mut stream, (None, None), &mut req, None, &mut slots)
-                .await?;
-        Ok((req, consumed))
     }
 
     pub async fn from_stream_with_limits(
@@ -2946,10 +2850,9 @@ impl HttpRequest {
         let use_chunked = self
             .get_header_key(HeaderItem::Transfer_Encoding)
             .map(|encodings| {
-                encodings
-                    .split(',')
-                    .map(|coding| coding.trim())
-                    .any(|coding| coding.eq_ignore_ascii_case("chunked"))
+                transfer_encoding_tokens(encodings).any(|coding| {
+                    coding.eq_ignore_ascii_case("chunked")
+                })
             })
             .unwrap_or(false);
 
@@ -3053,14 +2956,6 @@ impl HttpResponseBody {
         match self {
             HttpResponseBody::Data(data) => data.as_slice(),
             HttpResponseBody::Stream(_) => &[], // Should not reach here
-        }
-    }
-
-    pub async fn into_data(mut self) -> Vec<u8> {
-        self.data().await;
-        match self {
-            HttpResponseBody::Data(data) => data,
-            HttpResponseBody::Stream(_) => vec![],
         }
     }
 
@@ -3236,6 +3131,22 @@ fn now_secs_u64() -> u64 {
 fn cached_date_secs() -> i64 {
     LazyLock::force(&DATE_TICKER);
     DATE_TICK_SECS.load(std::sync::atomic::Ordering::Relaxed) as i64
+}
+
+/// SystemTime → RFC1123 HTTP 日期串（Last-Modified 头构造，静态文件/
+/// 嵌入资源等路径共用；epoch 之前的时间返回 None，与原内联实现一致）
+pub(crate) fn http_date_string(t: std::time::SystemTime) -> Option<String> {
+    t.duration_since(UNIX_EPOCH).ok().map(|duration| {
+        chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + duration)
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string()
+    })
+}
+
+/// 静态资源 ETag 形态：`"hex-modified-hex-size"`（静态文件/嵌入资源/
+/// jemalloc 档四处共用同一格式串）
+pub(crate) fn etag_string(modified_secs: u64, size: u64) -> String {
+    format!("\"{modified_secs:x}-{size:x}\"")
 }
 
 #[derive(Debug)]
@@ -3463,22 +3374,23 @@ impl HttpResponse {
         }
     }
 
+    /// 覆写状态码（链式）：`HttpResponse::text(..).with_status(413)` 之类的
+    /// 错误/特殊状态响应三行样板（构造 + 改 code + 返回）收敛为一行。
+    pub fn with_status(mut self, http_code: u16) -> Self {
+        self.http_code = http_code;
+        self
+    }
+
     pub fn not_found() -> Self {
-        let mut ret = Self::html("404 not found");
-        ret.http_code = 404;
-        ret
+        Self::html("404 not found").with_status(404)
     }
 
     pub fn error(payload: impl Into<String>) -> Self {
-        let mut ret = Self::html(payload);
-        ret.http_code = 500;
-        ret
+        Self::html(payload).with_status(500)
     }
 
     pub fn bad_request(payload: impl Into<String>) -> Self {
-        let mut ret = Self::html(payload);
-        ret.http_code = 400;
-        ret
+        Self::html(payload).with_status(400)
     }
 
     pub fn empty() -> Self {
@@ -3535,9 +3447,7 @@ impl HttpResponse {
         }
         let mut response = Self::from_mem_file(path, buffer, download, meta);
         if let Some(message) = response_error {
-            let mut error = Self::error(message);
-            error.http_code = response.http_code.max(500);
-            response = error;
+            response = Self::error(message).with_status(response.http_code.max(500));
         }
         response
     }
@@ -3551,26 +3461,14 @@ impl HttpResponse {
         if let Some(meta) = meta {
             let mut ret = Self::from_mem_file(path, data, download, None);
             // Add Last-Modified header
-            if let Ok(modified) = meta.modified() {
-                if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                    let modified_time =
-                        chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + duration);
-                    ret.add_header(
-                        "Last-Modified".into(),
-                        modified_time
-                            .format("%a, %d %b %Y %H:%M:%S GMT")
-                            .to_string()
-                            .into(),
-                    );
-                }
+            if let Some(date_str) = meta.modified().ok().and_then(http_date_string) {
+                ret.add_header("Last-Modified".into(), date_str.into());
             }
 
             // Add ETag header (format: "hex-file-modified-time-hex-file-size")
             if let Ok(modified) = meta.modified() {
                 if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                    let modified_secs = duration.as_secs();
-                    let file_size = meta.len();
-                    let etag = format!("\"{:x}-{:x}\"", modified_secs, file_size);
+                    let etag = etag_string(duration.as_secs(), meta.len());
                     ret.add_header("ETag".into(), etag.into());
                 }
             }
@@ -3659,9 +3557,15 @@ impl HttpResponse {
     }
 
     fn transfer_encoding_has_chunked(raw: &str) -> anyhow::Result<bool> {
-        let codings = parse_transfer_encoding_tokens(raw)?;
-        if codings.iter().any(|coding| coding == "chunked") {
-            if codings.last().is_some_and(|coding| coding == "chunked") {
+        let codings: Vec<&str> = transfer_encoding_tokens(raw).collect();
+        if codings.is_empty() {
+            anyhow::bail!("empty Transfer-Encoding header");
+        }
+        if codings.iter().any(|coding| coding.eq_ignore_ascii_case("chunked")) {
+            if codings
+                .last()
+                .is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
+            {
                 return Ok(true);
             }
             Err(anyhow!(
@@ -3688,53 +3592,21 @@ impl HttpResponse {
         // Client side: a hostile server can stream chunks forever, so bound
         // the assembled body the same way request bodies are bounded.
         let max_body_bytes = ServerConfig::get_max_body_bytes();
-        const MAX_METADATA_LINE_BYTES: usize = 16 * 1024;
 
         loop {
-            let line_end = loop {
-                if let Some(pos) = buf[cursor..].windows(2).position(|part| part == b"\r\n") {
-                    break cursor + pos;
-                }
-                if buf.len() - cursor >= MAX_METADATA_LINE_BYTES {
-                    anyhow::bail!("chunk metadata line too large");
-                }
-                let n = stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    Err(anyhow::Error::msg("connection closed"))?;
-                }
-                buf.extend(&tmp_buf[..n]);
-            };
-
-            let chunk_size = {
-                let size_line = str::from_utf8(&buf[cursor..line_end])?;
-                let size_token = size_line
-                    .split_once(';')
-                    .map_or(size_line, |(size, _)| size)
-                    .trim();
-                if size_token.is_empty() {
-                    Err(anyhow!("invalid chunk size"))?;
-                }
-                usize::from_str_radix(size_token, 16)?
-            };
+            let line_end = read_chunked_line_end(buf, stream, cursor, &mut tmp_buf, "metadata")
+                .await?
+                .ok_or_else(|| anyhow::Error::msg("connection closed"))?;
+            let chunk_size = parse_chunked_size(buf, cursor, line_end)?;
             cursor = line_end + 2;
 
             if chunk_size == 0 {
                 loop {
                     let line_start = cursor;
-                    let line_end = loop {
-                        if let Some(pos) = buf[cursor..].windows(2).position(|part| part == b"\r\n")
-                        {
-                            break cursor + pos;
-                        }
-                        if buf.len() - cursor >= MAX_METADATA_LINE_BYTES {
-                            anyhow::bail!("chunk trailer line too large");
-                        }
-                        let n = stream.read(&mut tmp_buf).await?;
-                        if n == 0 {
-                            Err(anyhow::Error::msg("connection closed"))?;
-                        }
-                        buf.extend(&tmp_buf[..n]);
-                    };
+                    let line_end =
+                        read_chunked_line_end(buf, stream, cursor, &mut tmp_buf, "trailer")
+                            .await?
+                            .ok_or_else(|| anyhow::Error::msg("connection closed"))?;
                     cursor = line_end + 2;
                     if line_end == line_start {
                         break;
@@ -3759,21 +3631,10 @@ impl HttpResponse {
                 );
             }
 
-            let Some(chunk_end) = cursor.checked_add(chunk_size).and_then(|v| v.checked_add(2))
-            else {
-                anyhow::bail!("chunk size overflow");
-            };
-            while buf.len() < chunk_end {
-                let n = stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    Err(anyhow::Error::msg("connection closed"))?;
-                }
-                buf.extend(&tmp_buf[..n]);
+            if !read_chunked_payload(buf, stream, cursor, chunk_size, &mut tmp_buf).await? {
+                Err(anyhow::Error::msg("connection closed"))?;
             }
             body.extend_from_slice(&buf[cursor..cursor + chunk_size]);
-            if &buf[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
-                Err(anyhow!("invalid chunk terminator"))?;
-            }
             cursor += chunk_size + 2;
         }
 
@@ -3842,43 +3703,8 @@ impl HttpResponse {
                 // 6 标准头快速路径：与 write_to_stream 的固定顺序输出对齐，
                 // 保证 as_bytes 与 write_to_stream 线上字节形态一致。
                 // get 内部 std_slot_of (长度,首字节) 预筛 + 槽直达，逐键取值。
-                if self.headers.len() == 6 && self.multi_headers.is_empty() {
-                    if let (Some(date), Some(server), Some(connection), Some(content_type), Some(pragma), Some(cache_control)) = (
-                        self.headers.get("Date"),
-                        self.headers.get("Server"),
-                        self.headers.get("Connection"),
-                        self.headers.get("Content-Type"),
-                        self.headers.get("Pragma"),
-                        self.headers.get("Cache-Control"),
-                    ) {
-                        push_header_kv_bytes!(ret, "Date", date);
-                        push_header_kv_bytes!(ret, "Server", server);
-                        push_header_kv_bytes!(ret, "Connection", connection);
-                        push_header_kv_bytes!(ret, "Content-Type", content_type);
-                        push_header_kv_bytes!(ret, "Pragma", pragma);
-                        push_header_kv_bytes!(ret, "Cache-Control", cache_control);
-                    } else {
-                        for (key, value) in self.headers.iter() {
-                            if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
-                                continue;
-                            }
-                            push_header_kv_bytes!(ret, key, value);
-                        }
-                    }
-                } else {
-                    for (key, value) in self.headers.iter() {
-                        if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
-                            continue;
-                        }
-                        push_header_kv_bytes!(ret, key, value);
-                    }
-                }
-                for (key, value) in self.multi_headers.iter() {
-                    if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
-                        continue;
-                    }
-                    push_header_kv_bytes!(ret, key, value);
-                }
+                // 头循环骨架与 write_to_stream 共用 push_response_headers! 宏。
+                push_response_headers!(ret, self.headers, self.multi_headers, true, push_header_kv_bytes);
                 if !suppress_body {
                     ret.extend_from_slice(b"Content-Length: ");
                     let mut tmp = [0u8; 20];
@@ -3984,60 +3810,11 @@ impl HttpResponse {
                 } else {
                     let _ = write!(ret, "{} {} {status_str}\r\n", self.version, self.http_code);
                 }
-                if self.headers.len() == 6 && self.multi_headers.is_empty() {
-                    if let (Some(date), Some(server), Some(connection), Some(content_type), Some(pragma), Some(cache_control)) = (
-                        self.headers.get("Date"),
-                        self.headers.get("Server"),
-                        self.headers.get("Connection"),
-                        self.headers.get("Content-Type"),
-                        self.headers.get("Pragma"),
-                        self.headers.get("Cache-Control"),
-                    ) {
-                        let _ = write!(ret, "Date: {}\r\n", sanitize_header_str(date));
-                        let _ = write!(ret, "Server: {}\r\n", sanitize_header_str(server));
-                        let _ = write!(ret, "Connection: {}\r\n", sanitize_header_str(connection));
-                        let _ = write!(ret, "Content-Type: {}\r\n", sanitize_header_str(content_type));
-                        let _ = write!(ret, "Pragma: {}\r\n", sanitize_header_str(pragma));
-                        let _ = write!(ret, "Cache-Control: {}\r\n", sanitize_header_str(cache_control));
-                    } else {
-                        for (key, value) in self.headers.iter() {
-                            if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding")
-                            {
-                                continue;
-                            }
-                            let _ = write!(
-                                ret,
-                                "{}: {}\r\n",
-                                sanitize_header_str(key),
-                                sanitize_header_str(value)
-                            );
-                        }
-                    }
-                } else {
-                    for (key, value) in self.headers.iter() {
-                        if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding")
-                        {
-                            continue;
-                        }
-                        let _ = write!(
-                            ret,
-                            "{}: {}\r\n",
-                            sanitize_header_str(key),
-                            sanitize_header_str(value)
-                        );
-                    }
-                }
-                for (key, value) in self.multi_headers.iter() {
-                    if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
-                        continue;
-                    }
-                    let _ = write!(
-                        ret,
-                        "{}: {}\r\n",
-                        sanitize_header_str(key),
-                        sanitize_header_str(value)
-                    );
-                }
+                // 6 标准头快速路径：与 as_bytes（as_bytes_into）的固定顺序
+                // 输出对齐，保证两轨线上字节形态一致。头循环骨架共用
+                // push_response_headers! 宏（写入介质为本轨道的 SmallString
+                // write!，栈上序列化优势保持不变）。
+                push_response_headers!(ret, self.headers, self.multi_headers, true, write_header_kv_smallstr);
                 if !suppress_body_by_status {
                     ret.push_str("Content-Length: ");
                     let mut tmp = [0u8; 20];
@@ -4063,30 +3840,11 @@ impl HttpResponse {
                 let mut ret = smallstr::SmallString::<[u8; 4096]>::new();
                 let status_str = self.http_code.http_code_to_desp();
                 let _ = write!(ret, "{} {} {status_str}\r\n", self.version, self.http_code);
-                for (key, value) in self.headers.iter() {
-                    // 流式响应统一由写出处补 TE: chunked，headers 里预置的
-                    // （如 HttpResponse::chunked）必须跳过，避免重复头
-                    if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
-                        continue;
-                    }
-                    let _ = write!(
-                        ret,
-                        "{}: {}\r\n",
-                        sanitize_header_str(key),
-                        sanitize_header_str(value)
-                    );
-                }
-                for (key, value) in self.multi_headers.iter() {
-                    if key == "Content-Length" || key.eq_ignore_ascii_case("Transfer-Encoding") {
-                        continue;
-                    }
-                    let _ = write!(
-                        ret,
-                        "{}: {}\r\n",
-                        sanitize_header_str(key),
-                        sanitize_header_str(value)
-                    );
-                }
+                // 流式响应统一由写出处补 TE: chunked，headers 里预置的
+                // （如 HttpResponse::chunked）必须跳过，避免重复头。
+                // 头循环骨架共用宏；$fast=false 保持流式响应的字节序与
+                // 原实现一致（无 6 头快路径重排）。
+                push_response_headers!(ret, self.headers, self.multi_headers, false, write_header_kv_smallstr);
                 if !suppress_body {
                     ret.push_str("Transfer-Encoding: chunked\r\n");
                 }
@@ -4134,13 +3892,6 @@ impl HttpResponse {
             }
         }
         Ok(())
-    }
-
-    pub async fn from_stream(
-        buf: &mut Vec<u8>,
-        stream: &mut HttpStream,
-    ) -> anyhow::Result<(Self, usize)> {
-        Self::from_stream_with_request_method(buf, stream, None).await
     }
 
     pub async fn from_stream_with_request_method(

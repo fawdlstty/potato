@@ -6,7 +6,6 @@
 
 use potato::grpc::{
     BoxGrpcFuture, GrpcChannel, GrpcContext, GrpcDispatch, GrpcResponse, MessageCodec, Status,
-    Streaming,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -40,7 +39,7 @@ impl GrpcDispatch for EchoDispatch {
                 Box::pin(async move { GrpcResponse::Message(body) })
             }
             p if p == PATH_STREAM => Box::pin(async move {
-                let (tx, rx) = Streaming::channel(4);
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
                 tokio::spawn(async move {
                     for i in 0..3u8 {
                         if tx.send(Ok(vec![b'#', i])).await.is_err() {
@@ -48,7 +47,7 @@ impl GrpcDispatch for EchoDispatch {
                         }
                     }
                 });
-                GrpcResponse::Stream(Box::pin(rx))
+                GrpcResponse::Stream(rx)
             }),
             p if p == PATH_FAIL => {
                 Box::pin(async move { GrpcResponse::Error(Status::not_found("no such thing")) })
@@ -121,12 +120,12 @@ async fn grpc_h2c_loopback_unary_stream_status_gzip() {
         .expect("stream");
     let mut got = Vec::new();
     let mut s = stream;
-    while let Some(item) = potato::grpc::Streaming::try_recv(&mut s) {
+    while let Ok(item) = s.try_recv() {
         got.push(item.expect("stream item"));
     }
     // try_recv 非阻塞，等待泵任务完成后再收尾
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    while let Some(item) = potato::grpc::Streaming::try_recv(&mut s) {
+    while let Ok(item) = s.try_recv() {
         got.push(item.expect("stream item"));
     }
     assert_eq!(got.len(), 3);

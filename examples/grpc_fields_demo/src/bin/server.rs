@@ -264,7 +264,7 @@ impl Fields for EchoFields {
         tag: String,
     ) -> Result<Streaming<Inner>> {
         // 后台泵推送：方法立即返回 rx，避免 send 阻塞在缓冲满而 rx 尚未返回
-        let (tx, rx) = Streaming::channel(4);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             for i in 0..value.max(0) {
                 let msg = Inner {
@@ -285,7 +285,7 @@ impl Fields for EchoFields {
         base: TopLevelEnum,
     ) -> Result<Streaming<EnumMsg>> {
         // 后台泵推送：同 stream_inner，避免缓冲满阻塞 rx 返回
-        let (tx, rx) = Streaming::channel(4);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             for i in 0..count.max(0) {
                 let level = match i % 3 {

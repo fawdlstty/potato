@@ -480,18 +480,25 @@ pub struct FrameView<'a> {
     pub payload: &'a [u8],
 }
 
+/// 从缓冲头部窥探一帧的 flag 与总长（含 5 字节头）；头部不完整或长度
+/// 溢出返回 None。整包解析（`parse_frames`）与客户端增量取帧共用。
+#[inline]
+pub fn peek_frame_header(buf: &[u8]) -> Option<(u8, usize)> {
+    if buf.len() < FRAME_HEADER_LEN {
+        return None;
+    }
+    let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    let total = FRAME_HEADER_LEN.checked_add(len)?;
+    Some((buf[0], total))
+}
+
 /// 解析完整 body 中的全部帧（请求体/缓冲响应体形态）。帧不完整或长度
 /// 越界即报错，不做流式截断猜测。
 pub fn parse_frames(body: &[u8]) -> Result<Vec<FrameView<'_>>, DecodeError> {
     let mut frames = Vec::new();
     let mut rest = body;
     while !rest.is_empty() {
-        if rest.len() < FRAME_HEADER_LEN {
-            return Err(DecodeError::truncated_frame());
-        }
-        let flag = rest[0];
-        let len = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
-        let total = FRAME_HEADER_LEN.checked_add(len).ok_or_else(DecodeError::truncated_frame)?;
+        let (flag, total) = peek_frame_header(rest).ok_or_else(DecodeError::truncated_frame)?;
         if rest.len() < total {
             return Err(DecodeError::truncated_frame());
         }

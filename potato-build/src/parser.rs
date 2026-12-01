@@ -378,7 +378,9 @@ impl Parser {
         }
     }
 
-    /// `stream` 流标记：`stream.X` 形态是类型名首段（非标记）。
+    /// `stream` 流标记的歧义消解：`stream.X` 形态里 stream 是类型名首段
+    /// （吞掉该 token 后返回 false，交由后续 eat_type_name 接管 `.` 链）；
+    /// `stream` 后紧跟非 `.`（如 `)`）时才是流标记（吞掉并返回 true）。
     fn try_stream_marker(&mut self) -> bool {
         match (self.peek(), self.peek_at(1)) {
             (Some(Tok::Ident(s)), Some(Tok::Sym('.'))) if s == "stream" => {

@@ -4,7 +4,7 @@ use std::io::IoSlice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 #[cfg(feature = "tls")]
@@ -133,89 +133,6 @@ impl HttpStream {
         })
     }
 
-    pub async fn read_exact(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
-        Ok(match self {
-            HttpStream::Tcp(s) => s.read_exact(buf).await?,
-            #[cfg(feature = "tls")]
-            HttpStream::ServerTls(s) => s.read_exact(buf).await?,
-            #[cfg(feature = "tls")]
-            HttpStream::ClientTls(s) => s.read_exact(buf).await?,
-            HttpStream::DuplexStream(s) => s.read_exact(buf).await?,
-            HttpStream::WithPreRead {
-                stream,
-                pre_read_data,
-            } => {
-                if !pre_read_data.is_empty() {
-                    // read_exact semantics: keep draining the pre-read buffer
-                    // (then the underlying stream) until buf is full.
-                    let mut filled = std::cmp::min(pre_read_data.len(), buf.len());
-                    buf[..filled].copy_from_slice(&pre_read_data[..filled]);
-                    pre_read_data.drain(..filled);
-                    while filled < buf.len() {
-                        let n = match stream.as_mut() {
-                            HttpStream::Tcp(s) => s.read(&mut buf[filled..]).await?,
-                            #[cfg(feature = "tls")]
-                            HttpStream::ServerTls(s) => s.read(&mut buf[filled..]).await?,
-                            #[cfg(feature = "tls")]
-                            HttpStream::ClientTls(s) => s.read(&mut buf[filled..]).await?,
-                            HttpStream::DuplexStream(s) => s.read(&mut buf[filled..]).await?,
-                            HttpStream::WithPreRead { .. } => {
-                                return Err(anyhow::Error::msg(
-                                    "nested WithPreRead stream is not supported",
-                                ));
-                            }
-                            HttpStream::RateLimited(s) => {
-                                Box::pin(s.read(&mut buf[filled..])).await?
-                            }
-                        };
-                        if n == 0 {
-                            return Err(anyhow::Error::msg("connection closed"));
-                        }
-                        filled += n;
-                    }
-                    buf.len()
-                } else {
-                    match stream.as_mut() {
-                        HttpStream::Tcp(s) => s.read_exact(buf).await?,
-                        #[cfg(feature = "tls")]
-                        HttpStream::ServerTls(s) => s.read_exact(buf).await?,
-                        #[cfg(feature = "tls")]
-                        HttpStream::ClientTls(s) => s.read_exact(buf).await?,
-                        HttpStream::DuplexStream(s) => s.read_exact(buf).await?,
-                        HttpStream::WithPreRead { .. } => {
-                            return Err(anyhow::Error::msg(
-                                "nested WithPreRead stream is not supported",
-                            ));
-                        }
-                        HttpStream::RateLimited(s) => {
-                            // RateLimitedStream 没有 read_exact，需要自己实现
-                            let mut read = 0;
-                            while read < buf.len() {
-                                let n = s.read(&mut buf[read..]).await?;
-                                if n == 0 {
-                                    return Err(anyhow::Error::msg("connection closed"));
-                                }
-                                read += n;
-                            }
-                            read
-                        }
-                    }
-                }
-            }
-            HttpStream::RateLimited(s) => {
-                let mut read = 0;
-                while read < buf.len() {
-                    let n = s.read(&mut buf[read..]).await?;
-                    if n == 0 {
-                        return Err(anyhow::Error::msg("connection closed"));
-                    }
-                    read += n;
-                }
-                read
-            }
-        })
-    }
-
     pub async fn write_all(&mut self, buf: &[u8]) -> anyhow::Result<()> {
         match self {
             HttpStream::Tcp(s) => s.write_all(buf).await?,
@@ -260,40 +177,6 @@ impl HttpStream {
         Ok(())
     }
 
-    pub async fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> anyhow::Result<()> {
-        if bufs.is_empty() {
-            return Ok(());
-        }
-        match self {
-            HttpStream::Tcp(s) => write_all_vectored_inner(s, bufs).await?,
-            #[cfg(feature = "tls")]
-            HttpStream::ServerTls(s) => write_all_vectored_inner(s, bufs).await?,
-            #[cfg(feature = "tls")]
-            HttpStream::ClientTls(s) => write_all_vectored_inner(s, bufs).await?,
-            HttpStream::DuplexStream(s) => write_all_vectored_inner(s, bufs).await?,
-            HttpStream::WithPreRead { stream, .. } => match stream.as_mut() {
-                HttpStream::Tcp(s) => write_all_vectored_inner(s, bufs).await?,
-                #[cfg(feature = "tls")]
-                HttpStream::ServerTls(s) => write_all_vectored_inner(s, bufs).await?,
-                #[cfg(feature = "tls")]
-                HttpStream::ClientTls(s) => write_all_vectored_inner(s, bufs).await?,
-                HttpStream::DuplexStream(s) => write_all_vectored_inner(s, bufs).await?,
-                HttpStream::WithPreRead { .. } => return Err(anyhow::Error::msg("nested WithPreRead stream is not supported")),
-                HttpStream::RateLimited(s) => {
-                    for buf in bufs {
-                        s.write_all(buf).await?;
-                    }
-                }
-            },
-            HttpStream::RateLimited(s) => {
-                for buf in bufs {
-                    s.write_all(buf).await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub async fn write_all_vectored2(&mut self, a: &[u8], b: &[u8]) -> anyhow::Result<()> {
         match self {
             HttpStream::Tcp(s) => write_all_vectored2_inner(s, a, b).await?,
@@ -322,52 +205,6 @@ impl HttpStream {
         }
         Ok(())
     }
-}
-
-async fn write_all_vectored_inner<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    bufs: &[IoSlice<'_>],
-) -> anyhow::Result<()> {
-    let mut idx = 0usize;
-    let mut offset = 0usize;
-    while idx < bufs.len() {
-        // 首轮（offset==0 常态）直接把调用方切片交给 write_vectored：
-        // 内容与重建版逐条一致，省去 IoSlice 数组的 Vec 分配 + 整表拷贝。
-        // 仅部分写续传（offset>0，罕见）才重建剩余切片。
-        let n = if offset == 0 {
-            writer.write_vectored(&bufs[idx..]).await?
-        } else {
-            let mut slices = Vec::with_capacity(bufs.len() - idx);
-            slices.push(IoSlice::new(&bufs[idx][offset..]));
-            for b in &bufs[idx + 1..] {
-                slices.push(IoSlice::new(b));
-            }
-            writer.write_vectored(&slices).await?
-        };
-        if n == 0 {
-            return Err(anyhow::Error::msg("connection closed while writing"));
-        }
-
-        let mut written = n;
-        if offset > 0 {
-            let rem = bufs[idx].len() - offset;
-            if written < rem {
-                offset += written;
-                continue;
-            }
-            written -= rem;
-            idx += 1;
-            offset = 0;
-        }
-        while idx < bufs.len() && written >= bufs[idx].len() {
-            written -= bufs[idx].len();
-            idx += 1;
-        }
-        if idx < bufs.len() && written > 0 {
-            offset = written;
-        }
-    }
-    Ok(())
 }
 
 async fn write_all_vectored2_inner<W: AsyncWrite + Unpin>(
@@ -408,34 +245,6 @@ async fn write_all_vectored2_inner<W: AsyncWrite + Unpin>(
 }
 
 #[async_trait]
-pub trait TcpStreamExt: AsyncRead + AsyncWrite + Unpin + Send {
-    // async fn read_until(&mut self, uc: u8) -> Vec<u8> {
-    //     let mut buf = vec![];
-    //     while let Ok(c) = self.read_u8().await {
-    //         match c == uc {
-    //             true => break,
-    //             false => buf.push(c),
-    //         }
-    //     }
-    //     buf
-    // }
-
-    // async fn read_line(&mut self) -> String {
-    //     let mut line = String::from_utf8(self.read_until(b'\n').await).unwrap_or("".to_string());
-    //     if line.ends_with('\r') {
-    //         line.pop();
-    //     }
-    //     line
-    // }
-}
-
-impl TcpStreamExt for TcpStream {}
-#[cfg(feature = "tls")]
-impl TcpStreamExt for ClientTlsStream<TcpStream> {}
-#[cfg(feature = "tls")]
-impl TcpStreamExt for ServerTlsStream<TcpStream> {}
-
-#[async_trait]
 pub trait VecU8Ext {
     async fn extend_by_streams(&mut self, stream: &mut HttpStream) -> anyhow::Result<usize>;
 }
@@ -469,27 +278,6 @@ impl RateLimiter {
             max_rate_bits_per_sec,
             tokens: (max_rate_bits_per_sec as f64) / 10.0, // 初始令牌：1/10秒的量
             last_update: Instant::now(),
-        }
-    }
-
-    /// 获取等待时间（如果需要限速）
-    pub fn acquire(&mut self, bits: u64) -> Option<Duration> {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_update);
-        self.last_update = now;
-
-        // 补充令牌
-        let new_tokens = (self.max_rate_bits_per_sec as f64) * elapsed.as_secs_f64();
-        self.tokens = (self.tokens + new_tokens).min(self.max_rate_bits_per_sec as f64);
-
-        let bits_f64 = bits as f64;
-        if self.tokens >= bits_f64 {
-            self.tokens -= bits_f64;
-            None // 不需要等待
-        } else {
-            let deficit = bits_f64 - self.tokens;
-            let wait_secs = deficit / (self.max_rate_bits_per_sec as f64);
-            Some(Duration::from_secs_f64(wait_secs))
         }
     }
 
@@ -529,82 +317,6 @@ pub struct RateLimitedStream {
     outbound_limiter: Arc<Mutex<RateLimiter>>,
 }
 
-/// 统一的流类型，支持速率限制和普通流
-pub enum UnifiedStream {
-    Normal(Box<HttpStream>),
-    RateLimited(RateLimitedStream),
-}
-
-impl UnifiedStream {
-    pub async fn read(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
-        match self {
-            UnifiedStream::Normal(s) => s.read(buf).await,
-            UnifiedStream::RateLimited(s) => s.read(buf).await,
-        }
-    }
-
-    pub async fn write_all(&mut self, buf: &[u8]) -> anyhow::Result<()> {
-        match self {
-            UnifiedStream::Normal(s) => s.write_all(buf).await,
-            UnifiedStream::RateLimited(s) => s.write_all(buf).await,
-        }
-    }
-
-    pub async fn read_exact(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
-        match self {
-            UnifiedStream::Normal(s) => s.read_exact(buf).await,
-            UnifiedStream::RateLimited(s) => {
-                // RateLimitedStream 没有 read_exact，需要自己实现
-                let mut read = 0;
-                while read < buf.len() {
-                    let n = s.read(&mut buf[read..]).await?;
-                    if n == 0 {
-                        return Err(anyhow::Error::msg("connection closed"));
-                    }
-                    read += n;
-                }
-                Ok(read)
-            }
-        }
-    }
-
-    pub async fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> anyhow::Result<()> {
-        match self {
-            UnifiedStream::Normal(s) => s.write_all_vectored(bufs).await,
-            UnifiedStream::RateLimited(s) => {
-                // 对于速率限制，我们简单地顺序写入
-                for buf in bufs {
-                    s.write_all(buf).await?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub async fn write_all_vectored2(&mut self, a: &[u8], b: &[u8]) -> anyhow::Result<()> {
-        match self {
-            UnifiedStream::Normal(s) => s.write_all_vectored2(a, b).await,
-            UnifiedStream::RateLimited(s) => {
-                s.write_all(a).await?;
-                s.write_all(b).await
-            }
-        }
-    }
-
-    /// 转换为 HttpStream（用于兼容旧接口）
-    pub fn into_http_stream(self) -> HttpStream {
-        match self {
-            UnifiedStream::Normal(s) => *s,
-            UnifiedStream::RateLimited(s) => s.into_inner(),
-        }
-    }
-
-    /// 从 HttpStream 创建
-    pub fn from_http_stream(stream: HttpStream) -> Self {
-        UnifiedStream::Normal(Box::new(stream))
-    }
-}
-
 impl RateLimitedStream {
     pub fn new(
         stream: HttpStream,
@@ -620,34 +332,6 @@ impl RateLimitedStream {
 
     pub fn into_inner(self) -> HttpStream {
         *self.stream
-    }
-
-    /// 创建共享的速率限制器（用于双向限速）
-    pub fn new_shared(
-        stream: HttpStream,
-        inbound_rate_bits_per_sec: u64,
-        outbound_rate_bits_per_sec: u64,
-    ) -> (Self, Arc<Mutex<RateLimiter>>, Arc<Mutex<RateLimiter>>) {
-        let inbound_limiter = Arc::new(Mutex::new(RateLimiter::new(inbound_rate_bits_per_sec)));
-        let outbound_limiter = Arc::new(Mutex::new(RateLimiter::new(outbound_rate_bits_per_sec)));
-        let limited_stream = Self {
-            stream: Box::new(stream),
-            inbound_limiter: inbound_limiter.clone(),
-            outbound_limiter: outbound_limiter.clone(),
-        };
-        (limited_stream, inbound_limiter, outbound_limiter)
-    }
-
-    pub fn from_shared(
-        stream: HttpStream,
-        inbound_limiter: Arc<Mutex<RateLimiter>>,
-        outbound_limiter: Arc<Mutex<RateLimiter>>,
-    ) -> Self {
-        Self {
-            stream: Box::new(stream),
-            inbound_limiter,
-            outbound_limiter,
-        }
     }
 
     pub async fn read(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {

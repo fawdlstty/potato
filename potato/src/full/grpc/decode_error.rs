@@ -9,11 +9,6 @@ pub enum DecodeError {
     InvalidVarint,
     InvalidTag,
     InvalidUtf8,
-    WireTypeMismatch {
-        field: u32,
-        expected: u8,
-        got: u8,
-    },
     DepthExceeded,
     TruncatedFrame,
     InvalidWellKnown(String),
@@ -38,13 +33,6 @@ impl DecodeError {
     pub fn truncated_frame() -> Self {
         DecodeError::TruncatedFrame
     }
-    pub fn wire_mismatch(field: u32, expected: u8, got: u8) -> Self {
-        DecodeError::WireTypeMismatch {
-            field,
-            expected,
-            got,
-        }
-    }
     pub fn invalid_well_known(msg: impl Into<String>) -> Self {
         DecodeError::InvalidWellKnown(msg.into())
     }
@@ -57,14 +45,6 @@ impl fmt::Display for DecodeError {
             DecodeError::InvalidVarint => write!(f, "invalid varint"),
             DecodeError::InvalidTag => write!(f, "invalid field tag"),
             DecodeError::InvalidUtf8 => write!(f, "invalid utf-8 in string field"),
-            DecodeError::WireTypeMismatch {
-                field,
-                expected,
-                got,
-            } => write!(
-                f,
-                "wire type mismatch on field {field}: expected {expected}, got {got}"
-            ),
             DecodeError::DepthExceeded => write!(f, "nesting depth limit exceeded"),
             DecodeError::TruncatedFrame => write!(f, "truncated grpc frame"),
             DecodeError::InvalidWellKnown(msg) => write!(f, "invalid well-known value: {msg}"),
@@ -80,8 +60,6 @@ mod tests {
 
     #[test]
     fn display_forms() {
-        let e = DecodeError::wire_mismatch(3, 0, 2);
-        assert!(e.to_string().contains("field 3"));
         assert!(DecodeError::invalid_well_known("bad time").to_string().contains("bad time"));
         assert!(DecodeError::truncated_frame().to_string().contains("frame"));
     }

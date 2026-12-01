@@ -68,14 +68,6 @@ impl core::str::FromStr for HttpMethod {
     }
 }
 
-impl HttpMethod {
-    /// 从字符串解析 HTTP 方法
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
-        <Self as core::str::FromStr>::from_str(s).ok()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // HttpRequest
 // ---------------------------------------------------------------------------
@@ -184,43 +176,31 @@ impl HttpResponse {
         }
     }
 
-    /// 创建 text/plain 响应
-    pub fn text(body: impl Into<String>) -> Self {
-        let body = body.into();
+    /// 带 Content-Type 的 200 响应（text/json/html 三态共用）
+    fn with_content_type(content_type: &str, body: impl Into<String>) -> Self {
         Self {
             http_code: 200,
             headers: alloc::vec![(
                 String::from("Content-Type"),
-                String::from("text/plain; charset=utf-8"),
+                String::from(content_type),
             )],
-            body: body.into_bytes(),
+            body: body.into().into_bytes(),
         }
+    }
+
+    /// 创建 text/plain 响应
+    pub fn text(body: impl Into<String>) -> Self {
+        Self::with_content_type("text/plain; charset=utf-8", body)
     }
 
     /// 创建 application/json 响应
     pub fn json(body: impl Into<String>) -> Self {
-        let body = body.into();
-        Self {
-            http_code: 200,
-            headers: alloc::vec![(
-                String::from("Content-Type"),
-                String::from("application/json"),
-            )],
-            body: body.into_bytes(),
-        }
+        Self::with_content_type("application/json", body)
     }
 
     /// 创建 text/html 响应
     pub fn html(body: impl Into<String>) -> Self {
-        let body = body.into();
-        Self {
-            http_code: 200,
-            headers: alloc::vec![(
-                String::from("Content-Type"),
-                String::from("text/html; charset=utf-8"),
-            )],
-            body: body.into_bytes(),
-        }
+        Self::with_content_type("text/html; charset=utf-8", body)
     }
 
     /// 创建 404 Not Found 响应

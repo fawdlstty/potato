@@ -1,13 +1,12 @@
 //! gRPC 服务端公共部分：content-type 解析、分发执行（解压/超时/编解码
 //! 协商）。传输层（h2 / h1）负责各自的帧写出与 trailers 形态。
 
-use super::compress::{gzip_decompress, RequestCompression};
+use super::compress::{gzip_compress, gzip_decompress, percent_encode_message, RequestCompression};
 use super::context::GrpcContext;
 use super::registry::{grpc_enabled, lookup_dispatch, GrpcDispatchRef, MessageCodec, GrpcResponse};
 use super::status::{Result, Status};
 use super::wire;
 use crate::HttpRequest;
-use std::pin::Pin;
 
 /// 一次请求识别出的 gRPC 形态
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,42 +112,91 @@ pub(crate) fn extract_request_payload<'a>(
     let Some(frame) = frame else {
         return Err(Status::internal("missing request message frame"));
     };
-    let mut payload: Vec<u8>;
-    if info.text {
-        // text 分帧形态（调用方未整体解码时）由 base64_decode 闭包解；
-        // 整体解码形态（h1）调用方传恒 None 闭包，此处直取已解码载荷
-        payload = base64_decode(frame.payload).unwrap_or_else(|| frame.payload.to_vec());
-    } else {
-        payload = frame.payload.to_vec();
-    }
     if let RequestCompression::Unsupported(name) = request_encoding {
         return Err(Status::internal(format!(
             "unsupported grpc-encoding: {name}"
         )));
     }
+    // text 分帧形态（调用方未整体解码时）先整体 base64 解码；整体解码形态
+    // （h1）调用方传恒 None 闭包，此处直取已解码载荷
+    let owned;
+    let raw: &[u8] = if info.text {
+        owned = base64_decode(frame.payload).unwrap_or_else(|| frame.payload.to_vec());
+        &owned
+    } else {
+        frame.payload
+    };
+    // 压缩载荷直接从切片解压，避免中间整拷；未压缩才需要拥有所有权
     let header_gzip = matches!(request_encoding, RequestCompression::Gzip);
     if frame.flag & wire::FLAG_COMPRESSED != 0 || header_gzip {
-        payload = gzip_decompress(&payload)?;
+        gzip_decompress(raw)
+    } else {
+        Ok(raw.to_vec())
     }
-    Ok(payload)
 }
 
-/// 传输层通用：把 [`GrpcResponse`] 统一成「逐消息 Result 流 + 最终
-/// 状态」便于两侧共享写出循环。
-pub(crate) enum ResponseFlow {
-    /// 已编码的单消息（unary 成功）
-    Unary(Vec<u8>),
-    /// 服务端流
-    Streaming(Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>>> + Send>>),
-    /// 直接错误（无消息）
-    Failed(Status),
+/// 全量请求头快照（GrpcContext metadata 形态，保持原始大小写）。
+pub(crate) fn snapshot_headers(req: &HttpRequest) -> Vec<(String, String)> {
+    req.headers
+        .iter()
+        .map(|(k, v)| (k.to_str().to_string(), v.as_str().to_string()))
+        .collect()
 }
 
-pub(crate) fn response_flow(response: GrpcResponse) -> ResponseFlow {
-    match response {
-        GrpcResponse::Message(payload) => ResponseFlow::Unary(payload),
-        GrpcResponse::Stream(stream) => ResponseFlow::Streaming(stream),
-        GrpcResponse::Error(status) => ResponseFlow::Failed(status),
+/// 解帧后的统一分发：解析消息帧、提取载荷（含压缩/base64）、注入上下文
+/// 执行。h1/h2 传输层拿到请求体后一行调用；h1 整体解码形态传恒 None 闭包。
+pub(crate) async fn dispatch_request(
+    dispatch: GrpcDispatchRef,
+    path: &str,
+    info: &GrpcRequestInfo,
+    body: &[u8],
+    request_encoding: RequestCompression,
+    ctx: GrpcContext,
+    base64_decode_frame: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> GrpcResponse {
+    match wire::parse_frames(body) {
+        Ok(frames) => {
+            match extract_request_payload(&frames, info, request_encoding, base64_decode_frame) {
+                Ok(payload) => run_dispatch(dispatch, path, ctx, info.codec, payload).await,
+                Err(status) => GrpcResponse::Error(status),
+            }
+        }
+        Err(e) => GrpcResponse::Error(Status::internal(format!("malformed grpc frames: {e}"))),
+    }
+}
+
+/// grpc-status / grpc-message 状态字段对（h1 尾帧文本与 h2 trailers /
+/// trailers-only 共用同一构造规则；message 为空省略）。
+pub(crate) fn status_fields(status: &Status) -> (String, Option<String>) {
+    (
+        status.code.to_string(),
+        (!status.message.is_empty()).then(|| percent_encode_message(&status.message)),
+    )
+}
+
+/// 帧原始字节（压缩标记 + 加帧，不编码；压缩失败回落未压缩）
+pub(crate) fn encode_frame_raw(payload: Vec<u8>, compress: bool) -> Vec<u8> {
+    let (flag, payload) = if compress && !payload.is_empty() {
+        match gzip_compress(&payload) {
+            Ok(p) => (wire::FLAG_DATA | wire::FLAG_COMPRESSED, p),
+            Err(_) => (wire::FLAG_DATA, payload),
+        }
+    } else {
+        (wire::FLAG_DATA, payload)
+    };
+    let mut framed = Vec::with_capacity(wire::frame_len(payload.len()));
+    wire::write_frame(&mut framed, flag, &payload);
+    framed
+}
+
+/// 单条消息 -> 线上数据帧字节（压缩 -> 加帧 -> 可选 base64）；
+/// 压缩与否以帧标志位（FLAG_COMPRESSED）标记，空消息不压缩
+pub(crate) fn encode_message_frame(text: bool, payload: Vec<u8>, compress: bool) -> Vec<u8> {
+    let frame = encode_frame_raw(payload, compress);
+    if text {
+        crate::full::grpc::base64_encode(&frame).into_bytes()
+    } else {
+        frame
     }
 }
 

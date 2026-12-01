@@ -7,32 +7,29 @@ pub mod websocket;
 use serde::{Deserialize, Serialize};
 
 /// 信令方法枚举
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SignalingMethod {
     // 房间管理
-    CreateRoom,
     JoinRoom,
     LeaveRoom,
 
-    // WebRTC信令
-    Offer,
+    // WebRTC信令（Answer 仅作为服务端响应的方法名）
     Answer,
     IceCandidate,
 
     // 媒体控制
     Publish,
     Subscribe,
-    Unpublish,
-    Unsubscribe,
-
-    // DataChannel
-    CreateDataChannel,
-    DataChannelMessage,
 }
 
 /// 信令消息结构(JSON-RPC 2.0格式)
-#[derive(Serialize, Deserialize, Debug, Clone)]
+///
+/// 反序列化时按 `method` 显式分发解析 `params`：此前 params 用
+/// `#[serde(untagged)]` 按声明序试解，首个变体只要求 room_id 字段
+/// （未知字段被忽略），导致 join_room/ice_candidate 等消息全部被解析
+/// 成首个变体、信令各分支永不可达。
+#[derive(Serialize, Debug, Clone)]
 pub struct SignalingMessage {
     pub jsonrpc: String,
     pub method: SignalingMethod,
@@ -40,29 +37,24 @@ pub struct SignalingMessage {
     pub id: Option<u64>,
 }
 
-/// 信令参数(使用untagged自动解析)
-#[derive(Serialize, Deserialize, Debug, Clone)]
+/// 信令参数
+///
+/// 变体选择由 `SignalingMessage` 的反序列化按 `method` 完成；
+/// 构造请求或解析响应时直接使用对应变体。
+///
+/// `untagged` 仅为序列化形态服务：线上 `params` 必须是裸参数对象
+/// （而非 `{"JoinRoom":{...}}` 外部标签形态）。**禁止直接对本枚举做
+/// 反序列化**——untagged 按声明序试解会复活变体遮蔽问题，解析必须
+/// 经 `SignalingMessage` 的手动 `Deserialize` 按 `method` 分发。
+#[derive(Serialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum SignalingParams {
-    CreateRoom(CreateRoomParams),
     JoinRoom(JoinRoomParams),
     LeaveRoom(LeaveRoomParams),
-    Offer(SdpParams),
     Answer(SdpParams),
     IceCandidate(IceCandidateParams),
     Publish(PublishParams),
     Subscribe(SubscribeParams),
-    Unpublish(UnpublishParams),
-    Unsubscribe(UnsubscribeParams),
-    CreateDataChannel(CreateDataChannelParams),
-    DataChannelMessage(DataChannelMessageParams),
-}
-
-/// 创建房间参数
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct CreateRoomParams {
-    pub room_id: String,
-    pub max_peers: Option<u32>,
 }
 
 /// 加入房间参数
@@ -89,7 +81,7 @@ pub struct LeaveRoomParams {
     pub peer_id: String,
 }
 
-/// SDP参数(Offer/Answer)
+/// SDP参数(Answer响应)
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SdpParams {
     pub room_id: String,
@@ -126,37 +118,43 @@ pub struct SubscribeParams {
     pub sdp_type: Option<String>, // "offer" 或 "answer"
 }
 
-/// 停止推流参数
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct UnpublishParams {
-    pub room_id: String,
-    pub peer_id: String,
-}
+impl<'de> Deserialize<'de> for SignalingMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawMessage {
+            jsonrpc: String,
+            method: SignalingMethod,
+            #[serde(default)]
+            params: serde_json::Value,
+            id: Option<u64>,
+        }
 
-/// 停止订阅参数
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct UnsubscribeParams {
-    pub room_id: String,
-    pub publisher_id: String,
-    pub subscriber_id: String,
-}
-
-/// 创建DataChannel参数
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct CreateDataChannelParams {
-    pub room_id: String,
-    pub peer_id: String,
-    pub label: String,
-}
-
-/// DataChannel消息参数
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct DataChannelMessageParams {
-    pub room_id: String,
-    pub peer_id: String,
-    pub label: String,
-    pub data: Vec<u8>,
-    pub is_text: bool,
+        let raw = RawMessage::deserialize(deserializer)?;
+        macro_rules! parse_params {
+            ($variant:ident) => {{
+                SignalingParams::$variant(
+                    serde_json::from_value(raw.params).map_err(serde::de::Error::custom)?,
+                )
+            }};
+        }
+        let params = match raw.method {
+            SignalingMethod::JoinRoom => parse_params!(JoinRoom),
+            SignalingMethod::LeaveRoom => parse_params!(LeaveRoom),
+            SignalingMethod::Answer => parse_params!(Answer),
+            SignalingMethod::IceCandidate => parse_params!(IceCandidate),
+            SignalingMethod::Publish => parse_params!(Publish),
+            SignalingMethod::Subscribe => parse_params!(Subscribe),
+        };
+        Ok(Self {
+            jsonrpc: raw.jsonrpc,
+            method: raw.method,
+            params,
+            id: raw.id,
+        })
+    }
 }
 
 impl SignalingMessage {

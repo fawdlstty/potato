@@ -82,54 +82,38 @@ impl Status {
         }
     }
 
-    pub fn cancelled(message: impl Into<String>) -> Self {
-        Self::new(Self::CANCELLED, message)
-    }
-    pub fn unknown(message: impl Into<String>) -> Self {
-        Self::new(Self::UNKNOWN, message)
-    }
-    pub fn invalid_argument(message: impl Into<String>) -> Self {
-        Self::new(Self::INVALID_ARGUMENT, message)
-    }
-    pub fn deadline_exceeded(message: impl Into<String>) -> Self {
-        Self::new(Self::DEADLINE_EXCEEDED, message)
-    }
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(Self::NOT_FOUND, message)
-    }
-    pub fn already_exists(message: impl Into<String>) -> Self {
-        Self::new(Self::ALREADY_EXISTS, message)
-    }
-    pub fn permission_denied(message: impl Into<String>) -> Self {
-        Self::new(Self::PERMISSION_DENIED, message)
-    }
-    pub fn resource_exhausted(message: impl Into<String>) -> Self {
-        Self::new(Self::RESOURCE_EXHAUSTED, message)
-    }
-    pub fn failed_precondition(message: impl Into<String>) -> Self {
-        Self::new(Self::FAILED_PRECONDITION, message)
-    }
-    pub fn aborted(message: impl Into<String>) -> Self {
-        Self::new(Self::ABORTED, message)
-    }
-    pub fn out_of_range(message: impl Into<String>) -> Self {
-        Self::new(Self::OUT_OF_RANGE, message)
-    }
-    pub fn unimplemented(message: impl Into<String>) -> Self {
-        Self::new(Self::UNIMPLEMENTED, message)
-    }
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(Self::INTERNAL, message)
-    }
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self::new(Self::UNAVAILABLE, message)
-    }
-    pub fn data_loss(message: impl Into<String>) -> Self {
-        Self::new(Self::DATA_LOSS, message)
-    }
-    pub fn unauthenticated(message: impl Into<String>) -> Self {
-        Self::new(Self::UNAUTHENTICATED, message)
-    }
+}
+
+/// 16 个标准码的快捷构造器（`Status::internal("...")` 形态）逐码生成。
+macro_rules! status_ctor {
+    ($($name:ident => $code:ident;)*) => {
+        impl Status {
+            $(
+                pub fn $name(message: impl Into<String>) -> Self {
+                    Self::new(Self::$code, message)
+                }
+            )*
+        }
+    };
+}
+
+status_ctor! {
+    cancelled => CANCELLED;
+    unknown => UNKNOWN;
+    invalid_argument => INVALID_ARGUMENT;
+    deadline_exceeded => DEADLINE_EXCEEDED;
+    not_found => NOT_FOUND;
+    already_exists => ALREADY_EXISTS;
+    permission_denied => PERMISSION_DENIED;
+    resource_exhausted => RESOURCE_EXHAUSTED;
+    failed_precondition => FAILED_PRECONDITION;
+    aborted => ABORTED;
+    out_of_range => OUT_OF_RANGE;
+    unimplemented => UNIMPLEMENTED;
+    internal => INTERNAL;
+    unavailable => UNAVAILABLE;
+    data_loss => DATA_LOSS;
+    unauthenticated => UNAUTHENTICATED;
 }
 
 impl fmt::Display for Status {

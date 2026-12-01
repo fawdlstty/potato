@@ -13,7 +13,6 @@ use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::TrackLocal;
 
 pub type TrackLocalHandle = Arc<dyn TrackLocal>;
-pub type RoomTracks = HashMap<String, Vec<TrackLocalHandle>>;
 pub type RtpForwarderSender = tokio::sync::broadcast::Sender<Packet>;
 pub type RtpForwarders = HashMap<String, Arc<RtpForwarderSender>>;
 
@@ -22,7 +21,6 @@ pub struct Room {
     pub room_id: String,
     pub max_peers: u32,
     pub peers: Arc<Mutex<HashMap<String, Arc<Peer>>>>,
-    pub tracks: Arc<Mutex<RoomTracks>>,
     pub rtp_forwarders: Arc<Mutex<RtpForwarders>>,
 }
 
@@ -33,7 +31,6 @@ impl Room {
             room_id: room_id.to_string(),
             max_peers,
             peers: Arc::new(Mutex::new(HashMap::new())),
-            tracks: Arc::new(Mutex::new(HashMap::new())),
             rtp_forwarders: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -79,7 +76,6 @@ impl Room {
             return Err(anyhow!("Peer not found"));
         }
 
-        self.tracks.lock().await.remove(peer_id);
         self.rtp_forwarders
             .lock()
             .await
@@ -149,12 +145,6 @@ impl Room {
         Ok(())
     }
 
-    /// 添加Peer的轨道
-    pub async fn add_tracks(&self, peer_id: &str, tracks: Vec<TrackLocalHandle>) -> Result<()> {
-        self.tracks.lock().await.insert(peer_id.to_string(), tracks);
-        Ok(())
-    }
-
     /// 获取房间内所有Peer列表
     pub async fn get_peers_info(&self) -> Vec<PeerInfo> {
         self.peers
@@ -168,36 +158,9 @@ impl Room {
             .collect()
     }
 
-    /// 广播Peer加入事件
-    pub async fn broadcast_peer_joined(&self, new_peer_id: &str) -> Result<()> {
-        let peers = self.peers.lock().await;
-        for (peer_id, peer) in peers.iter() {
-            if peer_id != new_peer_id {
-                peer.notify_peer_joined(new_peer_id).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// 广播Peer离开事件
-    pub async fn broadcast_peer_left(&self, left_peer_id: &str) -> Result<()> {
-        let peers = self.peers.lock().await;
-        for (peer_id, peer) in peers.iter() {
-            if peer_id != left_peer_id {
-                peer.notify_peer_left(left_peer_id).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// 获取Peer
     pub async fn get_peer(&self, peer_id: &str) -> Option<Arc<Peer>> {
         self.peers.lock().await.get(peer_id).cloned()
-    }
-
-    /// 检查房间是否为空
-    pub async fn is_empty(&self) -> bool {
-        self.peers.lock().await.is_empty()
     }
 }
 

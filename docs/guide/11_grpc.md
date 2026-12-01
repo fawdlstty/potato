@@ -80,7 +80,7 @@ impl Greeter for MyGreeter {
 
     // server-streaming：返回 Streaming<T>；推荐后台泵推送，避免 send 阻塞返回
     async fn lots_of_replies(&self, name: String) -> Result<Streaming<HelloReply>> {
-        let (tx, rx) = Streaming::channel(16);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {
             for i in 0..5 {
                 if tx.send(Ok(HelloReply { message: Some(format!("[{i}] hi, {name}")), ..Default::default() })).await.is_err() {

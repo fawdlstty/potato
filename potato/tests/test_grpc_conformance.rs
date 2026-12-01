@@ -281,7 +281,7 @@ impl Fields for EchoFields {
         tag: String,
     ) -> Result<potato::grpc::Streaming<Inner>> {
         // 后台泵推送：方法立即返回 rx，避免 send 超过通道缓冲阻塞返回
-        let (tx, rx) = potato::grpc::Streaming::channel(4);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             for i in 0..value.max(0) {
                 let msg = Inner {
@@ -301,7 +301,7 @@ impl Fields for EchoFields {
         count: i32,
         base: TopLevelEnum,
     ) -> Result<potato::grpc::Streaming<pb::conformance::v1::EnumMsg>> {
-        let (tx, rx) = potato::grpc::Streaming::channel(4);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             for i in 0..count.max(0) {
                 let level = match i % 3 {

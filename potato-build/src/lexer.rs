@@ -114,7 +114,6 @@ impl Lexer {
     }
 
     fn read_number(&mut self) -> LexResult<Tok> {
-        let start = self.pos;
         let mut s = String::new();
         while let Some(c) = self.peek() {
             if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
@@ -124,7 +123,6 @@ impl Lexer {
                 break;
             }
         }
-        let _ = start;
         // 0x / 0X 十六进制
         if s.len() > 1 && (s.starts_with("0x") || s.starts_with("0X")) {
             return i64::from_str_radix(&s[2..], 16)

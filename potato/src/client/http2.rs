@@ -2,12 +2,13 @@
 #![cfg(feature = "http2")]
 
 use super::SERVER_STR;
+use super::{build_response, content_type_is_event_stream, define_client_method};
+use super::{define_session_method, http_method_of};
 use crate::utils::refstr::Headers;
 use crate::{HttpMethod, HttpRequest, HttpResponse, HttpResponseBody};
 use anyhow::anyhow;
 use bytes::Bytes;
 use std::str::FromStr;
-use std::sync::Arc;
 use tokio::sync::mpsc;
 
 type H2Sender = h2::client::SendRequest<Bytes>;
@@ -21,22 +22,7 @@ pub struct H2SessionImpl {
 impl H2SessionImpl {
     /// TLS + ALPN h2 会话（既有语义，get!/post! 等 h2 客户端入口使用）
     pub async fn new(host: String, port: u16) -> anyhow::Result<Self> {
-        use tokio::net::TcpStream;
-        use tokio_rustls::rustls::pki_types::ServerName;
-        use tokio_rustls::TlsConnector;
-
-        // 创建 TLS 配置，ALPN 协议设置为 h2
-        let mut root_cert = tokio_rustls::rustls::RootCertStore::empty();
-        root_cert.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = tokio_rustls::rustls::ClientConfig::builder()
-            .with_root_certificates(root_cert)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-
-        let connector = TlsConnector::from(Arc::new(config));
-        let dnsname = ServerName::try_from(host.clone())?;
-        let tcp_stream = TcpStream::connect((host.as_str(), port)).await?;
-        let tls_stream = connector.connect(dnsname, tcp_stream).await?;
+        let tls_stream = super::connect_host_tls(&host, port, &[b"h2"]).await?;
 
         // 执行 HTTP/2 握手
         let (sender, connection) = h2::client::handshake(tls_stream).await?;
@@ -76,58 +62,6 @@ impl H2SessionImpl {
 
 pub struct H2Session {
     pub sess_impl: Option<H2SessionImpl>,
-}
-
-macro_rules! define_h2_session_method {
-    ($fn_name:ident, $method:ident) => {
-        pub async fn $fn_name(
-            &mut self,
-            url: &str,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            let (mut req, _) = self.new_request(HttpMethod::$method, url).await?;
-            for arg in args.into_iter() {
-                req.apply_header(arg);
-            }
-            self.do_request(req).await
-        }
-    };
-
-    ($fn_name:ident, $fn_name2:ident, $fn_name3:ident, $method:ident) => {
-        pub async fn $fn_name(
-            &mut self,
-            url: &str,
-            body: Vec<u8>,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            let (mut req, _) = self.new_request(HttpMethod::$method, url).await?;
-            req.body = body.into();
-            for arg in args.into_iter() {
-                req.apply_header(arg);
-            }
-            self.do_request(req).await
-        }
-
-        pub async fn $fn_name2(
-            &mut self,
-            url: &str,
-            body: serde_json::Value,
-            mut args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            args.push(Headers::Content_Type("application/json".into()));
-            self.$fn_name(url, serde_json::to_vec(&body)?, args).await
-        }
-
-        pub async fn $fn_name3(
-            &mut self,
-            url: &str,
-            body: String,
-            mut args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            args.push(Headers::Content_Type("application/json".into()));
-            self.$fn_name(url, body.into_bytes(), args).await
-        }
-    };
 }
 
 impl Default for H2Session {
@@ -198,18 +132,7 @@ impl H2Session {
             uri_str.parse()?
         };
 
-        let method_str = match req.method {
-            HttpMethod::GET => http::Method::GET,
-            HttpMethod::POST => http::Method::POST,
-            HttpMethod::PUT => http::Method::PUT,
-            HttpMethod::DELETE => http::Method::DELETE,
-            HttpMethod::HEAD => http::Method::HEAD,
-            HttpMethod::OPTIONS => http::Method::OPTIONS,
-            HttpMethod::PATCH => http::Method::PATCH,
-            HttpMethod::CONNECT => http::Method::CONNECT,
-            HttpMethod::TRACE => http::Method::TRACE,
-            _ => http::Method::GET,
-        };
+        let method_str = http_method_of(&req.method);
 
         let mut builder = http::Request::builder().method(method_str).uri(uri);
 
@@ -254,13 +177,7 @@ impl H2Session {
         let is_sse = response_headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map(|(_, value)| {
-                value
-                    .split(';')
-                    .next()
-                    .map(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
-                    .unwrap_or(false)
-            })
+            .map(|(_, value)| content_type_is_event_stream(value))
             .unwrap_or(false);
 
         if is_sse {
@@ -281,14 +198,11 @@ impl H2Session {
                 }
             });
 
-            let mut res = HttpResponse::new();
-            res.http_code = status;
-            for (name, value) in response_headers.iter() {
-                res.headers
-                    .insert(name.clone().into(), value.clone().into());
-            }
-            res.body = HttpResponseBody::Stream(rx);
-            Ok(res)
+            Ok(build_response(
+                status,
+                &response_headers,
+                HttpResponseBody::Stream(rx),
+            ))
         } else {
             // 处理普通响应
             let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
@@ -298,74 +212,37 @@ impl H2Session {
                 let chunk = chunk_result?;
                 body_data.extend_from_slice(&chunk);
                 if body_data.len() > max_body_bytes {
-                    use anyhow::anyhow;
                     return Err(anyhow!(
                         "response body too large: exceeds {max_body_bytes} bytes"
                     ));
                 }
             }
 
-            let mut res = HttpResponse::new();
-            res.http_code = status;
-            for (name, value) in response_headers.iter() {
-                res.headers
-                    .insert(name.clone().into(), value.clone().into());
-            }
-            res.body = HttpResponseBody::Data(body_data);
-            Ok(res)
+            Ok(build_response(
+                status,
+                &response_headers,
+                HttpResponseBody::Data(body_data),
+            ))
         }
     }
 
-    define_h2_session_method!(get, GET);
-    define_h2_session_method!(post, post_json, post_json_str, POST);
-    define_h2_session_method!(put, put_json, put_json_str, PUT);
-    define_h2_session_method!(delete, DELETE);
-    define_h2_session_method!(head, HEAD);
-    define_h2_session_method!(options, OPTIONS);
-    define_h2_session_method!(patch, PATCH);
-    define_h2_session_method!(connect, CONNECT);
-    define_h2_session_method!(trace, TRACE);
+    define_session_method!(do_request, new_request, get, GET);
+    define_session_method!(do_request, new_request, post, post_json, post_json_str, POST);
+    define_session_method!(do_request, new_request, put, put_json, put_json_str, PUT);
+    define_session_method!(do_request, new_request, delete, DELETE);
+    define_session_method!(do_request, new_request, head, HEAD);
+    define_session_method!(do_request, new_request, options, OPTIONS);
+    define_session_method!(do_request, new_request, patch, PATCH);
+    define_session_method!(do_request, new_request, connect, CONNECT);
+    define_session_method!(do_request, new_request, trace, TRACE);
 }
 
-macro_rules! define_h2_client_method {
-    ($fn_name:ident) => {
-        pub async fn $fn_name(url: &str, args: Vec<Headers>) -> anyhow::Result<HttpResponse> {
-            H2Session::new().$fn_name(url, args).await
-        }
-    };
-    ($fn_name:ident, $fn_name2:ident, $fn_name3:ident) => {
-        pub async fn $fn_name(
-            url: &str,
-            body: Vec<u8>,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            H2Session::new().$fn_name(url, body, args).await
-        }
-
-        pub async fn $fn_name2(
-            url: &str,
-            body: serde_json::Value,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            H2Session::new().$fn_name2(url, body, args).await
-        }
-
-        pub async fn $fn_name3(
-            url: &str,
-            body: String,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            H2Session::new().$fn_name3(url, body, args).await
-        }
-    };
-}
-
-define_h2_client_method!(get);
-define_h2_client_method!(post, post_json, post_json_str);
-define_h2_client_method!(put, put_json, put_json_str);
-define_h2_client_method!(delete);
-define_h2_client_method!(head);
-define_h2_client_method!(options);
-define_h2_client_method!(patch);
-define_h2_client_method!(connect);
-define_h2_client_method!(trace);
+define_client_method!(H2Session, get);
+define_client_method!(H2Session, post, post_json, post_json_str);
+define_client_method!(H2Session, put, put_json, put_json_str);
+define_client_method!(H2Session, delete);
+define_client_method!(H2Session, head);
+define_client_method!(H2Session, options);
+define_client_method!(H2Session, patch);
+define_client_method!(H2Session, connect);
+define_client_method!(H2Session, trace);

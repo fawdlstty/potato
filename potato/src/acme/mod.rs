@@ -2,8 +2,6 @@
 //!
 //! 提供Let's Encrypt等ACME协议的自动证书申请、续期和热重载功能
 
-#![cfg(feature = "acme")]
-
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
     NewAccount, NewOrder, OrderStatus, RetryPolicy,
@@ -41,10 +39,7 @@ impl AcmeOptions {
 }
 
 /// TLS证书状态
-#[allow(dead_code)]
 struct TlsCertState {
-    cert_pem: String,
-    key_pem: String,
     acceptor: TlsAcceptor,
 }
 
@@ -56,15 +51,16 @@ pub struct DynamicTlsAcceptor {
 
 impl DynamicTlsAcceptor {
     pub fn new(cert_pem: &str, key_pem: &str) -> anyhow::Result<Self> {
-        let acceptor = Self::create_acceptor(cert_pem, key_pem)?;
-        let state = Arc::new(TlsCertState {
-            cert_pem: cert_pem.to_string(),
-            key_pem: key_pem.to_string(),
-            acceptor,
-        });
+        let state = Self::build_state(cert_pem, key_pem)?;
         Ok(Self {
             state: Arc::new(RwLock::new(state)),
         })
+    }
+
+    /// 构造新证书状态（解析PEM并创建acceptor）
+    fn build_state(cert_pem: &str, key_pem: &str) -> anyhow::Result<Arc<TlsCertState>> {
+        let acceptor = Self::create_acceptor(cert_pem, key_pem)?;
+        Ok(Arc::new(TlsCertState { acceptor }))
     }
 
     fn create_acceptor(cert_pem: &str, key_pem: &str) -> anyhow::Result<TlsAcceptor> {
@@ -89,12 +85,7 @@ impl DynamicTlsAcceptor {
     }
 
     pub async fn reload(&self, cert_pem: &str, key_pem: &str) -> anyhow::Result<()> {
-        let new_acceptor = Self::create_acceptor(cert_pem, key_pem)?;
-        let new_state = Arc::new(TlsCertState {
-            cert_pem: cert_pem.to_string(),
-            key_pem: key_pem.to_string(),
-            acceptor: new_acceptor,
-        });
+        let new_state = Self::build_state(cert_pem, key_pem)?;
         *self.state.write().await = new_state;
         Ok(())
     }
@@ -259,21 +250,21 @@ impl AcmeManager {
             "[ACME] Saving {} challenges for HTTP server",
             challenges.len()
         );
-        *self.challenges.write().await = challenges.clone();
+        *self.challenges.write().await = challenges;
 
-        // 标记挑战就绪（通知ACME服务器开始验证）
-        // 必须在保存challenges之后立即执行，以便HTTP服务器可以响应ACME验证请求
-        for challenge in &challenges {
-            println!("[ACME] Setting challenge ready: {}", challenge.token);
-            let mut authorizations = order.authorizations();
-            while let Some(result) = authorizations.next().await {
-                let mut authz = result?;
-                if let Some(mut ch) = authz.challenge(ChallengeType::Http01) {
-                    if ch.token == challenge.token {
-                        ch.set_ready().await?;
-                        println!("[ACME] Challenge set to ready");
-                    }
-                }
+        // 标记挑战就绪（通知ACME服务器开始验证）。
+        // 必须在保存challenges之后立即执行，以便HTTP服务器可以响应ACME验证请求；
+        // 单次遍历完成全部 set_ready，跳过已 Valid 的授权（与上方收集挑战口径一致）。
+        let mut authorizations = order.authorizations();
+        while let Some(result) = authorizations.next().await {
+            let mut authz = result?;
+            if matches!(authz.status, AuthorizationStatus::Valid) {
+                continue;
+            }
+            if let Some(mut ch) = authz.challenge(ChallengeType::Http01) {
+                println!("[ACME] Setting challenge ready: {}", ch.token);
+                ch.set_ready().await?;
+                println!("[ACME] Challenge set to ready");
             }
         }
 
@@ -307,45 +298,28 @@ impl AcmeManager {
     /// 注意：由于AcmeManager使用Arc<RwLock>存储challenges，
     /// 续签时更新的challenges会被HTTP服务器看到
     pub async fn start_renewal_loop(self, acceptor: DynamicTlsAcceptor) -> anyhow::Result<()> {
+        let cert_path = format!("{}/cert.pem", self.cert_dir);
         loop {
             // 每6小时检查一次
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
 
-            // 检查证书是否即将过期（30天内）
-            let cert_path = format!("{}/cert.pem", self.cert_dir);
-            if let Ok(_cert_pem) = std::fs::read_to_string(&cert_path) {
-                if Self::should_renew(&cert_path) {
-                    println!("[ACME] Certificate expiring soon, renewing...");
-                    match self.obtain_certificate().await {
-                        Ok((cert_pem, key_pem)) => {
-                            if let Err(e) = acceptor.reload(&cert_pem, &key_pem).await {
-                                eprintln!("[ACME] Failed to reload certificate: {e}");
-                            } else {
-                                println!("[ACME] Certificate renewed successfully");
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[ACME] Failed to renew certificate: {e}");
-                        }
-                    }
-                } else {
-                    println!("[ACME] Certificate still valid, next check in 6 hours");
-                }
-            } else {
-                // 证书文件不存在，尝试申请
-                println!("[ACME] Certificate file not found, applying for new certificate...");
+            // 证书文件缺失，或将在30天内过期（含已过期）时续期/申请
+            if !self.has_certificate() || Self::should_renew(&cert_path) {
+                println!("[ACME] Certificate missing or expiring soon, renewing...");
                 match self.obtain_certificate().await {
                     Ok((cert_pem, key_pem)) => {
                         if let Err(e) = acceptor.reload(&cert_pem, &key_pem).await {
                             eprintln!("[ACME] Failed to reload certificate: {e}");
                         } else {
-                            println!("[ACME] Certificate obtained and loaded successfully");
+                            println!("[ACME] Certificate renewed successfully");
                         }
                     }
                     Err(e) => {
-                        eprintln!("[ACME] Failed to obtain certificate: {e}");
+                        eprintln!("[ACME] Failed to renew certificate: {e}");
                     }
                 }
+            } else {
+                println!("[ACME] Certificate still valid, next check in 6 hours");
             }
         }
     }

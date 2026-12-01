@@ -12,12 +12,16 @@ use rand::RngExt as _;
 use syn::{parse_macro_input, Expr, ItemImpl};
 
 /// rpc 方法名 -> 路径常量名（PATH_SAY_HELLO）。
+/// 命名规则与 potato-build/src/service.rs 的 `path_const` 保持一致
+/// （两 crate 无依赖关系，各自实现、注释互指）。
 fn path_const_ident(method: &syn::Ident) -> syn::Ident {
     let snake = to_snake_case(&method.to_string());
     format_ident!("PATH_{}", snake.to_ascii_uppercase())
 }
 
 /// camelCase / snake_case -> snake_case。
+/// 与 potato-build/src/resolve.rs 的 `to_snake_case` 保持逐字一致的实现
+/// （两 crate 无依赖关系，不共享代码，改动任一侧需同步另一侧）。
 fn to_snake_case(name: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = name.chars().collect();

@@ -1,0 +1,33 @@
+[package]
+name = "worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# rustls-0_23：serve_actix 的 bind_rustls_0_23 入口（走 tokio-rustls 0.26，
+# 与下方 tokio-rustls 依赖统一为同一 rustls 0.23 实例，不引入第二个 TLS 栈）
+actix-web = { version = "4", features = ["rustls-0_23"] }
+anyhow = "1.0.104"
+axum = "0.8"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1"] }
+tower = "0.5"
+may = "0.3.46"
+may_minihttp = "0.1"
+# rustls：serve_ntex 的 bind_rustls 入口（rustls 0.23 同上统一实例）
+ntex = { version = "2.18.0", features = ["tokio", "rustls"] }
+potato = { path = "../../potato" }
+tokio = { version = "1.53.1", features = ["full"] }
+# TLS 压测支路（serve2 potato-tls 变体 / bench2 BENCH_TLS=1）
+rcgen = "0.14"
+# POTATO_ALLOC_LOG=3 分配采样回溯（定位每请求分配调用点，仅实验台用）
+backtrace = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+# 项11 分配器 ABBA：jemalloc 全局分配器（potato jemalloc feature 透传）
+[features]
+jemalloc = ["potato/jemalloc"]

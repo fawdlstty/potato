@@ -9,6 +9,7 @@ use super::compress::gzip_decompress;
 use super::status::{status_from_http_code, Result, Status};
 use super::streaming::Streaming;
 use super::wire;
+use tokio::sync::mpsc;
 use crate::client::http2::H2SessionImpl;
 use bytes::Bytes;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -209,29 +210,33 @@ impl GrpcChannel {
     }
 }
 
-/// 读取响应：状态行判定 + 消息帧提取 + trailers 状态判定（unary 收口）。
-async fn finish_unary_response(
-    response: http::Response<h2::RecvStream>,
-) -> Result<Vec<u8>> {
+/// 响应前导检查（unary 与 server-streaming 共用）：HTTP 状态行映射 +
+/// trailers-only 形态的错误状态判定。
+fn check_response_head(response: &http::Response<h2::RecvStream>) -> Result<()> {
     if !response.status().is_success() {
         return Err(Status::new(
             status_from_http_code(response.status().as_u16()),
             format!("http status {}", response.status().as_u16()),
         ));
     }
-    // trailers-only 形态：headers 直接带 grpc-status
     if let Some(status) = status_from_headers(response.headers()) {
         if !status.is_ok() {
             return Err(status);
         }
-        // 成功的 trailers-only = 空消息
+    }
+    Ok(())
+}
+
+/// 读取响应：状态行判定 + 消息帧提取 + trailers 状态判定（unary 收口）。
+async fn finish_unary_response(
+    response: http::Response<h2::RecvStream>,
+) -> Result<Vec<u8>> {
+    check_response_head(&response)?;
+    // trailers-only 形态：headers 直接带 grpc-status（错误已由前导检查
+    // 排除，成功的 trailers-only = 空消息）
+    if status_from_headers(response.headers()).is_some() {
         return Ok(Vec::new());
     }
-    let response_encoding = response
-        .headers()
-        .get("grpc-encoding")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
     let mut body = response.into_body();
     let mut buf: Vec<u8> = Vec::new();
     let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
@@ -262,7 +267,6 @@ async fn finish_unary_response(
     if frame.flag & wire::FLAG_COMPRESSED != 0 {
         payload = gzip_decompress(&payload)?;
     }
-    let _ = response_encoding;
     Ok(payload)
 }
 
@@ -270,19 +274,9 @@ async fn finish_unary_response(
 async fn spawn_response_stream(
     response: http::Response<h2::RecvStream>,
 ) -> Result<Streaming<Vec<u8>>> {
-    if !response.status().is_success() {
-        return Err(Status::new(
-            status_from_http_code(response.status().as_u16()),
-            format!("http status {}", response.status().as_u16()),
-        ));
-    }
-    if let Some(status) = status_from_headers(response.headers()) {
-        if !status.is_ok() {
-            return Err(status);
-        }
-    }
+    check_response_head(&response)?;
     // 压缩以帧标志位为准（gRPC 规范 compressed-flag）；响应头 grpc-encoding 仅作协商记录
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(16);
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>>>(16);
     let mut body = response.into_body();
     tokio::spawn(async move {
         let mut buf: Vec<u8> = Vec::new();
@@ -334,20 +328,16 @@ async fn spawn_response_stream(
             let _ = tx.send(Err(status)).await;
         }
     });
-    Ok(Streaming::from_receiver(rx))
+    Ok(rx)
 }
 
 /// 从累积缓冲头部取一帧（完整则取出并前移，不足返回 None）
+#[inline]
 fn take_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
-    if buf.len() < wire::FRAME_HEADER_LEN {
-        return None;
-    }
-    let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    let total = wire::FRAME_HEADER_LEN.checked_add(len)?;
+    let (flag, total) = wire::peek_frame_header(buf)?;
     if buf.len() < total {
         return None;
     }
-    let flag = buf[0];
     let payload = buf[wire::FRAME_HEADER_LEN..total].to_vec();
     buf.drain(..total);
     Some((flag, payload))

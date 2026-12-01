@@ -2,6 +2,7 @@
 
 use crate::webrtc::peer::Peer;
 use crate::webrtc::room::Room;
+use crate::webrtc::signaling::{IceCandidateParams, SignalingMessage, SignalingMethod, SignalingParams};
 use crate::webrtc::WebRTCConfig;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -17,13 +18,12 @@ use webrtc::peer_connection::{
 
 pub type PeerSenderMap = HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>;
 pub type PeerSenders = Arc<Mutex<PeerSenderMap>>;
-pub type SharedPeerSenders = Arc<tokio::sync::RwLock<Option<PeerSenders>>>;
 
 #[derive(Clone)]
 struct ServerPeerContext {
     room_id: String,
     peer_id: String,
-    peer_senders: SharedPeerSenders,
+    peer_senders: PeerSenders,
 }
 
 struct ServerPeerHandler {
@@ -34,27 +34,27 @@ struct ServerPeerHandler {
 
 impl ServerPeerHandler {
     async fn send_ice_candidate(&self, candidate: RTCIceCandidateInit) {
-        let senders_guard = self.context.peer_senders.read().await;
-        let Some(senders) = senders_guard.as_ref() else {
+        let senders = self.context.peer_senders.lock().await;
+        let Some(tx) = senders.get(&self.context.peer_id) else {
             return;
         };
-        let senders_lock = senders.lock().await;
-        if let Some(tx) = senders_lock.get(&self.context.peer_id) {
-            let ice_msg = serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "ice_candidate",
-                "params": {
-                    "room_id": self.context.room_id,
-                    "peer_id": self.context.peer_id,
-                    "candidate": candidate.candidate,
-                    "sdp_mid": candidate.sdp_mid.unwrap_or_default(),
-                    "sdp_mline_index": candidate.sdp_mline_index.unwrap_or(0),
-                },
-                "id": null,
-            });
-            if let Err(e) = tx.send(ice_msg.to_string()) {
-                eprintln!("发送ICE候选失败: {e}");
+        let msg = SignalingMessage::notification(
+            SignalingMethod::IceCandidate,
+            SignalingParams::IceCandidate(IceCandidateParams {
+                room_id: self.context.room_id.clone(),
+                peer_id: self.context.peer_id.clone(),
+                candidate: candidate.candidate,
+                sdp_mid: candidate.sdp_mid.unwrap_or_default(),
+                sdp_mline_index: candidate.sdp_mline_index.unwrap_or(0),
+            }),
+        );
+        match serde_json::to_string(&msg) {
+            Ok(json) => {
+                if let Err(e) = tx.send(json) {
+                    eprintln!("发送ICE候选失败: {e}");
+                }
             }
+            Err(e) => eprintln!("序列化ICE候选失败: {e}"),
         }
     }
 }
@@ -107,7 +107,8 @@ impl PeerConnectionEventHandler for ServerPeerHandler {
 pub struct WebRTCSFU {
     rooms: Arc<Mutex<HashMap<String, Arc<Room>>>>,
     config: WebRTCConfig,
-    peer_senders: SharedPeerSenders,
+    /// peer_id -> 信令连接消息通道，服务端 ICE 候选经此转发
+    peer_senders: PeerSenders,
     /// 防止重复启动空房间清理任务
     cleanup_started: std::sync::atomic::AtomicBool,
 }
@@ -121,7 +122,7 @@ impl WebRTCSFU {
         Self {
             rooms: Arc::new(Mutex::new(HashMap::new())),
             config,
-            peer_senders: Arc::new(tokio::sync::RwLock::new(None)),
+            peer_senders: Arc::new(Mutex::new(HashMap::new())),
             cleanup_started: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -155,15 +156,8 @@ impl WebRTCSFU {
         &self.config
     }
 
-    /// 设置peer发送器映射
-    pub fn set_peer_senders(&self, peer_senders: PeerSenders) {
-        if let Ok(mut guard) = self.peer_senders.try_write() {
-            *guard = Some(peer_senders);
-        }
-    }
-
-    /// 获取peer_senders的引用
-    pub fn get_peer_senders(&self) -> SharedPeerSenders {
+    /// 获取peer发送器映射
+    pub fn peer_senders(&self) -> PeerSenders {
         self.peer_senders.clone()
     }
 
@@ -257,11 +251,6 @@ impl WebRTCSFU {
     /// 获取房间
     pub async fn get_room(&self, room_id: &str) -> Option<Arc<Room>> {
         self.rooms.lock().await.get(room_id).cloned()
-    }
-
-    /// 移除空房间
-    pub async fn cleanup_empty_rooms(&self) -> Result<()> {
-        Self::cleanup_empty_rooms_in(&self.rooms).await
     }
 
     async fn cleanup_empty_rooms_in(rooms: &Mutex<HashMap<String, Arc<Room>>>) -> Result<()> {

@@ -32,7 +32,7 @@ pub use context::{current_grpc_context, GrpcCtxAccess, GrpcContext, Transport};
 pub use decode_error::DecodeError;
 pub use registry::{BoxGrpcFuture, GrpcDispatch, GrpcResponse, GrpcServiceFlag, MessageCodec};
 pub use status::{Result, Status};
-pub use streaming::Streaming;
+pub use streaming::{map_decode, Streaming};
 pub use well_known::{Any, WellKnown, WellKnownMessage};
 
 pub(crate) use registry::startup_prepare;
@@ -57,48 +57,6 @@ pub fn base64_decode(data: &str) -> Option<Vec<u8>> {
 /// 返回 `Err` 不 panic。公开薄入口：诊断工具与 fuzz 走同一实现。
 pub fn decompress_message(payload: &[u8]) -> Result<Vec<u8>> {
     compress::gzip_decompress(payload)
-}
-
-// 生成代码使用的 serde 缺省跳过判定（proto3 隐式 presence：默认值在
-// JSON 上省略，与 wire 编码一致）
-
-macro_rules! opt_absent_num {
-    ($name:ident, $ty:ty) => {
-        pub fn $name(v: &Option<$ty>) -> bool {
-            match v {
-                None => true,
-                Some(v) => *v == 0 as $ty,
-            }
-        }
-    };
-}
-
-opt_absent_num!(opt_absent_i32, i32);
-opt_absent_num!(opt_absent_i64, i64);
-opt_absent_num!(opt_absent_u32, u32);
-opt_absent_num!(opt_absent_u64, u64);
-opt_absent_num!(opt_absent_f32, f32);
-opt_absent_num!(opt_absent_f64, f64);
-
-pub fn opt_absent_string(v: &Option<String>) -> bool {
-    match v {
-        None => true,
-        Some(s) => s.is_empty(),
-    }
-}
-
-pub fn opt_absent_bytes(v: &Option<Vec<u8>>) -> bool {
-    match v {
-        None => true,
-        Some(b) => b.is_empty(),
-    }
-}
-
-pub fn opt_absent_bool(v: &Option<bool>) -> bool {
-    match v {
-        None => true,
-        Some(b) => !*b,
-    }
 }
 
 // ===== 生成代码的 canonical proto JSON 数值转码辅助 =====
@@ -147,56 +105,49 @@ pub fn json_u64(v: &serde_json::Value) -> std::result::Result<u64, String> {
     Err("expected uint64".to_string())
 }
 
-/// f64 JSON 编码（非有限值走 canonical 字符串形态）。
-pub fn json_f64(v: f64) -> serde_json::Value {
-    if v.is_finite() {
-        serde_json::Value::from(v)
-    } else if v.is_nan() {
-        serde_json::Value::String("NaN".to_string())
-    } else if v > 0.0 {
-        serde_json::Value::String("Infinity".to_string())
-    } else {
-        serde_json::Value::String("-Infinity".to_string())
-    }
+/// f32/f64 JSON 编解码宏（非有限值走 canonical 字符串形态，解码兼容
+/// 数字形态；f32 为 f64 的镜像）。
+macro_rules! json_float {
+    ($json_doc:expr, $json:ident, $parse_doc:expr, $parse:ident, $ty:ty) => {
+        #[doc = $json_doc]
+        pub fn $json(v: $ty) -> serde_json::Value {
+            if v.is_finite() {
+                serde_json::Value::from(v)
+            } else if v.is_nan() {
+                serde_json::Value::String("NaN".to_string())
+            } else if v > 0.0 {
+                serde_json::Value::String("Infinity".to_string())
+            } else {
+                serde_json::Value::String("-Infinity".to_string())
+            }
+        }
+        #[doc = $parse_doc]
+        pub fn $parse(v: &serde_json::Value) -> Option<$ty> {
+            if let Some(n) = v.as_f64() {
+                return Some(n as $ty);
+            }
+            match v.as_str() {
+                Some("NaN") => Some(<$ty>::NAN),
+                Some("Infinity") => Some(<$ty>::INFINITY),
+                Some("-Infinity") => Some(<$ty>::NEG_INFINITY),
+                Some(s) => s.parse().ok(),
+                None => None,
+            }
+        }
+    };
 }
 
-/// f32 JSON 编码。
-pub fn json_f32(v: f32) -> serde_json::Value {
-    if v.is_finite() {
-        serde_json::Value::from(v)
-    } else if v.is_nan() {
-        serde_json::Value::String("NaN".to_string())
-    } else if v > 0.0 {
-        serde_json::Value::String("Infinity".to_string())
-    } else {
-        serde_json::Value::String("-Infinity".to_string())
-    }
-}
-
-/// f64 JSON 解码（canonical 字符串形态 + 数字形态）。
-pub fn parse_json_f64(v: &serde_json::Value) -> Option<f64> {
-    if let Some(n) = v.as_f64() {
-        return Some(n);
-    }
-    match v.as_str() {
-        Some("NaN") => Some(f64::NAN),
-        Some("Infinity") => Some(f64::INFINITY),
-        Some("-Infinity") => Some(f64::NEG_INFINITY),
-        Some(s) => s.parse().ok(),
-        None => None,
-    }
-}
-
-/// f32 JSON 解码。
-pub fn parse_json_f32(v: &serde_json::Value) -> Option<f32> {
-    if let Some(n) = v.as_f64() {
-        return Some(n as f32);
-    }
-    match v.as_str() {
-        Some("NaN") => Some(f32::NAN),
-        Some("Infinity") => Some(f32::INFINITY),
-        Some("-Infinity") => Some(f32::NEG_INFINITY),
-        Some(s) => s.parse().ok(),
-        None => None,
-    }
-}
+json_float!(
+    "f64 JSON 编码（非有限值走 canonical 字符串形态）。",
+    json_f64,
+    "f64 JSON 解码（canonical 字符串形态 + 数字形态）。",
+    parse_json_f64,
+    f64
+);
+json_float!(
+    "f32 JSON 编码。",
+    json_f32,
+    "f32 JSON 解码。",
+    parse_json_f32,
+    f32
+);

@@ -18,7 +18,6 @@ use webrtc::peer_connection::{
 /// 房间信息
 #[derive(Debug, Clone)]
 pub struct RoomInfo {
-    pub room_id: String,
     pub peers: Vec<PeerInfo>,
 }
 
@@ -95,7 +94,7 @@ impl PeerConnectionEventHandler for ClientPeerHandler {
                         is_keyframe: false,
                     };
                     if let Err(e) = media_streams
-                        .dispatch_rtp_packet_direct(&stream_id, packet)
+                        .dispatch_rtp_packet(&stream_id, packet)
                         .await
                     {
                         eprintln!("发送媒体包失败: {e}");
@@ -109,15 +108,12 @@ impl PeerConnectionEventHandler for ClientPeerHandler {
 }
 
 /// WebRTC客户端
-#[allow(dead_code)]
 pub struct WebRTCClient {
     peer_connection: Arc<dyn PeerConnection>,
     signaling: Arc<WebSocketSignaling>,
     media_streams: Arc<MediaStreamManager>,
     context: Arc<RwLock<ClientContext>>,
     pub room: RoomInfo,
-    pub is_publishing: bool,
-    pub subscriptions: Vec<String>,
 }
 
 impl WebRTCClient {
@@ -158,11 +154,8 @@ impl WebRTCClient {
             media_streams,
             context,
             room: RoomInfo {
-                room_id: String::new(),
                 peers: Vec::new(),
             },
-            is_publishing: false,
-            subscriptions: Vec::new(),
         })
     }
 
@@ -185,7 +178,6 @@ impl WebRTCClient {
             context.room_id = Some(room_id.to_string());
             context.peer_id = Some(peer_id.clone());
         }
-        self.room.room_id = room_id.to_string();
 
         if let SignalingParams::JoinRoom(join_response) = response.params {
             if let Some(peers) = join_response.peers {
@@ -232,8 +224,20 @@ impl WebRTCClient {
             context.room_id = None;
             context.peer_id = None;
             self.room.peers.clear();
-            self.is_publishing = false;
-            self.subscriptions.clear();
+        }
+        Ok(())
+    }
+
+    /// 发送信令请求并将服务端返回的answer应用到本地PeerConnection
+    async fn request_and_apply_answer(
+        &self,
+        method: SignalingMethod,
+        params: SignalingParams,
+    ) -> Result<()> {
+        let response = self.signaling.request(method, params).await?;
+        if let SignalingParams::Answer(answer_params) = response.params {
+            let answer = RTCSessionDescription::answer(answer_params.sdp)?;
+            self.peer_connection.set_remote_description(answer).await?;
         }
         Ok(())
     }
@@ -260,21 +264,13 @@ impl WebRTCClient {
         };
 
         let params = crate::webrtc::signaling::PublishParams {
-            room_id: room_id.clone(),
+            room_id,
             peer_id: peer_id.clone(),
-            sdp: offer.sdp.clone(),
+            sdp: offer.sdp,
         };
-        let response = self
-            .signaling
-            .request(SignalingMethod::Publish, SignalingParams::Publish(params))
+        self.request_and_apply_answer(SignalingMethod::Publish, SignalingParams::Publish(params))
             .await?;
 
-        if let SignalingParams::Answer(answer_params) = response.params {
-            let answer = RTCSessionDescription::answer(answer_params.sdp)?;
-            self.peer_connection.set_remote_description(answer).await?;
-        }
-
-        self.is_publishing = true;
         println!("推流已启动 (peer: {})", peer_id);
         Ok(())
     }
@@ -343,27 +339,17 @@ impl<'a> SubscriptionBuilder<'a> {
         let params = crate::webrtc::signaling::SubscribeParams {
             room_id: self.room_id.clone(),
             publisher_id: self.publisher_id.clone(),
-            subscriber_id: subscriber_id.clone(),
-            sdp: Some(offer.sdp.clone()),
+            subscriber_id,
+            sdp: Some(offer.sdp),
             sdp_type: Some("offer".to_string()),
         };
 
-        let response = self
-            .client
-            .signaling
-            .request(
+        self.client
+            .request_and_apply_answer(
                 SignalingMethod::Subscribe,
                 SignalingParams::Subscribe(params),
             )
             .await?;
-
-        if let SignalingParams::Answer(answer_params) = response.params {
-            let answer = RTCSessionDescription::answer(answer_params.sdp)?;
-            self.client
-                .peer_connection
-                .set_remote_description(answer)
-                .await?;
-        }
 
         let stream_id = format!("{}_{media_type}", self.publisher_id);
         let config = if media_type == "video" {
@@ -383,7 +369,6 @@ impl<'a> SubscriptionBuilder<'a> {
             .media_streams
             .register_stream(&stream_id, config)
             .await?;
-        self.client.subscriptions.push(self.publisher_id.clone());
 
         Ok(MediaStreamSubscription {
             stream_id,

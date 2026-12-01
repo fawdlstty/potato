@@ -2,13 +2,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote, ToTokens};
 use syn::ItemFn;
 
-fn type_simplify(s: &str) -> String {
-    s.replace(" :: ", "::")
-        .replace(" <", "<")
-        .replace("< ", "<")
-        .replace(" >", ">")
-        .replace("> ", ">")
-}
+use crate::utils::StringExt as _;
 
 /// Generates the lightweight route wrapper for no_std mode.
 pub fn lite_http_handler(attr: TokenStream, input: TokenStream, method: &str) -> TokenStream {
@@ -21,7 +15,7 @@ pub fn lite_http_handler(attr: TokenStream, input: TokenStream, method: &str) ->
     let is_async = root_fn.sig.asyncness.is_some();
     let has_request_arg = root_fn.sig.inputs.iter().any(|arg| {
         if let syn::FnArg::Typed(arg) = arg {
-            let ty_str = type_simplify(&arg.ty.to_token_stream().to_string());
+            let ty_str = arg.ty.to_token_stream().to_string().type_simplify();
             ty_str == "& mut HttpRequest"
         } else {
             false

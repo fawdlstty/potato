@@ -6,6 +6,7 @@ pub mod http3;
 
 use super::SERVER_STR;
 use crate::utils::bytes::CompressExt;
+use crate::utils::chunked::{parse_chunked_size, read_chunked_line_end, read_chunked_payload};
 use crate::utils::path::strip_path_prefix;
 use crate::utils::refstr::{HeaderItem, Headers};
 use crate::utils::tcp_stream::HttpStream;
@@ -25,15 +26,19 @@ fn response_disallows_body(http_code: u16) -> bool {
     (100..200).contains(&http_code) || http_code == 204 || http_code == 304
 }
 
+/// Content-Type 是否指向 text/event-stream（h1/h2/h3 客户端共用）
+fn content_type_is_event_stream(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .map(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+        .unwrap_or(false)
+}
+
 fn is_sse_response(res: &HttpResponse) -> bool {
     let is_sse = res
         .get_header("Content-Type")
-        .map(|v| {
-            v.split(';')
-                .next()
-                .map(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
-                .unwrap_or(false)
-        })
+        .map(content_type_is_event_stream)
         .unwrap_or(false);
     let has_chunked = res
         .get_header("Transfer-Encoding")
@@ -42,41 +47,177 @@ fn is_sse_response(res: &HttpResponse) -> bool {
     is_sse && has_chunked
 }
 
+/// HttpMethod 映射为 http::Method（未知值回落 GET，h2/h3 客户端共用）
+#[cfg(any(feature = "http2", feature = "http3"))]
+fn http_method_of(method: &HttpMethod) -> http::Method {
+    match method {
+        HttpMethod::GET => http::Method::GET,
+        HttpMethod::POST => http::Method::POST,
+        HttpMethod::PUT => http::Method::PUT,
+        HttpMethod::DELETE => http::Method::DELETE,
+        HttpMethod::HEAD => http::Method::HEAD,
+        HttpMethod::OPTIONS => http::Method::OPTIONS,
+        HttpMethod::PATCH => http::Method::PATCH,
+        HttpMethod::CONNECT => http::Method::CONNECT,
+        HttpMethod::TRACE => http::Method::TRACE,
+        _ => http::Method::GET,
+    }
+}
+
+/// 由状态码与头列表构建 HttpResponse（h2/h3 客户端共用）
+#[cfg(any(feature = "http2", feature = "http3"))]
+fn build_response(
+    status: u16,
+    response_headers: &[(String, String)],
+    body: HttpResponseBody,
+) -> HttpResponse {
+    let mut res = HttpResponse::new();
+    res.http_code = status;
+    for (name, value) in response_headers {
+        res.headers.insert(name.clone().into(), value.clone().into());
+    }
+    res.body = body;
+    res
+}
+
+/// 从转发头推断上游是否为 https（正向代理两处共用）
+fn forward_proto_is_https(req: &HttpRequest) -> bool {
+    req.get_header("X-Forwarded-Proto")
+        .is_some_and(|proto| proto == "https")
+        || req.get_header("X-Forwarded-Proto-Https").is_some()
+}
+
+#[cfg(feature = "tls")]
+use tokio_rustls::client::TlsStream as ClientTlsStream;
+
+/// 构建校验 webpki-roots 的客户端 TLS 配置（alpn 可选：h1 空 / h2 / h3）
+#[cfg(feature = "tls")]
+fn client_tls_config(alpn_protocols: Vec<Vec<u8>>) -> tokio_rustls::rustls::ClientConfig {
+    let mut root_cert = tokio_rustls::rustls::RootCertStore::empty();
+    root_cert.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(root_cert)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols;
+    config
+}
+
+/// 建立带 ALPN 的客户端 TLS 连接（h1 复用与 h2 握手共用）
+#[cfg(feature = "tls")]
+async fn connect_host_tls(
+    host: &str,
+    port: u16,
+    alpn: &[&[u8]],
+) -> anyhow::Result<ClientTlsStream<TcpStream>> {
+    let config = client_tls_config(alpn.iter().map(|p| p.to_vec()).collect());
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let dnsname = rustls_pki_types::ServerName::try_from(host.to_string())?;
+    let tcp_stream = TcpStream::connect((host, port)).await?;
+    let stream = connector.connect(dnsname, tcp_stream).await?;
+    Ok(stream)
+}
+
+/// 建立到目标主机的客户端连接：TLS 或明文 TCP
+async fn connect_host(host: &str, port: u16, use_ssl: bool) -> anyhow::Result<HttpStream> {
+    match use_ssl {
+        #[cfg(feature = "tls")]
+        true => Ok(HttpStream::from_client_tls(
+            connect_host_tls(host, port, &[]).await?,
+        )),
+        #[cfg(not(feature = "tls"))]
+        true => Err(anyhow!("unsupported tls during non-tls build"))?,
+        false => {
+            let tcp_stream = TcpStream::connect((host, port)).await?;
+            Ok(HttpStream::from_tcp(tcp_stream))
+        }
+    }
+}
+
+/// 写出请求字节并 flush（flush 必须显式执行的原因见函数体注释）
+async fn write_request_to_stream(
+    stream: &mut HttpStream,
+    req: &HttpRequest,
+) -> anyhow::Result<()> {
+    stream.write_all(&req.as_bytes()).await?;
+    // 写完必须 flush：write_all 返回时密文可能仍滞留 tokio-rustls
+    // 内部缓冲（请求超过 socket 发送缓冲 ~64KiB 必现），不 flush 则
+    // 尾部永不发出，服务端按 Content-Length 等不到完整 body 后长挂
+    // 直至超时（实测部分上游服务回 502）。
+    stream.flush().await?;
+    Ok(())
+}
+
+/// 循环读取直到响应头完整；恶意上游永不补全响应头时按 max_header_bytes 截断
+async fn read_until_headers_complete(
+    stream: &mut HttpStream,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<(HttpResponse, usize)> {
+    loop {
+        if let Some((res, hdr_len)) = HttpResponse::from_headers_part(&buf[..])? {
+            return Ok((res, hdr_len));
+        }
+        // 恶意服务器可发送永不完整的响应头：限制 header 区大小
+        if buf.len() > crate::global_config::ServerConfig::get_max_header_bytes() {
+            return Err(anyhow!("response header section too large"));
+        }
+        let mut tmp_buf = [0u8; 4096];
+        let n = stream.read(&mut tmp_buf).await?;
+        if n == 0 {
+            return Err(anyhow!("connection closed"));
+        }
+        buf.extend_from_slice(&tmp_buf[..n]);
+    }
+}
+
+/// 读取响应头；若为 SSE 流式响应则把会话流替换为 duplex 并启动后台解码
+/// 任务，返回 `(响应, true)`。由 do_request / do_request_isolated 共用。
+async fn read_response_head_or_start_sse(
+    sess_impl: &mut SessionImpl,
+    buf: &mut Vec<u8>,
+    request_method: HttpMethod,
+) -> anyhow::Result<(HttpResponse, bool)> {
+    let (mut res, hdr_len) = read_until_headers_complete(&mut sess_impl.stream, buf).await?;
+    if request_method != HttpMethod::HEAD
+        && !response_disallows_body(res.http_code)
+        && is_sse_response(&res)
+    {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let body_buf = buf[hdr_len..].to_vec();
+        res.body = HttpResponseBody::Stream(rx);
+
+        let (duplex_stream, _) = tokio::io::duplex(1);
+        let stream = std::mem::replace(
+            &mut sess_impl.stream,
+            HttpStream::from_duplex_stream(duplex_stream),
+        );
+        tokio::spawn(async move {
+            _ = stream_chunked_body_to_channel(stream, body_buf, tx).await;
+        });
+        return Ok((res, true));
+    }
+    Ok((res, false))
+}
+
 async fn stream_chunked_body_to_channel(
     mut stream: HttpStream,
     mut buf: Vec<u8>,
     tx: Sender<Vec<u8>>,
 ) -> anyhow::Result<()> {
     // 恶意服务器可声明超大 chunk 滴数据：限制单 chunk 与元数据行大小
+    // （字节级解析循环与 full 侧请求/响应 read_chunked_body 共用
+    // utils::chunked；本侧 EOF 语义为干净结束）
     let max_body = crate::global_config::ServerConfig::get_max_body_bytes();
-    const MAX_METADATA_LINE_BYTES: usize = 16 * 1024;
     let mut total_body = 0usize;
     let mut cursor = 0usize;
     let mut tmp_buf = [0u8; 8192];
     loop {
-        let line_end = loop {
-            if let Some(pos) = buf[cursor..].windows(2).position(|part| part == b"\r\n") {
-                break cursor + pos;
-            }
-            if buf.len() - cursor >= MAX_METADATA_LINE_BYTES {
-                return Err(anyhow!("chunk metadata line too large"));
-            }
-            let n = stream.read(&mut tmp_buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            buf.extend_from_slice(&tmp_buf[..n]);
+        let Some(line_end) =
+            read_chunked_line_end(&mut buf, &mut stream, cursor, &mut tmp_buf, "metadata")
+                .await?
+        else {
+            return Ok(());
         };
-
-        let size_line = std::str::from_utf8(&buf[cursor..line_end])?;
-        let size_token = size_line
-            .split_once(';')
-            .map_or(size_line, |(size, _)| size)
-            .trim();
-        if size_token.is_empty() {
-            return Err(anyhow!("invalid chunk size"));
-        }
-        let chunk_size = usize::from_str_radix(size_token, 16)?;
+        let chunk_size = parse_chunked_size(&buf, cursor, line_end)?;
         cursor = line_end + 2;
 
         if chunk_size == 0 {
@@ -87,24 +228,12 @@ async fn stream_chunked_body_to_channel(
         }
         total_body += chunk_size;
 
-        let Some(chunk_end) = cursor.checked_add(chunk_size).and_then(|v| v.checked_add(2))
-        else {
-            return Err(anyhow!("chunk size overflow"));
-        };
-        while buf.len() < chunk_end {
-            let n = stream.read(&mut tmp_buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            buf.extend_from_slice(&tmp_buf[..n]);
-        }
-
-        if &buf[chunk_end - 2..chunk_end] != b"\r\n" {
-            return Err(anyhow!("invalid chunk terminator"));
+        if !read_chunked_payload(&mut buf, &mut stream, cursor, chunk_size, &mut tmp_buf).await? {
+            return Ok(());
         }
 
         if tx
-            .send(buf[cursor..chunk_end - 2].to_vec())
+            .send(buf[cursor..cursor + chunk_size].to_vec())
             .await
             .is_err()
         {
@@ -122,128 +251,64 @@ async fn stream_chunked_body_to_channel(
 /// 通用流式 body 读取函数，支持 chunked 和非 chunked 模式
 /// 将读取到的原始数据（chunked 会解码）发送到 channel
 async fn stream_body_to_channel(
-    mut stream: HttpStream,
-    mut buf: Vec<u8>,
+    stream: HttpStream,
+    buf: Vec<u8>,
     tx: Sender<Vec<u8>>,
     is_chunked: bool,
 ) -> anyhow::Result<()> {
     if is_chunked {
-        // chunked 模式：解析 chunk 并发送解码后的原始数据。
-        // 与 stream_chunked_body_to_channel 一致：限制元数据行、单 chunk
-        // 与累计大小，防止恶意上游 OOM 代理进程。
-        let max_body = crate::global_config::ServerConfig::get_max_body_bytes();
-        const MAX_METADATA_LINE_BYTES: usize = 16 * 1024;
-        let mut total_body = 0usize;
-        let mut cursor = 0usize;
-        let mut tmp_buf = [0u8; 8192];
-        loop {
-            let line_end = loop {
-                if let Some(pos) = buf[cursor..].windows(2).position(|part| part == b"\r\n") {
-                    break cursor + pos;
-                }
-                if buf.len() - cursor >= MAX_METADATA_LINE_BYTES {
-                    return Err(anyhow!("chunk metadata line too large"));
-                }
-                let n = stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    return Ok(());
-                }
-                buf.extend_from_slice(&tmp_buf[..n]);
-            };
-
-            let size_line = std::str::from_utf8(&buf[cursor..line_end])?;
-            let size_token = size_line
-                .split_once(';')
-                .map_or(size_line, |(size, _)| size)
-                .trim();
-            if size_token.is_empty() {
-                return Err(anyhow!("invalid chunk size"));
-            }
-            let chunk_size = usize::from_str_radix(size_token, 16)?;
-            cursor = line_end + 2;
-
-            if chunk_size == 0 {
-                return Ok(());
-            }
-            if chunk_size > max_body || total_body.saturating_add(chunk_size) > max_body {
-                return Err(anyhow!("response body too large: exceeds {max_body} bytes"));
-            }
-            total_body += chunk_size;
-
-            let Some(chunk_end) = cursor.checked_add(chunk_size).and_then(|v| v.checked_add(2))
-            else {
-                return Err(anyhow!("chunk size overflow"));
-            };
-            while buf.len() < chunk_end {
-                let n = stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    return Ok(());
-                }
-                buf.extend_from_slice(&tmp_buf[..n]);
-            }
-
-            if &buf[cursor + chunk_size..cursor + chunk_size + 2] != b"\r\n" {
-                return Err(anyhow!("invalid chunk terminator"));
-            }
-
-            let chunk_data = buf[cursor..cursor + chunk_size].to_vec();
-            if tx.send(chunk_data).await.is_err() {
-                return Ok(());
-            }
-
-            cursor += chunk_size + 2;
-            if cursor > 8192 {
-                buf.drain(..cursor);
-                cursor = 0;
-            }
+        // chunked 模式与 SSE 透传共用同一解码实现
+        return stream_chunked_body_to_channel(stream, buf, tx).await;
+    }
+    // 非 chunked 模式：直接转发已有数据和后续读取的数据
+    let mut stream = stream;
+    if !buf.is_empty() && tx.send(buf).await.is_err() {
+        return Ok(());
+    }
+    let mut tmp_buf = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut tmp_buf).await?;
+        if n == 0 {
+            break;
         }
-    } else {
-        // 非 chunked 模式：直接转发已有数据和后续读取的数据
-        if !buf.is_empty() && tx.send(buf).await.is_err() {
-            return Ok(());
-        }
-        let mut tmp_buf = [0u8; 8192];
-        loop {
-            let n = stream.read(&mut tmp_buf).await?;
-            if n == 0 {
-                break;
-            }
-            if tx.send(tmp_buf[..n].to_vec()).await.is_err() {
-                break;
-            }
+        if tx.send(tmp_buf[..n].to_vec()).await.is_err() {
+            break;
         }
     }
     Ok(())
 }
 
+/// 会话便捷方法族生成（h1/h2/h3 三类会话共用）：`$dispatch` 选择
+/// do_request / do_request_isolated，`$new_req` 为 new_request 类方法名
+/// （各会话的该方法统一返回 `(HttpRequest, _)` 元组形态）。
 macro_rules! define_session_method {
-    ($fn_name:ident, $method:ident) => {
+    ($dispatch:ident, $new_req:ident, $fn_name:ident, $method:ident) => {
         pub async fn $fn_name(
             &mut self,
             url: &str,
             args: Vec<Headers>,
         ) -> anyhow::Result<HttpResponse> {
-            let mut req = self.new_request(HttpMethod::$method, url).await?;
+            let (mut req, _) = self.$new_req(HttpMethod::$method, url).await?;
             for arg in args.into_iter() {
                 req.apply_header(arg);
             }
-            self.do_request(req).await
+            self.$dispatch(req).await
         }
     };
 
-    ($fn_name:ident, $fn_name2:ident, $fn_name3:ident, $method:ident) => {
+    ($dispatch:ident, $new_req:ident, $fn_name:ident, $fn_name2:ident, $fn_name3:ident, $method:ident) => {
         pub async fn $fn_name(
             &mut self,
             url: &str,
             body: Vec<u8>,
             args: Vec<Headers>,
         ) -> anyhow::Result<HttpResponse> {
-            let mut req = self.new_request(HttpMethod::$method, url).await?;
+            let (mut req, _) = self.$new_req(HttpMethod::$method, url).await?;
             req.body = body.into();
             for arg in args.into_iter() {
                 req.apply_header(arg);
             }
-            self.do_request(req).await
+            self.$dispatch(req).await
         }
 
         pub async fn $fn_name2(
@@ -267,58 +332,8 @@ macro_rules! define_session_method {
         }
     };
 }
-
-macro_rules! define_isolated_session_method {
-    ($fn_name:ident, $method:ident) => {
-        pub async fn $fn_name(
-            &mut self,
-            url: &str,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            let mut req = self.new_request(HttpMethod::$method, url).await?;
-            for arg in args.into_iter() {
-                req.apply_header(arg);
-            }
-            self.do_request_isolated(req).await
-        }
-    };
-
-    ($fn_name:ident, $fn_name2:ident, $fn_name3:ident, $method:ident) => {
-        pub async fn $fn_name(
-            &mut self,
-            url: &str,
-            body: Vec<u8>,
-            args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            let mut req = self.new_request(HttpMethod::$method, url).await?;
-            req.body = body.into();
-            for arg in args.into_iter() {
-                req.apply_header(arg);
-            }
-            self.do_request_isolated(req).await
-        }
-
-        pub async fn $fn_name2(
-            &mut self,
-            url: &str,
-            body: serde_json::Value,
-            mut args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            args.push(Headers::Content_Type("application/json".into()));
-            self.$fn_name(url, serde_json::to_vec(&body)?, args).await
-        }
-
-        pub async fn $fn_name3(
-            &mut self,
-            url: &str,
-            body: String,
-            mut args: Vec<Headers>,
-        ) -> anyhow::Result<HttpResponse> {
-            args.push(Headers::Content_Type("application/json".into()));
-            self.$fn_name(url, body.into_bytes(), args).await
-        }
-    };
-}
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(crate) use define_session_method;
 
 pub struct SessionImpl {
     pub unique_host: (String, bool, u16),
@@ -327,31 +342,7 @@ pub struct SessionImpl {
 
 impl SessionImpl {
     pub async fn new(host: String, use_ssl: bool, port: u16) -> anyhow::Result<Self> {
-        let stream: HttpStream = match use_ssl {
-            #[cfg(feature = "tls")]
-            true => {
-                use rustls_pki_types::ServerName;
-                use std::sync::Arc;
-                use tokio_rustls::rustls::{ClientConfig, RootCertStore};
-                use tokio_rustls::TlsConnector;
-                let mut root_cert = RootCertStore::empty();
-                root_cert.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let config = ClientConfig::builder()
-                    .with_root_certificates(root_cert)
-                    .with_no_client_auth();
-                let connector = TlsConnector::from(Arc::new(config));
-                let dnsname = ServerName::try_from(host.clone())?;
-                let stream = TcpStream::connect((host.as_str(), port)).await?;
-                let stream = connector.connect(dnsname, stream).await?;
-                HttpStream::from_client_tls(stream)
-            }
-            #[cfg(not(feature = "tls"))]
-            true => Err(anyhow!("unsupported tls during non-tls build"))?,
-            false => {
-                let stream = TcpStream::connect((host.as_str(), port)).await?;
-                HttpStream::from_tcp(stream)
-            }
-        };
+        let stream = connect_host(&host, port, use_ssl).await?;
         Ok(SessionImpl {
             unique_host: (host, use_ssl, port),
             stream,
@@ -399,9 +390,15 @@ impl Session {
         Ok(req)
     }
 
-    /// 强制关闭当前连接，下次请求会重新建立连接
-    pub fn force_reconnect(&mut self) {
-        self.sess_impl = None;
+    /// new_request 的元组化包装：define_session_method! 宏要求所有会话的
+    /// new_request 类方法统一返回 `(HttpRequest, _)` 形态
+    async fn new_request_pair(
+        &mut self,
+        method: HttpMethod,
+        url: &str,
+    ) -> anyhow::Result<(HttpRequest, ())> {
+        let req = self.new_request(method, url).await?;
+        Ok((req, ()))
     }
 
     pub async fn do_request(&mut self, req: HttpRequest) -> anyhow::Result<HttpResponse> {
@@ -410,46 +407,11 @@ impl Session {
         let mut sse_response: Option<HttpResponse> = None;
         {
             let sess_impl = self.session_impl()?;
-            sess_impl.stream.write_all(&req.as_bytes()).await?;
-            // 写完必须 flush：write_all 返回时密文可能仍滞留 tokio-rustls
-            // 内部缓冲（请求超过 socket 发送缓冲 ~64KiB 必现），不 flush 则
-            // 尾部永不发出，服务端按 Content-Length 等不到完整 body 后长挂
-            // 直至超时（实测部分上游服务回 502）。
-            sess_impl.stream.flush().await?;
-            loop {
-                if let Some((res, hdr_len)) = HttpResponse::from_headers_part(&buf[..])? {
-                    if request_method != HttpMethod::HEAD
-                        && !response_disallows_body(res.http_code)
-                        && is_sse_response(&res)
-                    {
-                        let (tx, rx) = tokio::sync::mpsc::channel(64);
-                        let body_buf = buf[hdr_len..].to_vec();
-                        let mut res = res;
-                        res.body = HttpResponseBody::Stream(rx);
-
-                        let (duplex_stream, _) = tokio::io::duplex(1);
-                        let stream = std::mem::replace(
-                            &mut sess_impl.stream,
-                            HttpStream::from_duplex_stream(duplex_stream),
-                        );
-                        tokio::spawn(async move {
-                            _ = stream_chunked_body_to_channel(stream, body_buf, tx).await;
-                        });
-                        sse_response = Some(res);
-                        break;
-                    }
-                    break;
-                }
-                // 恶意服务器可发送永不完整的响应头：限制 header 区大小
-                if buf.len() > crate::global_config::ServerConfig::get_max_header_bytes() {
-                    return Err(anyhow!("response header section too large"));
-                }
-                let mut tmp_buf = [0u8; 4096];
-                let n = sess_impl.stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    return Err(anyhow!("connection closed"));
-                }
-                buf.extend_from_slice(&tmp_buf[..n]);
+            write_request_to_stream(&mut sess_impl.stream, &req).await?;
+            let (res, is_sse) =
+                read_response_head_or_start_sse(sess_impl, &mut buf, request_method).await?;
+            if is_sse {
+                sse_response = Some(res);
             }
         }
         if let Some(res) = sse_response {
@@ -487,43 +449,13 @@ impl Session {
         let mut buf: Vec<u8> = Vec::with_capacity(4096);
         {
             let sess_impl = self.session_impl()?;
-            sess_impl.stream.write_all(&req.as_bytes()).await?;
-            // 同 do_request：写完必须 flush，防止大请求尾部滞留内部缓冲。
-            sess_impl.stream.flush().await?;
-            loop {
-                if let Some((res, hdr_len)) = HttpResponse::from_headers_part(&buf[..])? {
-                    if request_method != HttpMethod::HEAD
-                        && !response_disallows_body(res.http_code)
-                        && is_sse_response(&res)
-                    {
-                        let (tx, rx) = tokio::sync::mpsc::channel(64);
-                        let body_buf = buf[hdr_len..].to_vec();
-                        let mut res = res;
-                        res.body = HttpResponseBody::Stream(rx);
-
-                        let (duplex_stream, _) = tokio::io::duplex(1);
-                        let stream = std::mem::replace(
-                            &mut sess_impl.stream,
-                            HttpStream::from_duplex_stream(duplex_stream),
-                        );
-                        tokio::spawn(async move {
-                            _ = stream_chunked_body_to_channel(stream, body_buf, tx).await;
-                        });
-                        self.sess_impl = None;
-                        return Ok(res);
-                    }
-                    break;
-                }
-                // 恶意服务器可发送永不完整的响应头：限制 header 区大小
-                if buf.len() > crate::global_config::ServerConfig::get_max_header_bytes() {
-                    return Err(anyhow!("response header section too large"));
-                }
-                let mut tmp_buf = [0u8; 4096];
-                let n = sess_impl.stream.read(&mut tmp_buf).await?;
-                if n == 0 {
-                    return Err(anyhow!("connection closed"));
-                }
-                buf.extend_from_slice(&tmp_buf[..n]);
+            write_request_to_stream(&mut sess_impl.stream, &req).await?;
+            let (res, is_sse) =
+                read_response_head_or_start_sse(sess_impl, &mut buf, request_method).await?;
+            if is_sse {
+                // SSE 连接已被后台任务接管；独立请求模式一概不复用连接
+                self.sess_impl = None;
+                return Ok(res);
             }
         }
         // 在独立的代码块中读取响应体，避免借用冲突
@@ -547,45 +479,55 @@ impl Session {
             .ok_or_else(|| anyhow!("session implementation not initialized"))
     }
 
-    define_session_method!(get, GET);
-    define_session_method!(post, post_json, post_json_str, POST);
-    define_session_method!(put, put_json, put_json_str, PUT);
-    define_session_method!(delete, DELETE);
-    define_session_method!(head, HEAD);
-    define_session_method!(options, OPTIONS);
-    define_session_method!(connect, CONNECT);
-    define_session_method!(patch, PATCH);
-    define_session_method!(trace, TRACE);
+    define_session_method!(do_request, new_request_pair, get, GET);
+    define_session_method!(do_request, new_request_pair, post, post_json, post_json_str, POST);
+    define_session_method!(do_request, new_request_pair, put, put_json, put_json_str, PUT);
+    define_session_method!(do_request, new_request_pair, delete, DELETE);
+    define_session_method!(do_request, new_request_pair, head, HEAD);
+    define_session_method!(do_request, new_request_pair, options, OPTIONS);
+    define_session_method!(do_request, new_request_pair, connect, CONNECT);
+    define_session_method!(do_request, new_request_pair, patch, PATCH);
+    define_session_method!(do_request, new_request_pair, trace, TRACE);
 
-    define_isolated_session_method!(get_isolated, GET);
-    define_isolated_session_method!(
+    define_session_method!(do_request_isolated, new_request_pair, get_isolated, GET);
+    define_session_method!(
+        do_request_isolated,
+        new_request_pair,
         post_isolated,
         post_json_isolated,
         post_json_str_isolated,
         POST
     );
-    define_isolated_session_method!(put_isolated, put_json_isolated, put_json_str_isolated, PUT);
-    define_isolated_session_method!(delete_isolated, DELETE);
-    define_isolated_session_method!(head_isolated, HEAD);
-    define_isolated_session_method!(options_isolated, OPTIONS);
-    define_isolated_session_method!(connect_isolated, CONNECT);
-    define_isolated_session_method!(patch_isolated, PATCH);
-    define_isolated_session_method!(trace_isolated, TRACE);
+    define_session_method!(
+        do_request_isolated,
+        new_request_pair,
+        put_isolated,
+        put_json_isolated,
+        put_json_str_isolated,
+        PUT
+    );
+    define_session_method!(do_request_isolated, new_request_pair, delete_isolated, DELETE);
+    define_session_method!(do_request_isolated, new_request_pair, head_isolated, HEAD);
+    define_session_method!(do_request_isolated, new_request_pair, options_isolated, OPTIONS);
+    define_session_method!(do_request_isolated, new_request_pair, connect_isolated, CONNECT);
+    define_session_method!(do_request_isolated, new_request_pair, patch_isolated, PATCH);
+    define_session_method!(do_request_isolated, new_request_pair, trace_isolated, TRACE);
 }
 
+/// 无会话便捷入口族生成（每次新建会话，h1/h2/h3 共用）
 macro_rules! define_client_method {
-    ($fn_name:ident) => {
+    ($session:ident, $fn_name:ident) => {
         pub async fn $fn_name(url: &str, args: Vec<Headers>) -> anyhow::Result<HttpResponse> {
-            Session::new().$fn_name(url, args).await
+            $session::new().$fn_name(url, args).await
         }
     };
-    ($fn_name:ident, $fn_name2:ident, $fn_name3:ident) => {
+    ($session:ident, $fn_name:ident, $fn_name2:ident, $fn_name3:ident) => {
         pub async fn $fn_name(
             url: &str,
             body: Vec<u8>,
             args: Vec<Headers>,
         ) -> anyhow::Result<HttpResponse> {
-            Session::new().$fn_name(url, body, args).await
+            $session::new().$fn_name(url, body, args).await
         }
 
         pub async fn $fn_name2(
@@ -593,7 +535,7 @@ macro_rules! define_client_method {
             body: serde_json::Value,
             args: Vec<Headers>,
         ) -> anyhow::Result<HttpResponse> {
-            Session::new().$fn_name2(url, body, args).await
+            $session::new().$fn_name2(url, body, args).await
         }
 
         pub async fn $fn_name3(
@@ -601,19 +543,21 @@ macro_rules! define_client_method {
             body: String,
             args: Vec<Headers>,
         ) -> anyhow::Result<HttpResponse> {
-            Session::new().$fn_name3(url, body, args).await
+            $session::new().$fn_name3(url, body, args).await
         }
     };
 }
-define_client_method!(get);
-define_client_method!(post, post_json, post_json_str);
-define_client_method!(put, put_json, put_json_str);
-define_client_method!(delete);
-define_client_method!(head);
-define_client_method!(options);
-define_client_method!(connect);
-define_client_method!(patch);
-define_client_method!(trace);
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(crate) use define_client_method;
+define_client_method!(Session, get);
+define_client_method!(Session, post, post_json, post_json_str);
+define_client_method!(Session, put, put_json, put_json_str);
+define_client_method!(Session, delete);
+define_client_method!(Session, head);
+define_client_method!(Session, options);
+define_client_method!(Session, connect);
+define_client_method!(Session, patch);
+define_client_method!(Session, trace);
 
 /// HTTP 协议版本选择器
 #[derive(Clone, Debug)]
@@ -660,173 +604,80 @@ pub fn http3(url: impl Into<String>) -> VersionedUrl {
     }
 }
 
-/// 统一的 GET 请求函数，根据 URL 版本选择器自动选择协议
-pub async fn get_versioned(
-    versioned_url: VersionedUrl,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => get(&versioned_url.url, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::get(&versioned_url.url, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::get(&versioned_url.url, args).await,
-    }
-}
-
-/// 统一的 POST 请求函数
-pub async fn post_versioned(
-    versioned_url: VersionedUrl,
-    body: Vec<u8>,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => post(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::post(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::post(&versioned_url.url, body, args).await,
-    }
-}
-
-/// 统一的 POST JSON 请求函数
-pub async fn post_json_versioned(
-    versioned_url: VersionedUrl,
-    body: serde_json::Value,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => post_json(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::post_json(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::post_json(&versioned_url.url, body, args).await,
-    }
-}
-
-/// 统一的 POST JSON String 请求函数
-pub async fn post_json_str_versioned(
-    versioned_url: VersionedUrl,
-    body: String,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => post_json_str(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => {
-            crate::client::http2::post_json_str(&versioned_url.url, body, args).await
+/// 版本分发便捷函数族生成：`$fn_name` 为生成的 `*_versioned` 函数名，
+/// `$base` 为按 VersionedUrl 分发的底层实现函数名
+macro_rules! define_versioned_method {
+    ($doc:literal, $fn_name:ident, $base:ident) => {
+        #[doc = $doc]
+        pub async fn $fn_name(
+            versioned_url: VersionedUrl,
+            args: Vec<Headers>,
+        ) -> anyhow::Result<HttpResponse> {
+            match versioned_url.version {
+                HttpVersion::Http11 => $base(&versioned_url.url, args).await,
+                #[cfg(feature = "http2")]
+                HttpVersion::Http2 => crate::client::http2::$base(&versioned_url.url, args).await,
+                #[cfg(feature = "http3")]
+                HttpVersion::Http3 => crate::client::http3::$base(&versioned_url.url, args).await,
+            }
         }
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => {
-            crate::client::http3::post_json_str(&versioned_url.url, body, args).await
+    };
+    ($doc:literal, $fn_name:ident, $base:ident, $body_ty:ty) => {
+        #[doc = $doc]
+        pub async fn $fn_name(
+            versioned_url: VersionedUrl,
+            body: $body_ty,
+            args: Vec<Headers>,
+        ) -> anyhow::Result<HttpResponse> {
+            match versioned_url.version {
+                HttpVersion::Http11 => $base(&versioned_url.url, body, args).await,
+                #[cfg(feature = "http2")]
+                HttpVersion::Http2 => {
+                    crate::client::http2::$base(&versioned_url.url, body, args).await
+                }
+                #[cfg(feature = "http3")]
+                HttpVersion::Http3 => {
+                    crate::client::http3::$base(&versioned_url.url, body, args).await
+                }
+            }
         }
-    }
+    };
 }
-
-/// 统一的 PUT 请求函数
-pub async fn put_versioned(
-    versioned_url: VersionedUrl,
-    body: Vec<u8>,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => put(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::put(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::put(&versioned_url.url, body, args).await,
-    }
-}
-
-/// 统一的 PUT JSON 请求函数
-pub async fn put_json_versioned(
-    versioned_url: VersionedUrl,
-    body: serde_json::Value,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => put_json(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::put_json(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::put_json(&versioned_url.url, body, args).await,
-    }
-}
-
-/// 统一的 PUT JSON String 请求函数
-pub async fn put_json_str_versioned(
-    versioned_url: VersionedUrl,
-    body: String,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => put_json_str(&versioned_url.url, body, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => {
-            crate::client::http2::put_json_str(&versioned_url.url, body, args).await
-        }
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => {
-            crate::client::http3::put_json_str(&versioned_url.url, body, args).await
-        }
-    }
-}
-
-/// 统一的 DELETE 请求函数
-pub async fn delete_versioned(
-    versioned_url: VersionedUrl,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => delete(&versioned_url.url, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::delete(&versioned_url.url, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::delete(&versioned_url.url, args).await,
-    }
-}
-
-/// 统一的 HEAD 请求函数
-pub async fn head_versioned(
-    versioned_url: VersionedUrl,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => head(&versioned_url.url, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::head(&versioned_url.url, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::head(&versioned_url.url, args).await,
-    }
-}
-
-/// 统一的 OPTIONS 请求函数
-pub async fn options_versioned(
-    versioned_url: VersionedUrl,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => options(&versioned_url.url, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::options(&versioned_url.url, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::options(&versioned_url.url, args).await,
-    }
-}
-
-/// 统一的 PATCH 请求函数
-pub async fn patch_versioned(
-    versioned_url: VersionedUrl,
-    args: Vec<Headers>,
-) -> anyhow::Result<HttpResponse> {
-    match versioned_url.version {
-        HttpVersion::Http11 => patch(&versioned_url.url, args).await,
-        #[cfg(feature = "http2")]
-        HttpVersion::Http2 => crate::client::http2::patch(&versioned_url.url, args).await,
-        #[cfg(feature = "http3")]
-        HttpVersion::Http3 => crate::client::http3::patch(&versioned_url.url, args).await,
-    }
-}
+define_versioned_method!(
+    "统一的 GET 请求函数，根据 URL 版本选择器自动选择协议",
+    get_versioned,
+    get
+);
+define_versioned_method!("统一的 POST 请求函数", post_versioned, post, Vec<u8>);
+define_versioned_method!(
+    "统一的 POST JSON 请求函数",
+    post_json_versioned,
+    post_json,
+    serde_json::Value
+);
+define_versioned_method!(
+    "统一的 POST JSON String 请求函数",
+    post_json_str_versioned,
+    post_json_str,
+    String
+);
+define_versioned_method!("统一的 PUT 请求函数", put_versioned, put, Vec<u8>);
+define_versioned_method!(
+    "统一的 PUT JSON 请求函数",
+    put_json_versioned,
+    put_json,
+    serde_json::Value
+);
+define_versioned_method!(
+    "统一的 PUT JSON String 请求函数",
+    put_json_str_versioned,
+    put_json_str,
+    String
+);
+define_versioned_method!("统一的 DELETE 请求函数", delete_versioned, delete);
+define_versioned_method!("统一的 HEAD 请求函数", head_versioned, head);
+define_versioned_method!("统一的 OPTIONS 请求函数", options_versioned, options);
+define_versioned_method!("统一的 PATCH 请求函数", patch_versioned, patch);
 
 #[doc(hidden)]
 #[macro_export]
@@ -901,60 +752,71 @@ macro_rules! __potato_detect_url_version {
     };
 }
 
+/// 无 body 方法的版本分发展开（get!/delete!/head!/options!/patch! 共用）
+#[doc(hidden)]
 #[macro_export]
-macro_rules! get {
-    ($url:expr $(,)?) => {{
+macro_rules! __potato_versioned_call {
+    ($fn_name:ident, $url:expr $(,)?) => {{
         let versioned_url = $crate::__potato_detect_url_version!($url);
-        $crate::get_versioned(versioned_url, $crate::__potato_headers_vec!())
+        $crate::$fn_name(versioned_url, $crate::__potato_headers_vec!())
     }};
-    ($url:expr, $($tt:tt)+) => {{
+    ($fn_name:ident, $url:expr, $($tt:tt)+) => {{
         let versioned_url = $crate::__potato_detect_url_version!($url);
         let mut headers = Vec::<$crate::Headers>::new();
         $crate::__potato_parse_headers!(headers, $($tt)+);
-        $crate::get_versioned(versioned_url, headers)
+        $crate::$fn_name(versioned_url, headers)
     }};
+}
+
+/// 带 body 方法的版本分发展开（post!/put! 共用）
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __potato_versioned_body_call {
+    ($fn_name:ident, $url:expr, $body:expr $(,)?) => {{
+        let versioned_url = $crate::__potato_detect_url_version!($url);
+        $crate::$fn_name(versioned_url, $body, $crate::__potato_headers_vec!())
+    }};
+    ($fn_name:ident, $url:expr, $body:expr, $($tt:tt)+) => {{
+        let versioned_url = $crate::__potato_detect_url_version!($url);
+        let mut headers = Vec::<$crate::Headers>::new();
+        $crate::__potato_parse_headers!(headers, $($tt)+);
+        $crate::$fn_name(versioned_url, $body, headers)
+    }};
+}
+
+#[macro_export]
+macro_rules! get {
+    ($($arg:tt)*) => {
+        $crate::__potato_versioned_call!(get_versioned, $($arg)*)
+    };
 }
 
 #[macro_export]
 macro_rules! delete {
-    ($url:expr $(,)?) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        $crate::delete_versioned(versioned_url, $crate::__potato_headers_vec!())
-    }};
-    ($url:expr, $($tt:tt)+) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        let mut headers = Vec::<$crate::Headers>::new();
-        $crate::__potato_parse_headers!(headers, $($tt)+);
-        $crate::delete_versioned(versioned_url, headers)
-    }};
+    ($($arg:tt)*) => {
+        $crate::__potato_versioned_call!(delete_versioned, $($arg)*)
+    };
 }
 
 #[macro_export]
 macro_rules! head {
-    ($url:expr $(,)?) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        $crate::head_versioned(versioned_url, $crate::__potato_headers_vec!())
-    }};
-    ($url:expr, $($tt:tt)+) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        let mut headers = Vec::<$crate::Headers>::new();
-        $crate::__potato_parse_headers!(headers, $($tt)+);
-        $crate::head_versioned(versioned_url, headers)
-    }};
+    ($($arg:tt)*) => {
+        $crate::__potato_versioned_call!(head_versioned, $($arg)*)
+    };
 }
 
 #[macro_export]
 macro_rules! options {
-    ($url:expr $(,)?) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        $crate::options_versioned(versioned_url, $crate::__potato_headers_vec!())
-    }};
-    ($url:expr, $($tt:tt)+) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        let mut headers = Vec::<$crate::Headers>::new();
-        $crate::__potato_parse_headers!(headers, $($tt)+);
-        $crate::options_versioned(versioned_url, headers)
-    }};
+    ($($arg:tt)*) => {
+        $crate::__potato_versioned_call!(options_versioned, $($arg)*)
+    };
+}
+
+#[macro_export]
+macro_rules! patch {
+    ($($arg:tt)*) => {
+        $crate::__potato_versioned_call!(patch_versioned, $($arg)*)
+    };
 }
 
 #[macro_export]
@@ -983,44 +845,16 @@ macro_rules! trace {
 
 #[macro_export]
 macro_rules! post {
-    ($url:expr, $body:expr $(,)?) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        $crate::post_versioned(versioned_url, $body, $crate::__potato_headers_vec!())
-    }};
-    ($url:expr, $body:expr, $($tt:tt)+) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        let mut headers = Vec::<$crate::Headers>::new();
-        $crate::__potato_parse_headers!(headers, $($tt)+);
-        $crate::post_versioned(versioned_url, $body, headers)
-    }};
+    ($($arg:tt)*) => {
+        $crate::__potato_versioned_body_call!(post_versioned, $($arg)*)
+    };
 }
 
 #[macro_export]
 macro_rules! put {
-    ($url:expr, $body:expr $(,)?) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        $crate::put_versioned(versioned_url, $body, $crate::__potato_headers_vec!())
-    }};
-    ($url:expr, $body:expr, $($tt:tt)+) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        let mut headers = Vec::<$crate::Headers>::new();
-        $crate::__potato_parse_headers!(headers, $($tt)+);
-        $crate::put_versioned(versioned_url, $body, headers)
-    }};
-}
-
-#[macro_export]
-macro_rules! patch {
-    ($url:expr $(,)?) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        $crate::patch_versioned(versioned_url, $crate::__potato_headers_vec!())
-    }};
-    ($url:expr, $($tt:tt)+) => {{
-        let versioned_url = $crate::__potato_detect_url_version!($url);
-        let mut headers = Vec::<$crate::Headers>::new();
-        $crate::__potato_parse_headers!(headers, $($tt)+);
-        $crate::patch_versioned(versioned_url, headers)
-    }};
+    ($($arg:tt)*) => {
+        $crate::__potato_versioned_body_call!(put_versioned, $($arg)*)
+    };
 }
 
 #[macro_export]
@@ -1206,11 +1040,8 @@ impl TransferSession {
                             .and_then(|(_, p)| p.parse::<u16>().ok())
                     });
 
-                let use_ssl = req
-                    .get_header("X-Forwarded-Proto")
-                    .is_some_and(|proto| proto == "https")
-                    || req.get_header("X-Forwarded-Proto-Https").is_some()
-                    || port_from_header.is_some_and(|p| p == 443);
+                let use_ssl =
+                    forward_proto_is_https(req) || port_from_header.is_some_and(|p| p == 443);
                 let port = port_from_header.unwrap_or(if use_ssl { 443 } else { 80 });
 
                 (use_ssl, port)
@@ -1276,34 +1107,7 @@ impl TransferSession {
             }
             match new_stream {
                 Some(new_stream) => new_stream,
-                None => match dest_use_ssl {
-                    #[cfg(feature = "tls")]
-                    true => {
-                        use rustls_pki_types::ServerName;
-                        use std::sync::Arc;
-                        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
-                        use tokio_rustls::TlsConnector;
-
-                        let mut root_cert = RootCertStore::empty();
-                        root_cert.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                        let config = ClientConfig::builder()
-                            .with_root_certificates(root_cert)
-                            .with_no_client_auth();
-                        let connector = TlsConnector::from(Arc::new(config));
-                        let dnsname = ServerName::try_from(dest_host.clone())?;
-                        let tcp_stream =
-                            TcpStream::connect((dest_host.as_str(), dest_port)).await?;
-                        let tls_stream = connector.connect(dnsname, tcp_stream).await?;
-                        HttpStream::from_client_tls(tls_stream)
-                    }
-                    #[cfg(not(feature = "tls"))]
-                    true => Err(anyhow!("unsupported tls during non-tls build"))?,
-                    false => {
-                        let tcp_stream =
-                            TcpStream::connect((dest_host.as_str(), dest_port)).await?;
-                        HttpStream::from_tcp(tcp_stream)
-                    }
-                },
+                None => connect_host(&dest_host, dest_port, dest_use_ssl).await?,
             }
         };
 
@@ -1314,27 +1118,11 @@ impl TransferSession {
             format_host_header_value(&dest_host, dest_port, dest_use_ssl),
         );
         let request_method = req.method;
-        stream.write_all(&req.as_bytes()).await?;
-        // 同 do_request：写完必须 flush，防止大请求尾部滞留内部缓冲。
-        stream.flush().await?;
+        write_request_to_stream(&mut stream, req).await?;
 
         // 读取响应头，判断是否为流式响应
         let mut buf: Vec<u8> = Vec::with_capacity(4096);
-        let (mut res, hdr_len) = loop {
-            if let Some((res, hdr_len)) = HttpResponse::from_headers_part(&buf[..])? {
-                break (res, hdr_len);
-            }
-            // 恶意上游可发送永不完整的响应头：限制 header 区大小
-            if buf.len() > crate::global_config::ServerConfig::get_max_header_bytes() {
-                return Err(anyhow!("response header section too large"));
-            }
-            let mut tmp_buf = [0u8; 4096];
-            let n = stream.read(&mut tmp_buf).await?;
-            if n == 0 {
-                return Err(anyhow!("connection closed"));
-            }
-            buf.extend_from_slice(&tmp_buf[..n]);
-        };
+        let (mut res, hdr_len) = read_until_headers_complete(&mut stream, &mut buf).await?;
 
         let skip_body =
             request_method == HttpMethod::HEAD || response_disallows_body(res.http_code);
@@ -1380,49 +1168,39 @@ impl TransferSession {
         strip_hop_by_hop_response_headers(&mut res);
 
         if modify_content {
-            match res.get_header("Content-Encoding") {
-                Some(s) if s.to_lowercase() == "gzip" => {
-                    if let HttpResponseBody::Data(ref mut body_data) = res.body {
-                        if let Ok(data) = body_data.decompress() {
-                            if let Ok(s) = std::str::from_utf8(&data) {
-                                if let Some(ref dest_url) = self.dest_url {
-                                    let proxy_url = if dest_url.ends_with('/') {
-                                        &dest_url[..dest_url.len() - 1]
-                                    } else {
-                                        dest_url.as_str()
-                                    };
-                                    let path = if self.req_path_prefix.ends_with('/') {
-                                        &self.req_path_prefix[..self.req_path_prefix.len() - 1]
-                                    } else {
-                                        self.req_path_prefix.as_str()
-                                    };
-                                    let data = s.replace(proxy_url, path).into_bytes();
-                                    if let Ok(data) = data.compress() {
-                                        *body_data = data;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    if let HttpResponseBody::Data(ref mut body_data) = res.body {
-                        if let Ok(s) = std::str::from_utf8(body_data) {
-                            if let Some(ref dest_url) = self.dest_url {
-                                let proxy_url = if dest_url.ends_with('/') {
-                                    &dest_url[..dest_url.len() - 1]
-                                } else {
-                                    dest_url.as_str()
-                                };
-                                let path = if self.req_path_prefix.ends_with('/') {
-                                    &self.req_path_prefix[..self.req_path_prefix.len() - 1]
-                                } else {
-                                    self.req_path_prefix.as_str()
-                                };
-                                *body_data = s.replace(proxy_url, path).into_bytes();
-                            }
-                        }
+            let gzip_encoding = res
+                .get_header("Content-Encoding")
+                .map(|s| s.to_lowercase() == "gzip");
+            if let HttpResponseBody::Data(ref mut body_data) = res.body {
+                if let Some(ref dest_url) = self.dest_url {
+                    let proxy_url = if dest_url.ends_with('/') {
+                        &dest_url[..dest_url.len() - 1]
+                    } else {
+                        dest_url.as_str()
+                    };
+                    let path = if self.req_path_prefix.ends_with('/') {
+                        &self.req_path_prefix[..self.req_path_prefix.len() - 1]
+                    } else {
+                        self.req_path_prefix.as_str()
+                    };
+                    // gzip 内容解压替换后再压缩回写；其余压缩格式跳过，明文直接替换
+                    let replaced = match gzip_encoding {
+                        Some(true) => body_data
+                            .decompress()
+                            .ok()
+                            .and_then(|data| {
+                                std::str::from_utf8(&data)
+                                    .ok()
+                                    .map(|s| s.replace(proxy_url, path).into_bytes())
+                            })
+                            .and_then(|data| data.compress().ok()),
+                        Some(false) => None,
+                        None => std::str::from_utf8(body_data)
+                            .ok()
+                            .map(|s| s.replace(proxy_url, path).into_bytes()),
+                    };
+                    if let Some(data) = replaced {
+                        *body_data = data;
                     }
                 }
             }
@@ -1481,10 +1259,10 @@ impl TransferSession {
 
             // 目标 scheme 只由显式的转发头/路径决定；不要用域名后缀启发式
             // 猜测（`.com` 不代表 https），猜错会静默降级为明文 ws。
-            let use_ssl = req
-                .get_header("X-Forwarded-Proto")
-                .is_some_and(|proto| proto == "https" || proto == "wss")
-                || req.get_header("X-Forwarded-Proto-Https").is_some()
+            let use_ssl = forward_proto_is_https(req)
+                || req
+                    .get_header("X-Forwarded-Proto")
+                    .is_some_and(|proto| proto == "wss")
                 || req.url_path.starts_with("https");
 
             let (host_part, port_part) = host.split_once(':').unwrap_or((host, ""));

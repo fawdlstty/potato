@@ -1,6 +1,6 @@
 [package]
 name = "potato"
-version = "0.4.11"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -30,7 +30,7 @@ http = { version = "1.5.0", optional = true }
 httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
 jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"], optional = true }
-potato-macro = { version = "0.4.7", path = "../potato-macro" }
+potato-macro = { version = "0.5.0", path = "../potato-macro" }
 linkme = { version = "0.3.37" }
 rand = { version = "0.10.2", optional = true }
 rustc-hash = { version = "2.1.1", optional = true }
@@ -42,7 +42,6 @@ serde_json = { version = "1.0.151", optional = true }
 sha2 = { version = "0.11.0", optional = true, default-features = false }
 sha1 = { version = "0.11.0", optional = true, default-features = false }
 smallstr = { version = "0.3.1", optional = true }
-smallvec = { version = "1.15.2", optional = true }
 strum = { version = "0.28.0", features = ["derive"], optional = true }
 tokio = { version = "1.53.1", features = ["full"], optional = true }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"], optional = true }
@@ -59,7 +58,6 @@ thread_local = { version = "1.1.10", optional = true }
 dashmap = { version = "6.2.1", optional = true }
 # http2 / grpc
 h2 = { version = "0.4.19", optional = true }
-futures-core = { version = "0.3.34", optional = true }
 # http3
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
@@ -100,7 +98,7 @@ windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock", "Win32
 
 [build-dependencies]
 # grpc feature 下编译期解析 proto/conformance*.proto 生成字段往返测试代码
-potato-build = { version = "0.4.11", path = "../potato-build" }
+potato-build = { version = "0.5.0", path = "../potato-build" }
 
 [dev-dependencies]
 rcgen = "0.14.5"
@@ -136,7 +134,6 @@ std = [
     "dep:sha1",
     "dep:sha2",
     "dep:smallstr",
-    "dep:smallvec",
     "dep:strum",
     "dep:tokio",
     "dep:hipstr",
@@ -145,7 +142,7 @@ std = [
 ]
 websocket = ["dep:anyhow", "dep:sha1"]
 http2 = ["std", "tls", "dep:h2", "dep:bytes"]
-grpc = ["std", "http2", "dep:futures-core"]
+grpc = ["std", "http2"]
 http3 = ["std", "tls", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:bytes", "dep:rcgen"]
 webtransport = ["http3"]
 jemalloc = ["std", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys", "dep:tikv-jemallocator"]

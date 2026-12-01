@@ -5,15 +5,14 @@
 //! HTTP 管线。响应形态按规范：原生 gRPC 用 h2 trailers 携带 grpc-status；
 //! gRPC-Web 在 h2 上同样用 h2 trailers（h1 才用 0x80 尾帧）。
 
-use super::compress::{accepts_gzip, gzip_compress, parse_request_encoding, percent_encode_message};
+use super::compress::{accepts_gzip, parse_request_encoding};
 use super::context::GrpcContext;
 use super::registry::GrpcResponse;
 use super::server_common::{
-    extract_request_payload, response_flow, route_request, run_dispatch, GrpcKind, GrpcRequestInfo,
-    ResponseFlow,
+    dispatch_request, encode_message_frame, route_request, snapshot_headers, status_fields,
+    GrpcKind, GrpcRequestInfo,
 };
 use super::status::Status;
-use super::wire;
 use crate::HttpRequest;
 use bytes::Bytes;
 use std::net::SocketAddr;
@@ -76,32 +75,22 @@ pub(crate) async fn try_handle_h2(
     };
 
     let request_encoding = parse_request_encoding(req.get_header("grpc-encoding"));
-    let headers_snapshot: Vec<(String, String)> = req
-        .headers
-        .iter()
-        .map(|(k, v)| (k.to_str().to_string(), v.as_str().to_string()))
-        .collect();
     let transport = if info.kind == GrpcKind::Web {
         super::context::Transport::GrpcWebH2
     } else {
         super::context::Transport::H2
     };
-    let ctx = GrpcContext::new(Some(client_addr), headers_snapshot, transport);
+    let ctx = GrpcContext::new(Some(client_addr), snapshot_headers(req), transport);
 
     let decode_b64 = |payload: &[u8]| -> Option<Vec<u8>> {
         crate::full::grpc::base64_decode(std::str::from_utf8(payload).ok()?)
     };
 
-    let response = match wire::parse_frames(&body) {
-        Ok(frames) => match extract_request_payload(&frames, &info, request_encoding, decode_b64) {
-            Ok(payload) => run_dispatch(dispatch, &req.url_path, ctx, info.codec, payload).await,
-            Err(status) => GrpcResponse::Error(status),
-        },
-        Err(e) => GrpcResponse::Error(Status::internal(format!("malformed grpc frames: {e}"))),
-    };
+    let response =
+        dispatch_request(dispatch, &req.url_path, &info, &body, request_encoding, ctx, decode_b64).await;
 
     let compress = accepts_gzip(req.get_header("grpc-accept-encoding"));
-    write_response(&mut respond, &info, response_flow(response), compress).await?;
+    write_response(&mut respond, &info, response, compress).await?;
     Ok(H2GrpcOutcome::Handled)
 }
 
@@ -110,10 +99,11 @@ fn send_trailers_only(
     info: &GrpcRequestInfo,
     status: &Status,
 ) -> anyhow::Result<()> {
+    let (code, message) = status_fields(status);
     let mut builder = http::Response::builder().status(200).header("content-type", info.response_content_type.as_str());
-    builder = builder.header("grpc-status", status.code.to_string());
-    if !status.message.is_empty() {
-        builder = builder.header("grpc-message", percent_encode_message(&status.message));
+    builder = builder.header("grpc-status", code);
+    if let Some(message) = message {
+        builder = builder.header("grpc-message", message);
     }
     let response = builder
         .body(())
@@ -146,51 +136,35 @@ async fn send_data_all(
     Ok(())
 }
 
-/// 单条消息 -> 线上数据帧字节（压缩 -> 加帧 -> 可选 base64）；
-/// 压缩与否以帧标志位（FLAG_COMPRESSED）标记，空消息不压缩
-fn encode_message_frame(
+/// 构建并发送响应头（Unary 与 Streaming 共用；compress 时声明
+/// grpc-encoding）。对端已关闭时返回 None（静默收尾）。
+fn send_response_head(
+    respond: &mut h2::server::SendResponse<Bytes>,
     info: &GrpcRequestInfo,
-    payload: Vec<u8>,
     compress: bool,
-) -> Vec<u8> {
-    let (flag, payload) = if compress && !payload.is_empty() {
-        match gzip_compress(&payload) {
-            Ok(p) => (wire::FLAG_DATA | wire::FLAG_COMPRESSED, p),
-            Err(_) => (wire::FLAG_DATA, payload),
-        }
-    } else {
-        (wire::FLAG_DATA, payload)
-    };
-    let mut framed = Vec::with_capacity(wire::frame_len(payload.len()));
-    wire::write_frame(&mut framed, flag, &payload);
-    if info.text {
-        let b64 = crate::full::grpc::base64_encode(&framed);
-        b64.into_bytes()
-    } else {
-        framed
+) -> anyhow::Result<Option<h2::SendStream<Bytes>>> {
+    let mut builder = http::Response::builder().status(200).header("content-type", info.response_content_type.as_str());
+    if compress {
+        builder = builder.header("grpc-encoding", "gzip");
     }
+    let response = builder
+        .body(())
+        .map_err(|e| anyhow::anyhow!("failed to build grpc response: {e}"))?;
+    Ok(respond.send_response(response, false).ok())
 }
 
 async fn write_response(
     respond: &mut h2::server::SendResponse<Bytes>,
     info: &GrpcRequestInfo,
-    flow: ResponseFlow,
+    response: GrpcResponse,
     compress: bool,
 ) -> anyhow::Result<()> {
-    match flow {
-        ResponseFlow::Failed(status) => send_trailers_only(respond, info, &status),
-        ResponseFlow::Unary(payload) => {
-            let frame = encode_message_frame(info, payload, compress);
-            let mut builder = http::Response::builder().status(200).header("content-type", info.response_content_type.as_str());
-            if compress {
-                builder = builder.header("grpc-encoding", "gzip");
-            }
-            let response = builder
-                .body(())
-                .map_err(|e| anyhow::anyhow!("failed to build grpc response: {e}"))?;
-            let mut stream = match respond.send_response(response, false) {
-                Ok(s) => s,
-                Err(_) => return Ok(()),
+    match response {
+        GrpcResponse::Error(status) => send_trailers_only(respond, info, &status),
+        GrpcResponse::Message(payload) => {
+            let frame = encode_message_frame(info.text, payload, compress);
+            let Some(mut stream) = send_response_head(respond, info, compress)? else {
+                return Ok(());
             };
             if send_data_all(&mut stream, Bytes::from(frame)).await.is_err() {
                 return Ok(());
@@ -198,23 +172,15 @@ async fn write_response(
             let _ = send_status_trailers(&mut stream, &Status::ok_message());
             Ok(())
         }
-        ResponseFlow::Streaming(mut stream_of) => {
-            let mut builder = http::Response::builder().status(200).header("content-type", info.response_content_type.as_str());
-            if compress {
-                builder = builder.header("grpc-encoding", "gzip");
-            }
-            let response = builder
-                .body(())
-                .map_err(|e| anyhow::anyhow!("failed to build grpc response: {e}"))?;
-            let mut stream = match respond.send_response(response, false) {
-                Ok(s) => s,
-                Err(_) => return Ok(()),
+        GrpcResponse::Stream(mut stream_of) => {
+            let Some(mut stream) = send_response_head(respond, info, compress)? else {
+                return Ok(());
             };
             let mut final_status = Status::ok_message();
             loop {
-                match super::streaming::next_item(stream_of.as_mut()).await {
+                match stream_of.recv().await {
                     Some(Ok(payload)) => {
-                        let frame = encode_message_frame(info, payload, compress);
+                        let frame = encode_message_frame(info.text, payload, compress);
                         if send_data_all(&mut stream, Bytes::from(frame)).await.is_err() {
                             return Ok(());
                         }
@@ -236,12 +202,13 @@ fn send_status_trailers(
     stream: &mut h2::SendStream<Bytes>,
     status: &Status,
 ) -> Result<(), h2::Error> {
+    let (code, message) = status_fields(status);
     let mut trailers = http::HeaderMap::new();
-    if let Ok(v) = http::HeaderValue::from_str(&status.code.to_string()) {
+    if let Ok(v) = http::HeaderValue::from_str(&code) {
         trailers.insert("grpc-status", v);
     }
-    if !status.message.is_empty() {
-        if let Ok(v) = http::HeaderValue::from_str(&percent_encode_message(&status.message)) {
+    if let Some(message) = message {
+        if let Ok(v) = http::HeaderValue::from_str(&message) {
             trailers.insert("grpc-message", v);
         }
     }

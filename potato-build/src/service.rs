@@ -14,6 +14,8 @@ use crate::codegen::{prim_rust, wk_rust_ty, Gen};
 use crate::resolve::{FKind, ParamKind, ReqShape, RespKind, RpcGen, ServiceGen};
 
 /// rpc 方法路径常量名：PATH_SAY_HELLO。
+/// 命名规则与 potato-macro/src/grpc.rs 的 `path_const_ident` 保持一致
+/// （两 crate 无依赖关系，各自实现、注释互指）。
 fn path_const(name: &str) -> String {
     let snake = crate::resolve::to_snake_case(name);
     format!("PATH_{}", snake.to_ascii_uppercase())
@@ -136,13 +138,8 @@ fn param_ty(g: &Gen, scope: &[String], kind: &ParamKind) -> String {
             g.bare_kind_ty(scope, v)
         ),
         ParamKind::Oneof(msg, oi) => {
-            let oneof = &g.model.messages[*msg].oneofs[*oi];
             let ty = rel_to_oneof_enum(g, scope, *msg, *oi);
             format!("::std::option::Option<{ty}>")
-            .replace(
-                "{}",
-                &oneof.name,
-            )
         }
     }
 }
@@ -290,7 +287,7 @@ fn gen_finish_adapter(g: &Gen, scope: &[String], r: &RpcGen) -> String {
         let enc = stream_item_encode(r);
         s.push_str("        let _ = codec;\n");
         s.push_str(&format!(
-            "        match res {{\n            ::std::result::Result::Ok(stream) => {{\n                let mapped = stream.map_decode({enc});\n                ::potato::grpc::GrpcResponse::Stream(::std::boxed::Box::pin(mapped))\n            }}\n            ::std::result::Result::Err(st) => ::potato::grpc::GrpcResponse::Error(st),\n        }}\n    }}\n",
+            "        match res {{\n            ::std::result::Result::Ok(stream) => {{\n                ::potato::grpc::GrpcResponse::Stream(::potato::grpc::map_decode(stream, {enc}))\n            }}\n            ::std::result::Result::Err(st) => ::potato::grpc::GrpcResponse::Error(st),\n        }}\n    }}\n",
         ));
         return s;
     }
@@ -419,7 +416,7 @@ fn gen_client_method(g: &Gen, scope: &[String], s: &ServiceGen, r: &RpcGen) -> S
     if r.server_stream {
         let dec = stream_item_map(g, scope, r);
         out.push_str(&format!(
-            "        async move {{\n            let stream = self.__chan.invoke_server_streaming({path}, buf).await?;\n            ::std::result::Result::Ok(stream.map_decode({dec}))\n        }}\n    }}\n",
+            "        async move {{\n            let stream = self.__chan.invoke_server_streaming({path}, buf).await?;\n            ::std::result::Result::Ok(::potato::grpc::map_decode(stream, {dec}))\n        }}\n    }}\n",
             path = path_expr,
             dec = dec,
         ));

@@ -5,7 +5,7 @@ mod http3;
 
 use crate::utils::enums::HttpConnection;
 use crate::utils::path::strip_path_prefix;
-use crate::utils::refstr::HeaderItem;
+use crate::utils::refstr::{HeaderItem, HeaderOrHipStr};
 use crate::utils::tcp_stream::HttpStream;
 use crate::CompressMode;
 use crate::{
@@ -348,17 +348,42 @@ impl PipeContext {
         let Some(origin) = self.allowed_cors_origin(config, req.get_header("Origin")) else {
             return;
         };
+        Self::add_cors_headers(
+            res,
+            config,
+            origin,
+            config.methods.as_deref(),
+            config.headers.as_deref(),
+        );
+        if let Some(expose_headers) = config.expose_headers.as_deref() {
+            res.add_header(
+                "Access-Control-Expose-Headers".into(),
+                expose_headers.to_owned().into(),
+            );
+        }
+    }
+
+    /// CORS 响应头公共写出（正常响应与 preflight 共用；Allow-Methods/
+    /// Allow-Headers 的值来源两侧不同——正常响应取配置原值、preflight
+    /// 回显请求值——由调用方注入）
+    fn add_cors_headers(
+        res: &mut HttpResponse,
+        config: &CorsConfig,
+        origin: &str,
+        methods: Option<&str>,
+        headers: Option<&str>,
+    ) {
         res.add_header(
             "Access-Control-Allow-Origin".into(),
             origin.to_owned().into(),
         );
-        if let Some(methods) = config.methods.as_deref() {
+        if let Some(methods) = methods {
             res.add_header(
                 "Access-Control-Allow-Methods".into(),
                 methods.to_owned().into(),
             );
         }
-        if let Some(headers) = config.headers.as_deref() {
+        if let Some(headers) = headers {
             res.add_header(
                 "Access-Control-Allow-Headers".into(),
                 headers.to_owned().into(),
@@ -366,12 +391,6 @@ impl PipeContext {
         }
         if let Some(max_age) = config.max_age.as_deref() {
             res.add_header("Access-Control-Max-Age".into(), max_age.to_owned().into());
-        }
-        if let Some(expose_headers) = config.expose_headers.as_deref() {
-            res.add_header(
-                "Access-Control-Expose-Headers".into(),
-                expose_headers.to_owned().into(),
-            );
         }
         if config.credentials {
             res.add_header("Access-Control-Allow-Credentials".into(), "true".into());
@@ -401,28 +420,14 @@ impl PipeContext {
             }
         }
 
-        let mut res = HttpResponse::empty();
-        res.http_code = 204;
-        res.add_header(
-            "Access-Control-Allow-Origin".into(),
-            origin.to_owned().into(),
+        let mut res = HttpResponse::empty().with_status(204);
+        Self::add_cors_headers(
+            &mut res,
+            config,
+            origin,
+            Some(method),
+            requested_headers.map(str::trim).filter(|v| !v.is_empty()),
         );
-        res.add_header(
-            "Access-Control-Allow-Methods".into(),
-            method.to_owned().into(),
-        );
-        if let Some(headers) = requested_headers.map(str::trim).filter(|v| !v.is_empty()) {
-            res.add_header(
-                "Access-Control-Allow-Headers".into(),
-                headers.to_owned().into(),
-            );
-        }
-        if let Some(max_age) = config.max_age.as_deref() {
-            res.add_header("Access-Control-Max-Age".into(), max_age.to_owned().into());
-        }
-        if config.credentials {
-            res.add_header("Access-Control-Allow-Credentials".into(), "true".into());
-        }
         Some(res)
     }
 }
@@ -496,23 +501,178 @@ fn list_contains(value: &str, expected: &str) -> bool {
     split_header_list(value).any(|item| item.eq_ignore_ascii_case(expected))
 }
 
+// ===================== h2/h3 共用件（http2.rs / http3.rs 去重基座） =====================
+
+/// h2/h3 请求方法名 → HttpMethod（与 h1 解析侧同一方法集合）
+fn h2_method_to_http_method(method: &http::Method) -> anyhow::Result<HttpMethod> {
+    Ok(match method.as_str() {
+        "GET" => HttpMethod::GET,
+        "PUT" => HttpMethod::PUT,
+        "COPY" => HttpMethod::COPY,
+        "HEAD" => HttpMethod::HEAD,
+        "LOCK" => HttpMethod::LOCK,
+        "MOVE" => HttpMethod::MOVE,
+        "POST" => HttpMethod::POST,
+        "MKCOL" => HttpMethod::MKCOL,
+        "PATCH" => HttpMethod::PATCH,
+        "DELETE" => HttpMethod::DELETE,
+        "UNLOCK" => HttpMethod::UNLOCK,
+        "OPTIONS" => HttpMethod::OPTIONS,
+        "PROPFIND" => HttpMethod::PROPFIND,
+        "PROPPATCH" => HttpMethod::PROPPATCH,
+        "TRACE" => HttpMethod::TRACE,
+        _ => anyhow::bail!("Unsupported HTTP method: {method}"),
+    })
+}
+
+/// h2/h3 响应禁头（连接管理类，HTTP/1.1 专属语义不适用于多路复用协议）
+fn is_h2_h3_forbidden_response_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+}
+
+/// h2/h3 trailer 禁头判定：full 侧 is_forbidden_trailer_field 名单
+/// （大小写不敏感）+ h2/h3 额外的 www-authenticate
+fn is_forbidden_trailer_for_h2_h3(name: &str) -> bool {
+    crate::full::is_forbidden_trailer_field(&name.to_ascii_lowercase())
+        || name.eq_ignore_ascii_case("www-authenticate")
+}
+
+/// h2/h3 body 抑制：1xx（非 101 场景由调用方界定）/204/304 或 HEAD 请求
+fn should_suppress_response_body(status: u16, request_method: HttpMethod) -> bool {
+    (100..200).contains(&status)
+        || status == 204
+        || status == 304
+        || request_method == HttpMethod::HEAD
+}
+
+/// h2/h3 共用：目标/查询串/头表/Host 权源构建 HttpRequest 主体。
+/// Host 头与 :authority 不一致时返回 Err(())（调用方按各自协议回 400）。
+fn build_h2_like_request(
+    method: HttpMethod,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+    version: u8,
+    client_addr: SocketAddr,
+) -> Result<HttpRequest, ()> {
+    use crate::utils::string::StringExt as _;
+    let mut req = HttpRequest::new();
+    req.method = method;
+    req.target_form = HttpRequestTargetForm::Origin;
+    req.version = version;
+    req.client_addr = Some(client_addr);
+
+    let path_and_query = uri.path_and_query().map(|v| v.as_str()).unwrap_or("/");
+    match path_and_query.split_once('?') {
+        Some((path, query)) => {
+            req.url_path = path.into();
+            req.url_query = query
+                .split('&')
+                .map(|s| s.split_once('=').unwrap_or((s, "")))
+                .map(|(a, b)| (a.url_decode().into(), b.url_decode().into()))
+                .collect();
+        }
+        None => {
+            req.url_path = path_and_query.into();
+        }
+    }
+
+    let authority = uri.authority().map(|v| v.as_str().to_string());
+    for (key, value) in headers.iter() {
+        if let Ok(value) = value.to_str() {
+            req.headers
+                .insert(HeaderOrHipStr::from_str(key.as_str()), value.into());
+        }
+    }
+    if let Some(authority) = authority {
+        if let Some(host) = req.get_header("Host") {
+            if !host.eq_ignore_ascii_case(&authority) {
+                return Err(());
+            }
+        }
+        req.headers
+            .insert(HeaderOrHipStr::from_str("Host"), authority.into());
+    }
+    Ok(req)
+}
+
+/// h2/h3 共用：框架响应头按禁头过滤 + 控制字符清洗后追加到
+/// `http::Response` builder（headers 与 multi_headers 两循环一并处理）。
+fn push_h2_like_response_headers(
+    builder: http::response::Builder,
+    res: &HttpResponse,
+) -> http::response::Builder {
+    let mut builder = builder;
+    for (key, value) in res.headers.iter() {
+        if is_h2_h3_forbidden_response_header(key) {
+            continue;
+        }
+        // 清洗控制字符，与 h1 路径行为一致；非法值不再丢弃整个响应
+        let sanitized = crate::full::sanitize_header_str(value);
+        builder = builder.header(key.as_ref(), sanitized.as_ref());
+    }
+    for (key, value) in res.multi_headers.iter() {
+        if is_h2_h3_forbidden_response_header(key) {
+            continue;
+        }
+        let sanitized = crate::full::sanitize_header_str(value);
+        builder = builder.header(key.as_ref(), sanitized.as_ref());
+    }
+    builder
+}
+
+/// h2/h3 共用：框架 trailers 按禁头过滤后构建 http::HeaderMap
+fn build_h2_like_trailers(res: &HttpResponse) -> http::HeaderMap {
+    let mut trailers = http::HeaderMap::new();
+    for (key, value) in res.trailers.iter() {
+        if is_forbidden_trailer_for_h2_h3(key) {
+            continue;
+        }
+        if let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) {
+            if let Ok(value) = http::HeaderValue::from_str(value) {
+                trailers.insert(name, value);
+            }
+        }
+    }
+    trailers
+}
+
+/// 初始化 rustls CryptoProvider（幂等；TLS/h2/h3 各入口共用）
+#[cfg(any(feature = "tls", feature = "http3"))]
+fn init_rustls_crypto_provider() {
+    use tokio_rustls::rustls::crypto::ring::default_provider;
+    use tokio_rustls::rustls::crypto::CryptoProvider;
+    let _ = CryptoProvider::install_default(default_provider());
+}
+
 type AsyncCustomHandler = dyn Fn(&mut HttpRequest) -> Pin<Box<dyn Future<Output = Option<HttpResponse>> + Send + '_>>
     + Send
     + Sync;
 
 type SyncCustomHandler = dyn Fn(&mut HttpRequest) -> Option<HttpResponse> + Send + Sync;
 
-type GlobalPreprocessHandler = for<'a> fn(
+/// 全局预处理函数类型（`#[potato::preprocess]` 宏标注的函数签名）
+pub type GlobalPreprocessHandler = for<'a> fn(
     &'a mut HttpRequest,
 ) -> Pin<
     Box<dyn Future<Output = anyhow::Result<Option<HttpResponse>>> + Send + 'a>,
 >;
 
-type GlobalPostprocessHandler =
-    for<'a> fn(
-        &'a mut HttpRequest,
-        &'a mut HttpResponse,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+/// 全局后处理函数类型（`#[potato::postprocess]` 宏标注的函数签名）
+pub type GlobalPostprocessHandler = for<'a> fn(
+    &'a mut HttpRequest,
+    &'a mut HttpResponse,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
+/// 预处理 handler 即函数指针本身（原单变体枚举收敛为类型别名，公开命名保留）
+pub type PreprocessHandler = GlobalPreprocessHandler;
+/// 后处理 handler 即函数指针本身（同上）
+pub type PostprocessHandler = GlobalPostprocessHandler;
 
 // WebTransport remains experimental until its session protocol is complete.
 #[cfg(feature = "webtransport")]
@@ -522,16 +682,6 @@ pub use http3::{WebTransportHandler, WebTransportSession, WebTransportStream};
 pub enum CustomHandler {
     Sync(Arc<SyncCustomHandler>),
     Async(Arc<AsyncCustomHandler>),
-}
-
-#[derive(Clone)]
-pub enum PreprocessHandler {
-    Fn(GlobalPreprocessHandler),
-}
-
-#[derive(Clone)]
-pub enum PostprocessHandler {
-    Fn(GlobalPostprocessHandler),
 }
 
 static HANDLERS: LazyLock<HashMap<&'static str, HashMap<HttpMethod, &'static RequestHandlerFlag>>> =
@@ -891,8 +1041,8 @@ impl Clone for PipeContextItem {
             PipeContextItem::FinalRoute(v) => PipeContextItem::FinalRoute(v.clone()),
             PipeContextItem::Cors(v) => PipeContextItem::Cors(v.clone()),
             PipeContextItem::Custom(v) => PipeContextItem::Custom(v.clone()),
-            PipeContextItem::Preprocess(v) => PipeContextItem::Preprocess(v.clone()),
-            PipeContextItem::Postprocess(v) => PipeContextItem::Postprocess(v.clone()),
+            PipeContextItem::Preprocess(v) => PipeContextItem::Preprocess(*v),
+            PipeContextItem::Postprocess(v) => PipeContextItem::Postprocess(*v),
             PipeContextItem::LimitSize(h, b) => PipeContextItem::LimitSize(*h, *b),
             PipeContextItem::TransferRate(r1, r2) => PipeContextItem::TransferRate(*r1, *r2),
             PipeContextItem::ReverseProxy(v1, v2, v3) => {
@@ -982,27 +1132,20 @@ impl PipeContext {
     }
 
     fn static_file_etag(meta: &Metadata) -> Option<String> {
-        if let Ok(modified) = meta.modified() {
-            if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                let modified_secs = duration.as_secs();
-                let file_size = meta.len();
-                return Some(format!("\"{:x}-{:x}\"", modified_secs, file_size));
-            }
-        }
-        None
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| crate::etag_string(d.as_secs(), meta.len()))
     }
 
-    fn add_static_validators(res: &mut HttpResponse, meta: &Metadata, etag: Option<&str>) {
-        if let Ok(modified) = meta.modified() {
-            if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                let modified_time = chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + duration);
-                res.add_header(
-                    "Last-Modified".into(),
-                    modified_time
-                        .format("%a, %d %b %Y %H:%M:%S GMT")
-                        .to_string()
-                        .into(),
-                );
+    /// 静态文件/嵌入资源共用的缓存校验头写出（Last-Modified + 可选 ETag），
+    /// 日期串/ETag 形态与 full 侧 from_mem_file 同源（http_date_string/
+    /// etag_string），原 add_static_validators/add_embedded_validators 双份
+    /// 去重后的单一实现。
+    fn add_validators(res: &mut HttpResponse, meta: Option<&Metadata>, etag: Option<&str>) {
+        if let Some(meta) = meta {
+            if let Some(date_str) = meta.modified().ok().and_then(crate::full::http_date_string) {
+                res.add_header("Last-Modified".into(), date_str.into());
             }
         }
         if let Some(etag) = etag {
@@ -1010,61 +1153,11 @@ impl PipeContext {
         }
     }
 
-    fn add_embedded_validators(res: &mut HttpResponse, meta: Option<&Metadata>, etag: &str) {
-        if let Some(meta) = meta {
-            if let Ok(modified) = meta.modified() {
-                if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
-                    let modified_time =
-                        chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + duration);
-                    res.add_header(
-                        "Last-Modified".into(),
-                        modified_time
-                            .format("%a, %d %b %Y %H:%M:%S GMT")
-                            .to_string()
-                            .into(),
-                    );
-                }
-            }
-        }
-        res.add_header("ETag".into(), etag.to_string().into());
-    }
-
-    fn should_apply_range_for_embedded(
-        req: &HttpRequest,
-        meta: Option<&Metadata>,
-        etag: &str,
-    ) -> bool {
-        if req.get_header_key(HeaderItem::Range).is_none() {
-            return false;
-        }
-        let Some(if_range) = req.get_header_key(HeaderItem::If_Range) else {
-            return true;
-        };
-        let if_range = if_range.trim();
-        if if_range.is_empty() {
-            return false;
-        }
-        if if_range.starts_with('"') {
-            return etag == if_range;
-        }
-        let Some(meta) = meta else {
-            return false;
-        };
-        let Some(modified_secs) = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-        else {
-            return false;
-        };
-        match crate::parse_http_date(if_range) {
-            Ok(since_timestamp) => modified_secs <= since_timestamp,
-            Err(_) => false,
-        }
-    }
-
-    fn should_apply_range(req: &HttpRequest, meta: &Metadata, etag: Option<&str>) -> bool {
+    /// If-Range 判定（静态文件与嵌入资源共用，原双份去重后的单一实现）：
+    /// Range 头缺席不启用；If-Range 缺席启用；引号形态比对 ETag、日期形态
+    /// 比对 Last-Modified 秒值。meta/etag 以 Option 传参兼容两侧形态
+    /// （嵌入资源 etag 恒存在传 Some）。
+    fn should_apply_range(req: &HttpRequest, meta: Option<&Metadata>, etag: Option<&str>) -> bool {
         if req.get_header_key(HeaderItem::Range).is_none() {
             return false;
         }
@@ -1079,8 +1172,7 @@ impl PipeContext {
             return etag.is_some_and(|tag| tag == if_range);
         }
         let Some(modified_secs) = meta
-            .modified()
-            .ok()
+            .and_then(|meta| meta.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
         else {
@@ -1196,9 +1288,7 @@ impl PipeContext {
                 }
             }
         });
-        let mut res = HttpResponse::chunked(rx);
-        res.http_code = http_code;
-        res
+        HttpResponse::chunked(rx).with_status(http_code)
     }
 
     fn static_streaming_limit() -> u64 {
@@ -1209,21 +1299,19 @@ impl PipeContext {
         let etag = Self::static_file_etag(meta);
         match req.check_precondition_headers(Some(meta), etag.as_deref()) {
             PreflightResult::NotModified => {
-                let mut res = HttpResponse::empty();
-                res.http_code = 304;
-                Self::add_static_validators(&mut res, meta, etag.as_deref());
+                let mut res = HttpResponse::empty().with_status(304);
+                Self::add_validators(&mut res, Some(meta), etag.as_deref());
                 return res;
             }
             PreflightResult::PreconditionFailed => {
-                let mut res = HttpResponse::error("Precondition Failed");
-                res.http_code = 412;
-                Self::add_static_validators(&mut res, meta, etag.as_deref());
+                let mut res = HttpResponse::error("Precondition Failed").with_status(412);
+                Self::add_validators(&mut res, Some(meta), etag.as_deref());
                 return res;
             }
             PreflightResult::Proceed => {}
         }
 
-        if Self::should_apply_range(req, meta, etag.as_deref()) {
+        if Self::should_apply_range(req, Some(meta), etag.as_deref()) {
             if let Some(parsed_range) = req
                 .get_header_key(HeaderItem::Range)
                 .and_then(|range| Self::parse_single_byte_range(range, meta.len()))
@@ -1240,7 +1328,7 @@ impl PipeContext {
                                 format!("bytes {start}-{end}/{}", meta.len()).into(),
                             );
                             res.add_header("Accept-Ranges".into(), "bytes".into());
-                            Self::add_static_validators(&mut res, meta, etag.as_deref());
+                            Self::add_validators(&mut res, Some(meta), etag.as_deref());
                             return res;
                         }
                         let data = match Self::read_file_range(path, start, end).await {
@@ -1250,25 +1338,23 @@ impl PipeContext {
                                 return HttpResponse::error("Failed to read file");
                             }
                         };
-                        let mut res = HttpResponse::from_mem_file(path, data, false, None);
-                        res.http_code = 206;
+                        let mut res = HttpResponse::from_mem_file(path, data, false, None).with_status(206);
                         res.add_header(
                             "Content-Range".into(),
                             format!("bytes {start}-{end}/{}", meta.len()).into(),
                         );
                         res.add_header("Accept-Ranges".into(), "bytes".into());
-                        Self::add_static_validators(&mut res, meta, etag.as_deref());
+                        Self::add_validators(&mut res, Some(meta), etag.as_deref());
                         return res;
                     }
                     None => {
-                        let mut res = HttpResponse::empty();
-                        res.http_code = 416;
+                        let mut res = HttpResponse::empty().with_status(416);
                         res.add_header(
                             "Content-Range".into(),
                             format!("bytes */{}", meta.len()).into(),
                         );
                         res.add_header("Accept-Ranges".into(), "bytes".into());
-                        Self::add_static_validators(&mut res, meta, etag.as_deref());
+                        Self::add_validators(&mut res, Some(meta), etag.as_deref());
                         return res;
                     }
                 }
@@ -1291,7 +1377,7 @@ impl PipeContext {
             };
             res.add_header("Content-Type".into(), mime_type.into());
             res.add_header("Accept-Ranges".into(), "bytes".into());
-            Self::add_static_validators(&mut res, meta, etag.as_deref());
+            Self::add_validators(&mut res, Some(meta), etag.as_deref());
             return res;
         }
 
@@ -1430,8 +1516,7 @@ impl PipeContext {
     /// });
     /// ```
     pub fn use_preprocess(&mut self, handler: GlobalPreprocessHandler) {
-        self.items
-            .push(PipeContextItem::Preprocess(PreprocessHandler::Fn(handler)));
+        self.items.push(PipeContextItem::Preprocess(handler));
     }
 
     /// 添加全局后处理函数
@@ -1454,10 +1539,7 @@ impl PipeContext {
     /// });
     /// ```
     pub fn use_postprocess(&mut self, handler: GlobalPostprocessHandler) {
-        self.items
-            .push(PipeContextItem::Postprocess(PostprocessHandler::Fn(
-                handler,
-            )));
+        self.items.push(PipeContextItem::Postprocess(handler));
     }
 
     /// Enables CORS handling for all HTTP responses and preflight requests.
@@ -1510,16 +1592,12 @@ impl PipeContext {
         inbound_rate_bits_per_sec: u64,
         outbound_rate_bits_per_sec: u64,
     ) {
-        if inbound_rate_bits_per_sec == 0 {
-            panic!("Inbound transfer rate limit must be greater than 0");
+        // 校验与入队逻辑与 try_ 版共用；失败即 panic（文档承诺的语义）
+        if let Err(msg) =
+            self.try_use_transfer_limit(inbound_rate_bits_per_sec, outbound_rate_bits_per_sec)
+        {
+            panic!("{msg}");
         }
-        if outbound_rate_bits_per_sec == 0 {
-            panic!("Outbound transfer rate limit must be greater than 0");
-        }
-        self.items.push(PipeContextItem::TransferRate(
-            inbound_rate_bits_per_sec,
-            outbound_rate_bits_per_sec,
-        ));
     }
 
     /// Sets transfer rate limits for inbound and outbound traffic with error handling.
@@ -1903,9 +1981,7 @@ impl PipeContext {
             && req.get_header("Access-Control-Request-Method").is_some()
         {
             self2.cors_preflight(req).unwrap_or_else(|| {
-                let mut res = HttpResponse::text("CORS preflight rejected");
-                res.http_code = 403;
-                res
+                HttpResponse::text("CORS preflight rejected").with_status(403)
             })
         } else {
             Self::handle_request_inner(self2, req, skip).await
@@ -1922,9 +1998,7 @@ impl PipeContext {
         skip: usize,
     ) -> HttpResponse {
         if req.method == HttpMethod::CONNECT {
-            let mut res = HttpResponse::text("CONNECT method is not implemented");
-            res.http_code = 501;
-            return res;
+            return HttpResponse::text("CONNECT method is not implemented").with_status(501);
         }
 
         let postprocess_handlers = self2.items.as_slice();
@@ -1948,15 +2022,34 @@ impl PipeContext {
         ) {
             for handler in handlers {
                 if let PipeContextItem::Postprocess(handler) = handler {
-                    match handler {
-                        PostprocessHandler::Fn(fn_handler) => {
-                            if let Err(e) = fn_handler(req, res).await {
-                                eprintln!("[Postprocess] Error: {}", e);
-                            }
-                        }
+                    if let Err(e) = handler(req, res).await {
+                        eprintln!("[Postprocess] Error: {}", e);
                     }
                 }
             }
+        }
+
+        // HEAD→GET 回退公共执行体：以 GET 语义调用 handler、还原方法并清空
+        // body（HEAD 只保留头），再走 postprocess 返回。精确表与动态路由两
+        // 处回退共用（原六行内联×2 去重）。用嵌套 fn 而非闭包：&mut 参数
+        // 需高阶生命周期，闭包 + async块 推断不出 HRTB。
+        async fn run_get_fallback(
+            handler_ref: HttpHandler,
+            req: &mut HttpRequest,
+            has_postprocess: bool,
+            postprocess_handlers: &[PipeContextItem],
+        ) -> HttpResponse {
+            req.method = HttpMethod::GET;
+            let mut res = match handler_ref {
+                HttpHandler::Async(handler) => handler(req).await,
+                HttpHandler::Sync(handler) => handler(req),
+            };
+            req.method = HttpMethod::HEAD;
+            res.body = crate::HttpResponseBody::Data(vec![]);
+            if has_postprocess {
+                execute_postprocess(postprocess_handlers, req, &mut res).await;
+            }
+            res
         }
 
         for (_idx, item) in self2.items.iter().enumerate().skip(skip) {
@@ -1993,15 +2086,13 @@ impl PipeContext {
                                 .get(&(&req.url_path[..], HttpMethod::GET))
                                 .map(|p| p.handler)
                             {
-                                req.method = HttpMethod::GET;
-                                let mut res = match get_handler_ref {
-                                    HttpHandler::Async(handler) => handler(req).await,
-                                    HttpHandler::Sync(handler) => handler(req),
-                                };
-                                req.method = HttpMethod::HEAD;
-                                res.body = crate::HttpResponseBody::Data(vec![]);
-                                maybe_execute_postprocess!(res);
-                                return res;
+                                return run_get_fallback(
+                                    get_handler_ref,
+                                    req,
+                                    has_postprocess,
+                                    postprocess_handlers,
+                                )
+                                .await;
                             }
                             // 动态路由 GET 回退（HEAD /user/1 -> GET /user/{id}）
                             req.url_path_params.clear();
@@ -2012,15 +2103,13 @@ impl PipeContext {
                             )
                             .map(|p| p.handler)
                             {
-                                req.method = HttpMethod::GET;
-                                let mut res = match get_handler_ref {
-                                    HttpHandler::Async(handler) => handler(req).await,
-                                    HttpHandler::Sync(handler) => handler(req),
-                                };
-                                req.method = HttpMethod::HEAD;
-                                res.body = crate::HttpResponseBody::Data(vec![]);
-                                maybe_execute_postprocess!(res);
-                                return res;
+                                return run_get_fallback(
+                                    get_handler_ref,
+                                    req,
+                                    has_postprocess,
+                                    postprocess_handlers,
+                                )
+                                .await;
                             }
 
                             // If no GET fallback exists, continue the pipeline so
@@ -2082,8 +2171,7 @@ impl PipeContext {
                                 eprintln!(
                                     "[potato] static root {loc_path} unavailable: {err}"
                                 );
-                                let mut res = HttpResponse::error("Not Found");
-                                res.http_code = 404;
+                                let mut res = HttpResponse::error("Not Found").with_status(404);
                                 maybe_execute_postprocess!(res);
                                 return res;
                             }
@@ -2175,30 +2263,21 @@ impl PipeContext {
                             let mut hasher = DefaultHasher::new();
                             item.hash(&mut hasher);
                             let content_hash = hasher.finish();
-                            format!("\"{:x}-{:x}\"", content_hash, item.len())
+                            crate::etag_string(content_hash, item.len() as u64)
                         };
 
                         // Execute preflight check
                         match req.check_precondition_headers(meta.as_ref(), Some(etag.as_str())) {
                             PreflightResult::NotModified => {
-                                let mut res = HttpResponse::empty();
-                                res.http_code = 304;
-                                Self::add_embedded_validators(
-                                    &mut res,
-                                    meta.as_ref(),
-                                    etag.as_str(),
-                                );
+                                let mut res = HttpResponse::empty().with_status(304);
+                                Self::add_validators(&mut res, meta.as_ref(), Some(etag.as_str()));
                                 maybe_execute_postprocess!(res);
                                 return res;
                             }
                             PreflightResult::PreconditionFailed => {
-                                let mut res = HttpResponse::error("Precondition Failed");
-                                res.http_code = 412;
-                                Self::add_embedded_validators(
-                                    &mut res,
-                                    meta.as_ref(),
-                                    etag.as_str(),
-                                );
+                                let mut res =
+                                    HttpResponse::error("Precondition Failed").with_status(412);
+                                Self::add_validators(&mut res, meta.as_ref(), Some(etag.as_str()));
                                 maybe_execute_postprocess!(res);
                                 return res;
                             }
@@ -2207,7 +2286,7 @@ impl PipeContext {
                             }
                         }
 
-                        if Self::should_apply_range_for_embedded(req, meta.as_ref(), etag.as_str())
+                        if Self::should_apply_range(req, meta.as_ref(), Some(etag.as_str()))
                         {
                             if let Some(parsed_range) =
                                 req.get_header_key(HeaderItem::Range).and_then(|range| {
@@ -2222,33 +2301,32 @@ impl PipeContext {
                                             data,
                                             false,
                                             None,
-                                        );
-                                        res.http_code = 206;
+                                        )
+                                        .with_status(206);
                                         res.add_header(
                                             "Content-Range".into(),
                                             format!("bytes {start}-{end}/{}", item.len()).into(),
                                         );
                                         res.add_header("Accept-Ranges".into(), "bytes".into());
-                                        Self::add_embedded_validators(
+                                        Self::add_validators(
                                             &mut res,
                                             meta.as_ref(),
-                                            etag.as_str(),
+                                            Some(etag.as_str()),
                                         );
                                         maybe_execute_postprocess!(res);
                                         return res;
                                     }
                                     None => {
-                                        let mut res = HttpResponse::empty();
-                                        res.http_code = 416;
+                                        let mut res = HttpResponse::empty().with_status(416);
                                         res.add_header(
                                             "Content-Range".into(),
                                             format!("bytes */{}", item.len()).into(),
                                         );
                                         res.add_header("Accept-Ranges".into(), "bytes".into());
-                                        Self::add_embedded_validators(
+                                        Self::add_validators(
                                             &mut res,
                                             meta.as_ref(),
-                                            etag.as_str(),
+                                            Some(etag.as_str()),
                                         );
                                         maybe_execute_postprocess!(res);
                                         return res;
@@ -2260,7 +2338,7 @@ impl PipeContext {
                         let mut ret =
                             HttpResponse::from_mem_file(&req.url_path, item.to_vec(), false, None);
                         ret.add_header("Accept-Ranges".into(), "bytes".into());
-                        Self::add_embedded_validators(&mut ret, meta.as_ref(), etag.as_str());
+                        Self::add_validators(&mut ret, meta.as_ref(), Some(etag.as_str()));
                         maybe_execute_postprocess!(ret);
                         return ret;
                     }
@@ -2278,8 +2356,8 @@ impl PipeContext {
                         let mut res = HttpResponse::text(format!(
                             "Payload Too Large: body size {} bytes exceeds limit {} bytes",
                             body_len, max_body
-                        ));
-                        res.http_code = 413;
+                        ))
+                        .with_status(413);
                         maybe_execute_postprocess!(res);
                         return res;
                     }
@@ -2307,21 +2385,16 @@ impl PipeContext {
                     },
                 },
                 PipeContextItem::Preprocess(handler) => {
-                    match handler {
-                        PreprocessHandler::Fn(fn_handler) => {
-                            match fn_handler(req).await {
-                                Ok(Some(mut response)) => {
-                                    maybe_execute_postprocess!(response);
-                                    return response;
-                                }
-                                Ok(None) => {} // 继续处理
-                                Err(e) => {
-                                    let mut res =
-                                        HttpResponse::error(format!("Preprocess error: {e}"));
-                                    maybe_execute_postprocess!(res);
-                                    return res;
-                                }
-                            }
+                    match handler(req).await {
+                        Ok(Some(mut response)) => {
+                            maybe_execute_postprocess!(response);
+                            return response;
+                        }
+                        Ok(None) => {} // 继续处理
+                        Err(e) => {
+                            let mut res = HttpResponse::error(format!("Preprocess error: {e}"));
+                            maybe_execute_postprocess!(res);
+                            return res;
                         }
                     }
                 }
@@ -2340,9 +2413,8 @@ impl PipeContext {
                         }
                         Err(err) => {
                             eprintln!("[potato] reverse proxy error: {err}");
-                            let mut res =
-                                HttpResponse::error("Bad Gateway: upstream request failed");
-                            res.http_code = 502;
+                            let mut res = HttpResponse::error("Bad Gateway: upstream request failed")
+                                .with_status(502);
                             maybe_execute_postprocess!(res);
                             return res;
                         }
@@ -2361,20 +2433,16 @@ impl PipeContext {
                                     let mut hasher = DefaultHasher::new();
                                     data.hash(&mut hasher);
                                     let content_hash = hasher.finish();
-                                    Some(format!("\"{:x}-{:x}\"", content_hash, data.len()))
+                                    Some(crate::etag_string(content_hash, data.len() as u64))
                                 };
 
                                 // Execute preflight check
                                 match req.check_precondition_headers(None, etag.as_deref()) {
                                     PreflightResult::NotModified => {
-                                        let mut res = HttpResponse::empty();
-                                        res.http_code = 304;
-                                        res
+                                        HttpResponse::empty().with_status(304)
                                     }
                                     PreflightResult::PreconditionFailed => {
-                                        let mut res = HttpResponse::error("Precondition Failed");
-                                        res.http_code = 412;
-                                        res
+                                        HttpResponse::error("Precondition Failed").with_status(412)
                                     }
                                     PreflightResult::Proceed => HttpResponse::from_mem_file(
                                         "profile.pdf",
@@ -3044,17 +3112,11 @@ impl HttpServer {
                     Err(Some(err_msg)) => {
                         eprintln!("[potato] request parse error: {err_msg}");
                         let mut res = if err_msg.contains("request body too large") {
-                            let mut res = HttpResponse::text("Payload Too Large");
-                            res.http_code = 413;
-                            res
+                            HttpResponse::text("Payload Too Large").with_status(413)
                         } else if err_msg.contains("Expect header") {
-                            let mut res = HttpResponse::html("Expectation Failed");
-                            res.http_code = 417;
-                            res
+                            HttpResponse::html("Expectation Failed").with_status(417)
                         } else if err_msg.contains("unsupported Transfer-Encoding") {
-                            let mut res = HttpResponse::html("Unsupported Transfer-Encoding");
-                            res.http_code = 501;
-                            res
+                            HttpResponse::html("Unsupported Transfer-Encoding").with_status(501)
                         } else {
                             HttpResponse::bad_request("Bad Request")
                         };
@@ -3254,11 +3316,7 @@ impl HttpServer {
         alpn: Option<Vec<Vec<u8>>>,
     ) -> anyhow::Result<TlsAcceptor> {
         // 初始化 rustls CryptoProvider（如果尚未初始化）
-        {
-            use rustls::crypto::ring::default_provider;
-            use rustls::crypto::CryptoProvider;
-            let _ = CryptoProvider::install_default(default_provider());
-        }
+        init_rustls_crypto_provider();
 
         let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(key_file)?;
@@ -3814,6 +3872,28 @@ impl HttpServer {
         }
     }
 
+    /// ACME HTTP-01 挑战响应构造（两处挑战入口共用）：按 token 查活跃挑战，
+    /// 命中返回完整 200 响应串，未命中返回 None（调用方按各自语义收尾：
+    /// 独立挑战口回 404，混合口回落正常请求路径）。
+    #[cfg(feature = "acme")]
+    async fn acme_challenge_response(
+        acme_manager: &crate::acme::AcmeManager,
+        token: &str,
+    ) -> Option<String> {
+        acme_manager
+            .get_challenges()
+            .await
+            .into_iter()
+            .find(|challenge| challenge.token == token)
+            .map(|challenge| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    challenge.key_authorization.len(),
+                    challenge.key_authorization
+                )
+            })
+    }
+
     #[cfg(feature = "acme")]
     async fn handle_acme_challenge_only(
         acme_manager: crate::acme::AcmeManager,
@@ -3845,17 +3925,7 @@ impl HttpServer {
             .next()
             .unwrap_or_default();
 
-        if let Some(challenge) = acme_manager
-            .get_challenges()
-            .await
-            .into_iter()
-            .find(|challenge| challenge.token == token)
-        {
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                challenge.key_authorization.len(),
-                challenge.key_authorization
-            );
+        if let Some(response) = Self::acme_challenge_response(&acme_manager, token).await {
             let _ = stream.write_all(response.as_bytes()).await;
             return;
         }
@@ -3901,18 +3971,10 @@ impl HttpServer {
                 let full_path = &initial_data[path_start..path_end];
                 let token = &full_path["/.well-known/acme-challenge/".len()..];
 
-                let challenges = acme_manager.get_challenges().await;
-                for challenge in challenges {
-                    if challenge.token == token {
-                        // 返回ACME挑战响应
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            challenge.key_authorization.len(),
-                            challenge.key_authorization
-                        );
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        return;
-                    }
+                if let Some(response) = Self::acme_challenge_response(acme_manager, token).await {
+                    // 返回ACME挑战响应
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    return;
                 }
             }
         }
@@ -3920,19 +3982,12 @@ impl HttpServer {
         // 正常HTTP请求处理 - 需要重新实现完整请求处理
         // 这里简化处理，实际应该将initial_data和后续数据一起处理
         // 由于复杂度较高，暂时只支持已缓存证书的常规请求
-        Self::spawn_http1_connection_with_initial(pipe_ctx, client_addr, stream, &buf[..n]);
-    }
-
-    #[cfg(feature = "acme")]
-    fn spawn_http1_connection_with_initial(
-        pipe_ctx: Arc<PipeContext>,
-        client_addr: SocketAddr,
-        stream: HttpStream,
-        initial_data: &[u8],
-    ) {
-        // 使用WithPreRead包装流，将initial_data作为预读取数据
-        let stream_with_pre_read = HttpStream::with_pre_read(stream, initial_data.to_vec());
-        Self::spawn_http1_connection(pipe_ctx, client_addr, stream_with_pre_read);
+        // WithPreRead 包装流：首读数据回塞流头部，交给标准 h1 处理
+        Self::spawn_http1_connection(
+            pipe_ctx,
+            client_addr,
+            HttpStream::with_pre_read(stream, buf[..n].to_vec()),
+        );
     }
 }
 
