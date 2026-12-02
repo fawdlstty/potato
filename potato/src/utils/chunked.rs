@@ -1,9 +1,7 @@
-//! chunked 传输编码字节级解析共用件。
-//!
-//! full 侧请求/响应两个 `read_chunked_body` 与 client 侧流式解码
-//! （`stream_chunked_body_to_channel`）的内层循环原本三处逐行同构，
-//! 本模块把「行扫描 / 大小行解析 / chunk 体补读+终结符校验」抽成单一
-//! 实现（泛型缓冲单态化，零额外分配），语义与三处原实现逐字等价。
+//! chunked 传输编码字节级解析共用件：full 侧请求/响应两个
+//! `read_chunked_body` 与 client 侧流式解码（`stream_chunked_body_to_channel`）
+//! 共用的「行扫描 / 大小行解析 / chunk 体补读+终结符校验」单一实现
+//! （泛型缓冲单态化，零额外分配）。
 //!
 //! EOF 语义差异由调用方消化：流 EOF 时行扫描/补读返回 `None`/`false`，
 //! 客户端侧视为干净结束直接收尾，服务端侧转 "connection closed" 错。

@@ -7,7 +7,7 @@
 //!   解码报错）
 //! - FieldMask → `String`（逗号分隔路径）
 //! - Struct/Value/ListValue → `serde_json::Map`/`Value`/`Vec<Value>`
-//! - Any → `Any`（薄包装，首版仅降级透传 `{"@type", "value": base64}`）
+//! - Any → `Any`（薄包装，JSON 降级透传 `{"@type", "value": base64}`）
 //! - XxxValue 包装 → `Option<T>`（JSON 裸值）
 //! - Empty → `()`（`{}`）
 //!
@@ -671,7 +671,7 @@ impl WellKnown for Vec<serde_json::Value> {
 // ===== Any =====
 
 /// `google.protobuf.Any` 的薄包装：不做 type_url 解包展开（无原生对应
-/// 物，诚实保留），JSON 首版降级透传为 `{"@type": ..., "value": base64}`。
+/// 物，诚实保留），JSON 降级透传为 `{"@type": ..., "value": base64}`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Any {
     pub type_url: String,

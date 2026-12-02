@@ -4,7 +4,7 @@
 //!
 //! 运行方式:
 //! ```bash
-//! cargo run --features http3 --example 32_webtransport_server
+//! cargo run --features http3 --example 20_webtransport_server
 //! ```
 //!
 //! 注意: WebTransport 需要 HTTP/3 (QUIC)，因此需要 TLS 证书
@@ -59,7 +59,6 @@ async fn handle_bi_stream(mut stream: potato::WebTransportStream) {
             Ok(Some(data)) => {
                 println!("收到数据: {:?}", String::from_utf8_lossy(&data));
 
-                // 回显数据
                 if let Err(e) = stream.send(&data).await {
                     eprintln!("发送数据失败: {e}");
                     break;

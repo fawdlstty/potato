@@ -1,14 +1,9 @@
-//! 平铺插入序头存储：请求/响应头表从 FxHashMap 迁移为线性扫描向量。
+//! 平铺插入序头存储：头表用线性扫描向量实现，insert 覆盖同名键、其余按
+//! 插入序迭代，序列化顺序为确定的插入序（HTTP 头序本无语义约束）。
 //!
-//! 动机（2026-11-26 d1 热路径调查）：HTTP 头表典型 2~10 项，`FxHashMap`
-//! 的每项哈希 + 探测 + 表清零成本远高于线性扫描，且响应构造/序列化两侧
-//! 的反复查找放大了这一成本。平铺向量保留「insert 覆盖同名键、其余按
-//! 插入序迭代」的原语义，序列化顺序从哈希随机序变为确定的插入序
-//! （HTTP 头序本无语义约束，fuzz 断言两侧序列化一致已同步）。
-//!
-//! 本文件为 crate 内部 API：`HttpRequest::headers` / `HttpResponse::headers`
-//! 公开字段类型随之变更（API break，2026-11-26 主人拍板追平 d1 性能）；
-//! 公开方法面（get/add_header/iter 等）保持同名同签名语义。
+//! crate 内部 API：`HttpRequest::headers` / `HttpResponse::headers`
+//! 公开字段类型即此向量，公开方法面（get/add_header/iter 等）
+//! 同名同签名语义。
 
 use crate::utils::refstr::{HeaderItem, HeaderOrHipStr};
 use hipstr::HipStr;
@@ -202,9 +197,8 @@ impl RequestHeaders {
         }
     }
 
-    /// 插入或覆盖：同名键原地替换（保持 HashMap 语义：重复头后值生效），
-    /// 否则追加。key 取具体类型（与原 FxHashMap::insert 同形状，
-    /// 调用侧 `.into()` 目标唯一，无推断歧义）
+    /// 插入或覆盖：同名键原地替换（重复头后值生效），否则追加。key 取
+    /// 具体类型（调用侧 `.into()` 目标唯一，无推断歧义）
     pub fn insert(
         &mut self,
         key: HeaderOrHipStr,

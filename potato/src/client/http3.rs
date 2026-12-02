@@ -243,7 +243,6 @@ impl H3Session {
                 old_impl.driver_handle.abort();
                 old_impl.endpoint.wait_idle().await;
             }
-            // 根据 URL scheme 自动选择加密模式
             if use_encrypt {
                 self.sess_impl = Some(H3SessionImpl::new(host, port).await?);
             } else {
@@ -286,7 +285,6 @@ impl H3Session {
 
         let mut builder = http::Request::builder().method(method_str).uri(uri);
 
-        // 添加请求头
         for (key, value) in req.headers.iter() {
             if let (Ok(name), Ok(val)) = (
                 http::header::HeaderName::from_str(key.to_str()),
@@ -299,14 +297,12 @@ impl H3Session {
         let has_body = !req.body.is_empty();
         let request = builder.body(())?;
 
-        // 发送请求
         let mut stream = sess_impl
             .send_request
             .send_request(request)
             .await
             .map_err(|e| anyhow!("Failed to send request: {e}"))?;
 
-        // 如果有请求体，发送数据
         if has_body {
             stream
                 .send_data(bytes::Bytes::from(req.body.to_vec()))
@@ -314,13 +310,11 @@ impl H3Session {
                 .map_err(|e| anyhow!("Failed to send request body: {e}"))?;
         }
 
-        // 完成请求发送
         stream
             .finish()
             .await
             .map_err(|e| anyhow!("Failed to finish request: {e}"))?;
 
-        // 接收响应
         let response = stream
             .recv_response()
             .await
@@ -337,7 +331,6 @@ impl H3Session {
             })
             .collect();
 
-        // 检查是否是 SSE 响应
         let is_sse = response_headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
@@ -345,7 +338,6 @@ impl H3Session {
             .unwrap_or(false);
 
         if is_sse {
-            // 处理 SSE 流式响应
             let (tx, rx) = mpsc::channel(64);
 
             tokio::spawn(async move {
@@ -369,7 +361,6 @@ impl H3Session {
                 HttpResponseBody::Stream(rx),
             ))
         } else {
-            // 处理普通响应
             let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
             let mut body_data = Vec::new();
             loop {
@@ -434,7 +425,6 @@ impl Drop for WebTransport {
 impl WebTransport {
     /// 连接到 WebTransport 服务器
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        // 解析 URL
         let uri: http::Uri = url.parse()?;
         let host = uri
             .host()
@@ -442,19 +432,17 @@ impl WebTransport {
         let port = uri.port_u16().unwrap_or(443);
         let path = uri.path().to_string();
 
-        // 创建 TLS 配置与 QUIC 端点
         let endpoint = make_h3_endpoint(super::client_tls_config(vec![b"h3".to_vec()]))?;
 
-        // 连接到服务器
         let connection = endpoint
             .connect(format!("{host}:{port}").parse()?, host)?
             .await
             .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
 
-        // 发送 HTTP/3 CONNECT 请求以建立 WebTransport 会话
+        // WebTransport 会话经扩展 CONNECT（:protocol = webtransport）建立，
+        // 会话存续期间该 CONNECT 流保持开放
         let (mut send_request, driver_handle) = init_h3_client(connection.clone()).await?;
 
-        // 构建 CONNECT 请求
         let req = http::Request::builder()
             .method(http::Method::CONNECT)
             .uri(&path)
@@ -464,13 +452,11 @@ impl WebTransport {
             .body(())
             .map_err(|e| anyhow!("Failed to build CONNECT request: {e}"))?;
 
-        // 发送 CONNECT 请求
         let mut stream = send_request
             .send_request(req)
             .await
             .map_err(|e| anyhow!("Failed to send CONNECT request: {e}"))?;
 
-        // 等待响应
         let response = stream
             .recv_response()
             .await

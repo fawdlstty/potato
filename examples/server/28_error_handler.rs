@@ -4,10 +4,8 @@ use potato::*;
 /// 所有handler中的异常都会通过此函数处理
 #[potato::handle_error]
 async fn handle_error(req: &mut HttpRequest, err: anyhow::Error) -> HttpResponse {
-    // 记录错误日志
     eprintln!("[Error Handler] Caught error: {:?}", err);
-    
-    // 返回JSON格式的错误响应
+
     HttpResponse::json(serde_json::json!({
         "success": false,
         "error": format!("{}", err),

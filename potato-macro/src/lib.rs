@@ -87,8 +87,8 @@ fn is_potato_attr(attr: &syn::Attribute, name: &str) -> bool {
 }
 
 /// 解析路由属性里的路径：支持 `"...path..."` 与 `path = "...path..."` 两种形态
-/// （与既有展开行为一致：多个字面量时取最后一个）。历史上与路径并列书写的
-/// `Send` 标志从未参与展开，此处同样作为裸标识静默跳过。
+/// （多个字面量时取最后一个）。与路径并列书写的 `Send` 标志不参与展开，
+/// 作为裸标识静默跳过。
 fn parse_route_path_attr(attr: proc_macro2::TokenStream) -> String {
     use syn::parse::Parser;
     if attr.is_empty() {
@@ -486,7 +486,7 @@ fn preprocess_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     let is_async = root_fn.sig.asyncness.is_some();
     let (ret_type, has_once_cache, has_session_cache) = validate_preprocess_signature(&root_fn);
 
-    // 缓存形参/实参片段按组合派生（原 4×4 手写分支收敛到公共 helper）
+    // 缓存形参/实参片段按组合派生（preprocess/postprocess 共用 helper）
     let (sig_params, call_args, unwrap_args) =
         cache_adapter_fragments(has_once_cache, has_session_cache);
     let wrap_signature = quote! {
@@ -496,7 +496,6 @@ fn preprocess_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
         ) -> anyhow::Result<Option<potato::HttpResponse>>
     };
 
-    // 根据实际使用情况调用函数
     let call = if is_async {
         quote! { #fn_name(req, #(#call_args,)*).await }
     } else {
@@ -546,7 +545,7 @@ fn postprocess_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     let is_async = root_fn.sig.asyncness.is_some();
     let (ret_type, has_once_cache, has_session_cache) = validate_postprocess_signature(&root_fn);
 
-    // 缓存形参/实参片段按组合派生（原 4×2×2 手写分支收敛到公共 helper）
+    // 缓存形参/实参片段按组合派生（preprocess/postprocess 共用 helper）
     let (sig_params, call_args, unwrap_args) =
         cache_adapter_fragments(has_once_cache, has_session_cache);
     let wrap_signature = quote! {
@@ -557,7 +556,6 @@ fn postprocess_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
         ) -> anyhow::Result<()>
     };
 
-    // 根据实际使用情况调用函数
     let call = if is_async {
         quote! { #fn_name(req, res, #(#call_args,)*).await }
     } else {
@@ -613,11 +611,8 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         // 如果是 controller 方法，需要处理路径拼接
         let route_path = if has_receiver {
             if route_path.is_empty() {
-                // 没有指定 path，使用 controller base path（稍后在生成的代码中读取常量）
                 String::new()
             } else {
-                // 指定了 path，需要拼接到 controller base path
-                // 这里先标记，稍后在生成的代码中处理
                 route_path
             }
         } else {
@@ -666,7 +661,6 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         if is_potato_attr(attr, "max_concurrency") {
             if let syn::Meta::List(meta_list) = &attr.meta {
                 let tokens = &meta_list.tokens;
-                // 直接解析为数字
                 if let Ok(lit_int) = syn::parse2::<syn::LitInt>(tokens.clone()) {
                     if let Ok(val) = lit_int.base10_parse::<usize>() {
                         if val == 0 {
@@ -728,10 +722,9 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         }
     });
 
-    // 修复：只有当 handler 本身需要缓存时，才设置 need_session_cache 和 need_once_cache
-    // preprocess/postprocess 钩子如果需要缓存，它们可以通过参数声明
-    // 但如果 handler 不需要缓存，我们不应该强制要求 Authorization header
-    // 这样可以避免给不需要认证的 handler 添加不必要的认证要求
+    // need_* 只取决于 handler 自身参数：preprocess/postprocess 钩子需要的
+    // 缓存由钩子自己的参数声明；handler 不需要缓存时不强制要求
+    // Authorization header，避免给无需认证的 handler 强加认证要求
     let need_once_cache = handler_has_once_cache;
     let need_session_cache = handler_has_session_cache;
 
@@ -788,11 +781,9 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
     // 但 controller 宏和 http_get 宏是独立展开的，无法直接共享信息
     // 因此这里采用简化方案：直接使用 route_path，路径拼接由用户保证正确
     let final_path = if has_receiver {
-        // Controller 方法：如果 route_path 为空，说明用户希望使用 controller 的 base path
-        // 但这里无法获取 base path，所以要求用户必须指定完整路径或相对路径
+        // Controller 方法：此处无法获取 controller base path，
+        // 要求用户必须指定完整路径
         if route_path.is_empty() {
-            // 暂时使用一个占位符，实际应该在 controller 宏中处理
-            // 这里我们先要求用户必须提供路径
             panic!("Controller methods must specify a path (e.g., #[potato::http_get(\"/\")])");
         } else {
             route_path
@@ -863,7 +854,7 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
                 .find_map(parse_arg_name_attr)
                 .unwrap_or_else(|| arg_name_str.clone());
             // 路径参数：参数名（mut 前缀剥除）命中路径模板 `{name}` 段时，
-            // 生成从 req.url_path_params 提取并解析的专用代码，不再走 query/body
+            // 生成从 req.path_param 提取并解析的专用代码，不走 query/body
             let arg_name_norm = arg_name_str
                 .strip_prefix("mut ")
                 .unwrap_or(&arg_name_str[..])
@@ -1031,7 +1022,6 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             let arg_name = &arg_names[0];
             let arg = &args[0];
             let arg_type = &arg_types[0];
-            // 检查是否是 HttpRequest 类型
             if arg_type == "& mut HttpRequest" {
                 quote! { #fn_name(req) }
             } else {
@@ -1190,10 +1180,10 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         None
     };
 
-    // 统一生成包装函数体（原 async/sync × 有无信号量 四路手写分支收敛）：
-    // 分支间差异仅在信号量 permit 的获取/释放两处——此前 async 且无
-    // max_concurrency 分支漏掉了结尾的 apply_cookies（SessionCache 的
-    // Set-Cookie 不会写入响应），本统一版本顺带修复该走样。
+    // 统一生成包装函数体（有/无信号量共用一套流程）：差异仅在 permit 的
+    // 获取/释放两处——postprocess 出错提前返回前与函数结尾各释放一次；
+    // 结尾释放必须位于 apply_cookies 之后，SessionCache 的 Set-Cookie
+    // 才能写入响应。
     let (permit_acquire, permit_drop_err, permit_drop_end) = if max_concurrency.is_some() {
         let semaphore_name =
             format_ident!("__POTATO_SEMAPHORE_{}", fn_name.to_string().to_uppercase());
@@ -1210,7 +1200,7 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         #permit_acquire
 
         // 自定义错误处理器：进程内唯一，经 LazyLock 首次访问时从 inventory
-        // 收集一次（原实现每次请求都遍历 inventory 并克隆）
+        // 收集一次，避免每次请求重复遍历
         static __POTATO_ERROR_HANDLER: std::sync::LazyLock<Option<potato::ErrorHandler>> =
             std::sync::LazyLock::new(|| {
                 let mut handler = None;
@@ -1400,9 +1390,6 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         #static_template_submit
     }
     .into()
-    //}.to_string();
-    //panic!("{content}");
-    //todo!()
 }
 
 /// 生成返回值处理代码（统一用于全局 handler 和 controller）
@@ -1689,8 +1676,7 @@ fn controller_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
         }
     }
 
-    // 生成结构体定义、常量和 inventory 提交
-    // 同时生成隐藏的 controller 创建辅助函数
+    // 生成隐藏的 controller 创建辅助函数（结构体定义与常量在下方统一输出）
     let controller_creation_fn = if has_session_cache {
         // 结构体有 SessionCache 字段，生成包含鉴权的创建函数
         // 直接创建并返回 Box<Self>
@@ -1735,8 +1721,8 @@ fn controller_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
             }
         }
     } else {
-        // 结构体没有 SessionCache 字段，生成不包含鉴权的创建函数
-        // 创建临时的 SessionCache（但不使用），返回 Box<Self>
+        // 结构体没有 SessionCache 字段，生成不包含鉴权的创建函数，
+        // 直接构造实例返回 Box<Self>
         quote! {
             #[doc(hidden)]
             #[allow(dead_code)]
@@ -1758,7 +1744,6 @@ fn controller_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     let struct_generics = &item_struct.generics;
     let (impl_generics, type_generics, where_clause) = struct_generics.split_for_impl();
 
-    // 生成唯一的常量名
     let controller_name_const =
         quote::format_ident!("__POTATO_CONTROLLER_NAME_{}", struct_name_str);
 
@@ -1780,7 +1765,7 @@ fn controller_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
 }
 
 /// controller 方法上 http_* 标注识别表：(属性名子串, HTTP 方法名)。
-/// 沿用既有的子串匹配语义（`potato::http_get` 等限定路径同样命中）。
+/// 子串匹配语义：`potato::http_get` 等限定路径同样命中。
 const HTTP_ATTR_METHODS: [(&str, &str); 7] = [
     ("http_get", "GET"),
     ("http_post", "POST"),
@@ -1848,7 +1833,6 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
 
     for item in &item_impl.items {
         if let syn::ImplItem::Fn(method) = item {
-            // 检查是否有 http_* 标注
             let has_http_attr = method.attrs.iter().any(|attr| http_attr_method(attr).is_some());
 
             if has_http_attr {
@@ -1866,7 +1850,7 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                 // 为每个 http_* 标注生成包装函数和路由注册
                 for attr in &method.attrs {
                     if let Some(http_method) = http_attr_method(attr) {
-                        // 提取 path 参数（历史上的 Send 标志不参与展开，静默跳过）
+                        // 提取 path 参数（与路径并列书写的 Send 标志不参与展开，静默跳过）
                         let method_path = match &attr.meta {
                             syn::Meta::List(list) => parse_route_path_attr(list.tokens.clone()),
                             _ => String::new(),
@@ -1885,11 +1869,9 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                             panic!("impl block controller must specify a base path, e.g., #[potato::controller(\"/api/users\")]");
                         };
 
-                        // 将 final_path 转换为 LitStr
                         let final_path_lit =
                             syn::LitStr::new(&final_path, proc_macro2::Span::call_site());
 
-                        // 生成包装函数名
                         let fn_name = &method.sig.ident;
                         let wrapper_fn_name = quote::format_ident!("__potato_ctrl_{}", fn_name);
                         let is_async = method.sig.asyncness.is_some();
@@ -1932,7 +1914,6 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                         // 如果方法有 receiver（&self 或 &mut self），或者参数包含 SessionCache，则需要鉴权
                         let doc_auth = has_receiver || method_has_session_cache;
 
-                        // 提取参数名
                         let param_names: Vec<_> = other_params
                             .iter()
                             .filter_map(|pat_type| {
@@ -2007,7 +1988,6 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                                 }
                             } else {
                                 // 有参数，需要根据参数类型生成绑定代码
-                                // 生成参数绑定
                                 let mut param_bindings = Vec::new();
                                 for (i, param) in other_params.iter().enumerate() {
                                     let param_type_str =
@@ -2087,7 +2067,6 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                             }
                         };
 
-                        // 检测返回类型
                         let ret_type_str = method
                             .sig
                             .output

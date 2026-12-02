@@ -2,6 +2,8 @@
 mod http2;
 #[cfg(feature = "http3")]
 mod http3;
+#[cfg(feature = "masque")]
+mod masque;
 
 use crate::utils::enums::HttpConnection;
 use crate::utils::path::strip_path_prefix;
@@ -38,10 +40,10 @@ use tokio_rustls::TlsAcceptor;
 
 // ===================== 批合并机制（响应批量写出） =====================
 //
-// 动机：HTTP/1.1 keep-alive 连接上流水线请求（一次 read 吐出多个完整请求）
-// 此前按「解析→处理→逐响应 write」推进，每响应一次系统调用。内核网络栈
-// 是主要瓶颈时，把同一连接上连续就绪的多个响应依次序列化进连续批缓冲、
-// flush 时单次 write 打包写出，可显著降低 syscall 次数提升 QPS。
+// 动机：HTTP/1.1 keep-alive 连接上的流水线请求（一次 read 吐出多个完整
+// 请求）逐响应 write 时每响应一次系统调用。内核网络栈是主要瓶颈时，把
+// 同一连接上连续就绪的多个响应依次序列化进连续批缓冲、flush 时单次
+// write 打包写出，可显著降低 syscall 次数提升 QPS。
 //
 // 写序安全红线（全部满足才正确）：
 // 1. 任何可能阻塞的 socket 读、或解析路径内的插写（100-Continue）之前，
@@ -49,9 +51,8 @@ use tokio_rustls::TlsAcceptor;
 //    冲刷时机内嵌在解析读路径（[`crate::full::HttpRequest`] 的
 //    from_stream_impl_into 持 ResponseBatcher 引用）：buf 已含完整请求时
 //    解析直接成功（零冲刷零探测），仅在解析 Partial 需阻塞读、或
-//    100-Continue 插写前才冲刷。历史形态：连接循环顶用
-//    [`buf_holds_complete_request`] 探测后冲刷（已由内嵌方案替代，
-//    函数保留供 fuzz 一致性断言）。
+//    100-Continue 插写前才冲刷（[`buf_holds_complete_request`] 保留供
+//    fuzz 一致性断言）。
 // 2. Stream 体（chunked 流式）与超大 Data 体不入队，冲刷后直写兜底，
 //    保留 write_to_stream 的零拷贝写路径。
 // 3. 队列 FIFO，响应顺序与 HTTP 语义一致。
@@ -60,8 +61,7 @@ use tokio_rustls::TlsAcceptor;
 const BATCH_MAX_PAYLOAD: usize = 16 * 1024;
 /// 批量总字节阈值：达到即冲刷
 const BATCH_MAX_BYTES: usize = 32 * 1024;
-/// 批内响应数上限：防极端小响应把批拖长（历史上对应 writev 的
-/// IOV_MAX 裕量，连续缓冲形态下仅剩防拖长意义）
+/// 批内响应数上限：防极端小响应把批拖长（510 沿用 writev 的 IOV_MAX 裕量）
 const BATCH_MAX_PIECES: usize = 510;
 
 /// 同连接响应合并写出器。批内响应依次序列化进单一连续缓冲 `buf`
@@ -192,7 +192,7 @@ async fn bind_reuse_listener(addr: SocketAddr, reuse_port: bool) -> anyhow::Resu
     bind_reuse_listener_pinned(addr, reuse_port, None).await
 }
 
-/// `incoming_cpu`（Linux，方案A 内核协同实验）：对该 listener 设置
+/// `incoming_cpu`（Linux，内核协同）：对该 listener 设置
 /// SO_INCOMING_CPU，内核把其接收连接的 RX 软中断处理定向到指定核——
 /// 与 per-core worker 绑核配套，消除跨核 IPI 与缓存迁移。设置失败
 /// 静默忽略（内核/虚拟网卡不支持时不影响服务）。
@@ -432,7 +432,7 @@ impl PipeContext {
     }
 }
 
-// bench-phases 调查专用：d1 连接循环三阶段用户态累计（纳秒）。
+// bench-phases 基准测量专用：连接循环三阶段用户态累计（纳秒）。
 // 由 benchmark crate 的显式 feature 开启；正常构建零开销（字段与分支均不存在）。
 #[cfg(feature = "bench-phases")]
 pub mod bench_phases {
@@ -471,7 +471,7 @@ pub mod bench_phases {
 
 /// 每 server 连接任务作用域：计数、完成通知与任务集按 PipeContext（即
 /// server 实例）隔离，停机 drain 只作用于本 server，同进程多 server 并存
-/// 时不再互相终止对方在途连接。
+/// 时互不影响对方在途连接。
 #[derive(Default)]
 pub(crate) struct ConnectionScope {
     /// 本 server 活跃连接数（配额检查与 drain 等待依据）
@@ -501,7 +501,7 @@ fn list_contains(value: &str, expected: &str) -> bool {
     split_header_list(value).any(|item| item.eq_ignore_ascii_case(expected))
 }
 
-// ===================== h2/h3 共用件（http2.rs / http3.rs 去重基座） =====================
+// ===================== h2/h3 共用件（http2.rs / http3.rs 共用） =====================
 
 /// h2/h3 请求方法名 → HttpMethod（与 h1 解析侧同一方法集合）
 fn h2_method_to_http_method(method: &http::Method) -> anyhow::Result<HttpMethod> {
@@ -669,7 +669,7 @@ pub type GlobalPostprocessHandler = for<'a> fn(
     &'a mut HttpResponse,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
-/// 预处理 handler 即函数指针本身（原单变体枚举收敛为类型别名，公开命名保留）
+/// 预处理 handler 即函数指针本身（类型别名，公开命名保留）
 pub type PreprocessHandler = GlobalPreprocessHandler;
 /// 后处理 handler 即函数指针本身（同上）
 pub type PostprocessHandler = GlobalPostprocessHandler;
@@ -677,6 +677,13 @@ pub type PostprocessHandler = GlobalPostprocessHandler;
 // WebTransport remains experimental until its session protocol is complete.
 #[cfg(feature = "webtransport")]
 pub use http3::{WebTransportHandler, WebTransportSession, WebTransportStream};
+
+// RFC 9298 CONNECT-UDP / RFC 9486 CONNECT-IP 会话（h3 数据报 + h1/h2
+// capsule 隧道三传输统一表面，见 masque 模块）
+#[cfg(feature = "masque")]
+pub use masque::{
+    ConnectIpHandler, ConnectIpMessage, ConnectIpSession, ConnectUdpHandler, ConnectUdpSession,
+};
 
 #[derive(Clone)]
 pub enum CustomHandler {
@@ -791,7 +798,7 @@ fn parse_dynamic_pattern(path: &'static str) -> Option<Vec<RouteSegment>> {
 
 /// 动态路由匹配：按段数查表，固定段精确比较、参数段捕获非空段。
 /// 命中时把 (参数名, 起始偏移, 结束偏移) 追加进 params（url_path 字节区间）
-// ===== 静态响应模板（方案C，实测同二进制 ABBA d1 +9.3% / d8 +33%） =====
+// ===== 静态响应模板 =====
 /// 未登记模板时经原子开关零开销短路；登记后命中的 GET 请求（keep-alive、
 /// 无压缩协商、无请求体）跳过管线分发/响应构造/序列化，直接写预构造字节。
 /// 等价边界：仅覆盖默认管线形态（无 CORS/预处理/后处理等管线项的服务）；
@@ -842,7 +849,7 @@ pub fn register_static_template(path: &'static str, method: HttpMethod, body: &'
     STATIC_TEMPLATES_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 宏自动登记的静态响应模板条目（方案C 自动化）：`#[get("/path")]` 修饰
+/// 宏自动登记的静态响应模板条目：`#[get("/path")]` 修饰
 /// 的零参同步 `-> &'static str` handler 且函数体为单一字符串字面量时，
 /// 路由宏在展开期自动提交本条目；服务开始前由
 /// [`static_templates_prepare`] 强制初始化模板表时收集。命中受连接级
@@ -879,9 +886,9 @@ fn static_template_pieces(
     path: &str,
     method: HttpMethod,
 ) -> Option<(&'static [u8], &'static [u8])> {
-    // 稳态快速路径：无锁快照直查（每请求一次 Acquire 原子读；此前为
-    // RwLock 读锁 + 逐请求 CAS，per-core 多 worker 下是 d8 热路径的共享
-    // 竞争点）。miss 才进模板表读锁 + 发布锁回填。
+    // 稳态快速路径：无锁快照直查（每请求一次 Acquire 原子读，无锁无
+    // CAS，per-core 多 worker 下无共享竞争点）。miss 才进模板表读锁
+    // + 发布锁回填。
     {
         // SAFETY：指针只由发布端以 Release 写入，且指向 Box::leak 的
         // 'static 表——从不回收、从不改写，任意时刻解引用均合法
@@ -1016,6 +1023,10 @@ pub enum PipeContextItem {
     FinalRoute(HttpResponse),
     Cors(CorsConfig),
     Custom(CustomHandler),
+    /// CONNECT 隧道处理器：正向代理语义，处理器可经
+    /// [`HttpRequest::upgrade_tunnel`](crate::HttpRequest::upgrade_tunnel)
+    /// 接管底层连接（写 200 后流被拿走，h1 连接循环直接终止不再写响应）。
+    ConnectTunnel(CustomHandler),
     Preprocess(PreprocessHandler),
     Postprocess(PostprocessHandler),
     LimitSize(usize, usize), // (max_header_bytes, max_body_bytes)
@@ -1027,6 +1038,16 @@ pub enum PipeContextItem {
     Webdav((String, dav_server::DavHandler)),
     #[cfg(feature = "webtransport")]
     WebTransport((String, Arc<WebTransportHandler>)),
+    /// CONNECT-UDP 会话处理器：`:protocol = connect-udp`（h2/h3 扩展
+    /// CONNECT）或 CONNECT + `/.well-known/masque/udp/...` 目标（h1 capsule
+    /// 隧道）按 URL 路径前缀匹配后交给处理器（RFC 9298 MASQUE）。
+    #[cfg(feature = "masque")]
+    ConnectUdp((String, Arc<ConnectUdpHandler>)),
+    /// CONNECT-IP 会话处理器：`:protocol = connect-ip`（h2 扩展 CONNECT；
+    /// h3 待上游白名单放行）或 CONNECT + `/.well-known/masque/ip` 目标
+    /// （h1 capsule 隧道）按 URL 路径前缀匹配（RFC 9486 MASQUE）。
+    #[cfg(feature = "masque")]
+    ConnectIp((String, Arc<ConnectIpHandler>)),
     #[cfg(feature = "webrtc")]
     WebRTC(Arc<crate::webrtc::WebRtcSignalingHandler>),
 }
@@ -1041,6 +1062,7 @@ impl Clone for PipeContextItem {
             PipeContextItem::FinalRoute(v) => PipeContextItem::FinalRoute(v.clone()),
             PipeContextItem::Cors(v) => PipeContextItem::Cors(v.clone()),
             PipeContextItem::Custom(v) => PipeContextItem::Custom(v.clone()),
+            PipeContextItem::ConnectTunnel(v) => PipeContextItem::ConnectTunnel(v.clone()),
             PipeContextItem::Preprocess(v) => PipeContextItem::Preprocess(*v),
             PipeContextItem::Postprocess(v) => PipeContextItem::Postprocess(*v),
             PipeContextItem::LimitSize(h, b) => PipeContextItem::LimitSize(*h, *b),
@@ -1054,6 +1076,10 @@ impl Clone for PipeContextItem {
             PipeContextItem::Webdav(v) => PipeContextItem::Webdav(v.clone()),
             #[cfg(feature = "webtransport")]
             PipeContextItem::WebTransport(v) => PipeContextItem::WebTransport(v.clone()),
+            #[cfg(feature = "masque")]
+            PipeContextItem::ConnectUdp(v) => PipeContextItem::ConnectUdp(v.clone()),
+            #[cfg(feature = "masque")]
+            PipeContextItem::ConnectIp(v) => PipeContextItem::ConnectIp(v.clone()),
             #[cfg(feature = "webrtc")]
             PipeContextItem::WebRTC(v) => PipeContextItem::WebRTC(Arc::clone(v)),
         }
@@ -1065,6 +1091,12 @@ pub struct PipeContext {
     disable_compress: bool,
     /// 每 server 连接作用域（任务集/计数/drain 通知），随实例隔离
     connections: ConnectionScope,
+    /// 静态 103 Early Hints 字节块（注册时预构建）：启用后 h1 连接循环对
+    /// 每个 1.1 GET/HEAD 请求在分发前直写该块（批冲刷保序后）。
+    early_hint_bytes: Option<Vec<u8>>,
+    /// 虚拟主机路由表：Host（去端口）匹配 pattern 命中后，请求整条改由
+    /// 内层 PipeContext 管线处理（递归一层，内层 vhosts 忽略）。
+    vhosts: Vec<(String, Arc<PipeContext>)>,
 }
 
 #[cfg(all(test, feature = "webtransport"))]
@@ -1140,8 +1172,7 @@ impl PipeContext {
 
     /// 静态文件/嵌入资源共用的缓存校验头写出（Last-Modified + 可选 ETag），
     /// 日期串/ETag 形态与 full 侧 from_mem_file 同源（http_date_string/
-    /// etag_string），原 add_static_validators/add_embedded_validators 双份
-    /// 去重后的单一实现。
+    /// etag_string）。
     fn add_validators(res: &mut HttpResponse, meta: Option<&Metadata>, etag: Option<&str>) {
         if let Some(meta) = meta {
             if let Some(date_str) = meta.modified().ok().and_then(crate::full::http_date_string) {
@@ -1153,7 +1184,7 @@ impl PipeContext {
         }
     }
 
-    /// If-Range 判定（静态文件与嵌入资源共用，原双份去重后的单一实现）：
+    /// If-Range 判定（静态文件与嵌入资源共用）：
     /// Range 头缺席不启用；If-Range 缺席启用；引号形态比对 ETag、日期形态
     /// 比对 Last-Modified 秒值。meta/etag 以 Option 传参兼容两侧形态
     /// （嵌入资源 etag 恒存在传 Some）。
@@ -1184,55 +1215,6 @@ impl PipeContext {
         }
     }
 
-    fn parse_single_byte_range(range_header: &str, file_size: u64) -> Option<Option<(u64, u64)>> {
-        let range_header = range_header.trim();
-        if file_size == 0 {
-            return Some(None);
-        }
-        let spec = range_header.strip_prefix("bytes=")?;
-        if spec.contains(',') {
-            return None;
-        }
-        let spec = spec.trim();
-        if spec.is_empty() {
-            return None;
-        }
-
-        if let Some(suffix) = spec.strip_prefix('-') {
-            let Ok(suffix_len) = suffix.parse::<u64>() else {
-                return None;
-            };
-            if suffix_len == 0 {
-                return Some(None);
-            }
-            let start = file_size.saturating_sub(suffix_len);
-            return Some(Some((start, file_size - 1)));
-        }
-
-        let (start_str, end_str) = spec.split_once('-')?;
-        let Ok(start) = start_str.trim().parse::<u64>() else {
-            return None;
-        };
-        if start >= file_size {
-            return Some(None);
-        }
-
-        if end_str.trim().is_empty() {
-            return Some(Some((start, file_size - 1)));
-        }
-
-        let Ok(mut end) = end_str.trim().parse::<u64>() else {
-            return None;
-        };
-        if end >= file_size {
-            end = file_size - 1;
-        }
-        if start > end {
-            return Some(None);
-        }
-        Some(Some((start, end)))
-    }
-
     async fn read_file_range(path: &str, start: u64, end: u64) -> anyhow::Result<Vec<u8>> {
         // The blocking filesystem calls run on the blocking pool so slow
         // disks cannot stall async worker threads.
@@ -1247,6 +1229,43 @@ impl PipeContext {
             Ok(buffer)
         })
         .await?
+    }
+
+    /// 多区间一次性读出（multipart/byteranges 内存路径）：单文件句柄逐
+    /// 区间 seek + 精确读，阻塞池执行。区间数与总字节数由调用方先行钳制。
+    async fn read_file_ranges(
+        path: &str,
+        ranges: Vec<crate::utils::range::ByteRange>,
+    ) -> anyhow::Result<Vec<(crate::utils::range::ByteRange, Vec<u8>)>> {
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::open(&path)?;
+            let mut parts = Vec::with_capacity(ranges.len());
+            for r in ranges {
+                let mut buffer = vec![0u8; r.len() as usize];
+                file.seek(SeekFrom::Start(r.start))?;
+                file.read_exact(&mut buffer)?;
+                parts.push((r, buffer));
+            }
+            Ok(parts)
+        })
+        .await?
+    }
+
+    /// 静态文件 MIME 推断（多区间/流式路径共用；与 from_mem_file 的扩展名
+    /// 表同源，少一个 xlsx 形态）。
+    fn static_file_mime(path: &str) -> &'static str {
+        match path.split('.').next_back() {
+            Some("css") => "text/css",
+            Some("csv") => "text/csv",
+            Some("htm") => "text/html",
+            Some("html") => "text/html",
+            Some("js") => "application/javascript",
+            Some("json") => "application/json",
+            Some("pdf") => "application/pdf",
+            Some("xml") => "application/xml",
+            _ => "application/octet-stream",
+        }
     }
 
     /// Serve a byte range of a file as a chunked stream. File reads happen on
@@ -1291,6 +1310,70 @@ impl PipeContext {
         HttpResponse::chunked(rx).with_status(http_code)
     }
 
+    /// 多区间 multipart/byteranges 流式响应（RFC 9110 §14.4）：总区间字节
+    /// 超过内存上限时使用，阻塞池单文件句柄逐区间 seek 泵数据，段头与段
+    /// 数据经同一 channel 保序写出（chunked 承载，与 [`Self::stream_file_range`]
+    /// 同款背压/断连语义）。
+    fn stream_file_multipart(
+        path: &str,
+        ranges: &[crate::utils::range::ByteRange],
+        total_size: u64,
+        content_type: &str,
+    ) -> HttpResponse {
+        const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+        let boundary = crate::full::byteranges_boundary();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let path = path.to_string();
+        let ranges = ranges.to_vec();
+        let content_type = content_type.to_string();
+        let boundary_bytes = boundary.clone();
+        let _reader = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek};
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                return;
+            };
+            for r in ranges {
+                let head = format!(
+                    "--{boundary_bytes}\r\nContent-Type: {content_type}\r\nContent-Range: {}\r\n\r\n",
+                    r.content_range_value(total_size)
+                );
+                if tx.blocking_send(head.into_bytes()).is_err() {
+                    return;
+                }
+                if file.seek(SeekFrom::Start(r.start)).is_err() {
+                    return;
+                }
+                let mut remaining = r.len();
+                let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+                while remaining > 0 {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    let to_read = remaining.min(buf.len() as u64) as usize;
+                    match file.read(&mut buf[..to_read]) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            remaining -= n as u64;
+                            if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                if tx.blocking_send(b"\r\n".to_vec()).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.blocking_send(format!("--{boundary_bytes}--\r\n").into_bytes());
+        });
+        let mut res = HttpResponse::chunked(rx).with_status(206);
+        res.add_header(
+            "Content-Type".into(),
+            Cow::Owned(format!("multipart/byteranges; boundary={boundary}")),
+        );
+        res
+    }
+
     fn static_streaming_limit() -> u64 {
         crate::global_config::ServerConfig::get_max_body_bytes() as u64
     }
@@ -1312,42 +1395,10 @@ impl PipeContext {
         }
 
         if Self::should_apply_range(req, Some(meta), etag.as_deref()) {
-            if let Some(parsed_range) = req
-                .get_header_key(HeaderItem::Range)
-                .and_then(|range| Self::parse_single_byte_range(range, meta.len()))
-            {
-                match parsed_range {
-                    Some((start, end)) => {
-                        let read_len = end - start + 1;
-                        if read_len > Self::static_streaming_limit() {
-                            // Oversized range: stream instead of materializing
-                            // the whole range in memory.
-                            let mut res = Self::stream_file_range(path, start, read_len, 206);
-                            res.add_header(
-                                "Content-Range".into(),
-                                format!("bytes {start}-{end}/{}", meta.len()).into(),
-                            );
-                            res.add_header("Accept-Ranges".into(), "bytes".into());
-                            Self::add_validators(&mut res, Some(meta), etag.as_deref());
-                            return res;
-                        }
-                        let data = match Self::read_file_range(path, start, end).await {
-                            Ok(data) => data,
-                            Err(err) => {
-                                eprintln!("[potato] static file read error: {err}");
-                                return HttpResponse::error("Failed to read file");
-                            }
-                        };
-                        let mut res = HttpResponse::from_mem_file(path, data, false, None).with_status(206);
-                        res.add_header(
-                            "Content-Range".into(),
-                            format!("bytes {start}-{end}/{}", meta.len()).into(),
-                        );
-                        res.add_header("Accept-Ranges".into(), "bytes".into());
-                        Self::add_validators(&mut res, Some(meta), etag.as_deref());
-                        return res;
-                    }
-                    None => {
+            if let Some(range_header) = req.get_header_key(HeaderItem::Range) {
+                match crate::utils::range::parse_bytes_ranges(range_header, meta.len()) {
+                    crate::utils::range::RangeSpec::Ignore => {}
+                    crate::utils::range::RangeSpec::Unsatisfiable => {
                         let mut res = HttpResponse::empty().with_status(416);
                         res.add_header(
                             "Content-Range".into(),
@@ -1357,6 +1408,73 @@ impl PipeContext {
                         Self::add_validators(&mut res, Some(meta), etag.as_deref());
                         return res;
                     }
+                    crate::utils::range::RangeSpec::Satisfiable(ranges) => {
+                        match ranges.as_slice() {
+                            [only] => {
+                                let (start, end) = (only.start, only.end);
+                                let read_len = end - start + 1;
+                                if read_len > Self::static_streaming_limit() {
+                                    // Oversized range: stream instead of materializing
+                                    // the whole range in memory.
+                                    let mut res =
+                                        Self::stream_file_range(path, start, read_len, 206);
+                                    res.add_header(
+                                        "Content-Range".into(),
+                                        format!("bytes {start}-{end}/{}", meta.len()).into(),
+                                    );
+                                    res.add_header("Accept-Ranges".into(), "bytes".into());
+                                    Self::add_validators(&mut res, Some(meta), etag.as_deref());
+                                    return res;
+                                }
+                                let data = match Self::read_file_range(path, start, end).await {
+                                    Ok(data) => data,
+                                    Err(err) => {
+                                        eprintln!("[potato] static file read error: {err}");
+                                        return HttpResponse::error("Failed to read file");
+                                    }
+                                };
+                                let mut res = HttpResponse::partial_content(
+                                    Self::static_file_mime(path),
+                                    *only,
+                                    meta.len(),
+                                    data,
+                                );
+                                Self::add_validators(&mut res, Some(meta), etag.as_deref());
+                                return res;
+                            }
+                            multi => {
+                                // 多区间：总量超限走 multipart 流式，否则
+                                // 单文件句柄一次性读出组包
+                                let total_len: u64 = multi.iter().map(|r| r.len()).sum();
+                                let content_type = Self::static_file_mime(path);
+                                let mut res = if total_len > Self::static_streaming_limit() {
+                                    Self::stream_file_multipart(
+                                        path,
+                                        multi,
+                                        meta.len(),
+                                        content_type,
+                                    )
+                                } else {
+                                    let parts =
+                                        match Self::read_file_ranges(path, multi.to_vec()).await {
+                                            Ok(parts) => parts,
+                                            Err(err) => {
+                                                eprintln!("[potato] static file read error: {err}");
+                                                return HttpResponse::error("Failed to read file");
+                                            }
+                                        };
+                                    HttpResponse::multipart_byteranges(
+                                        content_type,
+                                        meta.len(),
+                                        &parts,
+                                    )
+                                };
+                                res.add_header("Accept-Ranges".into(), "bytes".into());
+                                Self::add_validators(&mut res, Some(meta), etag.as_deref());
+                                return res;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1364,18 +1482,7 @@ impl PipeContext {
         if meta.len() > Self::static_streaming_limit() {
             // Oversized whole-file request: stream it, do not buffer it.
             let mut res = Self::stream_file_range(path, 0, meta.len(), 200);
-            let mime_type = match path.split('.').next_back() {
-                Some("css") => "text/css",
-                Some("csv") => "text/csv",
-                Some("htm") => "text/html",
-                Some("html") => "text/html",
-                Some("js") => "application/javascript",
-                Some("json") => "application/json",
-                Some("pdf") => "application/pdf",
-                Some("xml") => "application/xml",
-                _ => "application/octet-stream",
-            };
-            res.add_header("Content-Type".into(), mime_type.into());
+            res.add_header("Content-Type".into(), Self::static_file_mime(path).into());
             res.add_header("Accept-Ranges".into(), "bytes".into());
             Self::add_validators(&mut res, Some(meta), etag.as_deref());
             return res;
@@ -1391,6 +1498,8 @@ impl PipeContext {
             items: vec![PipeContextItem::Handlers],
             disable_compress: false,
             connections: ConnectionScope::default(),
+            early_hint_bytes: None,
+            vhosts: Vec::new(),
         }
     }
 
@@ -1399,6 +1508,8 @@ impl PipeContext {
             items: vec![],
             disable_compress: false,
             connections: ConnectionScope::default(),
+            early_hint_bytes: None,
+            vhosts: Vec::new(),
         }
     }
 
@@ -1478,6 +1589,41 @@ impl PipeContext {
             ))));
     }
 
+    /// 注册 CONNECT 隧道处理器（正向代理语义，详见
+    /// [`PipeContextItem::ConnectTunnel`]）。CONNECT 请求行目标是
+    /// authority 形态（`host:port`，解析层存于 `req.url_path`），回调内
+    /// 对放行的目标调用
+    /// [`HttpRequest::connect_tunnel_to`](crate::HttpRequest::connect_tunnel_to)
+    /// （一键接管 + 连目标 + 双向泵），或 [`HttpRequest::upgrade_tunnel`]
+    /// 自行泵流；拒绝的请求返回 None 回落下一个处理器（耗尽后 501）。
+    ///
+    /// ```rust,ignore
+    /// server.configure(|ctx| {
+    ///     ctx.use_connect_tunnel(|req| async move {
+    ///         let authority = req.url_path.to_string(); // host:port
+    ///         if authority.ends_with(":443") {          // 仅放行 443
+    ///             let _ = req.connect_tunnel_to(&authority).await;
+    ///         }
+    ///         None
+    ///     });
+    /// });
+    /// ```
+    pub fn use_connect_tunnel<F>(&mut self, callback: F)
+    where
+        F: for<'a> Fn(
+                &'a mut HttpRequest,
+            )
+                -> std::pin::Pin<Box<dyn Future<Output = Option<HttpResponse>> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.items
+            .push(PipeContextItem::ConnectTunnel(CustomHandler::Async(Arc::new(
+                callback,
+            ))));
+    }
+
     pub fn use_custom_async<F>(&mut self, callback: F)
     where
         F: for<'a> Fn(
@@ -1545,6 +1691,142 @@ impl PipeContext {
     /// Enables CORS handling for all HTTP responses and preflight requests.
     pub fn use_cors(&mut self, config: CorsConfig) {
         self.items.push(PipeContextItem::Cors(config));
+    }
+
+    /// 启用静态 103 Early Hints（RFC 8297，h1 专用）：对每个 HTTP/1.1
+    /// GET/HEAD 请求在分发前直写一个 `103 Early Hints` 中间响应，`links`
+    /// 为 Link 头值列表（如 `"</style.css>; rel=preload; as=style"`）。
+    /// 浏览器据此提前加载关键资源，后端 handler 的耗时不再阻塞资源发现。
+    ///
+    /// 形态为全 server 静态注入（注册时预构建字节、请求期零分配直写），
+    /// 不做按路由区分；仅需对部分路由生效时，请把不同 103 集合的流量
+    /// 拆到不同 server 实例。h2/h3 上 103 不可用（h2 crate 无 interim
+    /// 发送面），仅 h1 连接循环注入。
+    pub fn use_early_hints(&mut self, links: &[&str]) {
+        let mut buf = Vec::with_capacity(48 + links.iter().map(|l| l.len() + 10).sum::<usize>());
+        buf.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n");
+        for link in links {
+            buf.extend_from_slice(b"Link: ");
+            buf.extend_from_slice(link.as_bytes());
+            buf.extend_from_slice(b"\r\n");
+        }
+        buf.extend_from_slice(b"\r\n");
+        self.early_hint_bytes = Some(buf);
+    }
+
+    /// 挂载 Prometheus 文本格式指标端点（feature `metrics`）：GET
+    /// `{path}` 精确命中时返回 `registry.render()`（Content-Type
+    /// `text/plain; version=0.0.4`）。registry 由调用方持有并预先注册
+    /// 指标家族（[`potato::metrics::Registry`]）。
+    #[cfg(feature = "metrics")]
+    pub fn use_metrics(&mut self, path: impl Into<String>, registry: crate::metrics::Registry) {
+        let path = path.into();
+        let registry = std::sync::Arc::new(registry);
+        self.use_custom_async(move |req| {
+            let registry = std::sync::Arc::clone(&registry);
+            let path = path.clone();
+            Box::pin(async move {
+                if req.url_path == path {
+                    let mut res = potato::HttpResponse::text(registry.render());
+                    res.add_header(
+                        "Content-Type".into(),
+                        "text/plain; version=0.0.4".into(),
+                    );
+                    Some(res)
+                } else {
+                    None
+                }
+            })
+        });
+    }
+
+    /// 挂载 MCP Streamable HTTP 服务器（feature `mcp`）：请求路径精确命中
+    /// 挂载路径时交 [`potato::mcp::McpServer::handle_request`] 处理（None
+    /// 回落普通管线）。worker 侧实测：`use_custom` 的 Future 带 'static
+    /// 约束与借用 req 的 async fn 不兼容，这里走 HRTB 形态的
+    /// [`Self::use_custom_async`]。
+    #[cfg(feature = "mcp")]
+    pub fn use_mcp(&mut self, server: std::sync::Arc<crate::mcp::McpServer>) {
+        self.use_custom_async(move |req| {
+            let server = std::sync::Arc::clone(&server);
+            Box::pin(async move { server.handle_request(req).await })
+        });
+    }
+
+    /// 挂载 A2A（Agent-to-Agent）服务器（feature `a2a`）：请求路径命中
+    /// 挂载路径或其 `.well-known/agent-card.json` 发现路径时交
+    /// [`potato::a2a::A2aServer::handle_request`] 处理（None 回落普通
+    /// 管线）。与 [`Self::use_mcp`] 同款 HRTB 形态（Future 借用 req，
+    /// 不能走带 'static 约束的 [`Self::use_custom`]）。
+    #[cfg(feature = "a2a")]
+    pub fn use_a2a(&mut self, server: std::sync::Arc<crate::a2a::A2aServer>) {
+        self.use_custom_async(move |req| {
+            let server = std::sync::Arc::clone(&server);
+            Box::pin(async move { server.handle_request(req).await })
+        });
+    }
+
+    /// 挂载 Mercure hub（feature `mercure`）：SSE 订阅/发布端点，路径
+    /// 精确命中挂载路径时交 [`potato::mercure::MercureHub::handle_request`]
+    /// 处理（None 回落普通管线），HRTB 形态同 [`Self::use_mcp`]。
+    #[cfg(feature = "mercure")]
+    pub fn use_mercure(&mut self, hub: std::sync::Arc<crate::mercure::MercureHub>) {
+        self.use_custom_async(move |req| {
+            let hub = std::sync::Arc::clone(&hub);
+            Box::pin(async move { hub.handle_request(req).await })
+        });
+    }
+
+    /// 挂载 tus 断点续传服务器（feature `tus`）：路径精确命中挂载路径时
+    /// 交 [`potato::tus::TusServer::handle_request`] 处理（None 回落普通
+    /// 管线），HRTB 形态同 [`Self::use_mcp`]。
+    #[cfg(feature = "tus")]
+    pub fn use_tus<S: crate::tus::TusStorage + Send + Sync + 'static>(
+        &mut self,
+        server: std::sync::Arc<crate::tus::TusServer<S>>,
+    ) {
+        self.use_custom_async(move |req| {
+            let server = std::sync::Arc::clone(&server);
+            Box::pin(async move { server.handle_request(req).await })
+        });
+    }
+
+    /// 注册虚拟主机路由：请求 `Host` 头（去端口后）匹配 `pattern` 时整条
+    /// 改由 `configure` 构建的内层管线处理（可注册 use_custom/
+    /// use_location_route 等全部管线项；`use_handlers` 收编的宏路由是
+    /// 进程级全局表，宏路由不做 vhost 隔离）。
+    ///
+    /// pattern 形态：精确 host（`api.example.com`）或单层通配前缀
+    /// （`*.example.com`，匹配 `a.example.com` 不匹配 `a.b.example.com`）。
+    /// 内层上下文再注册 vhost 不生效（只递归一层）。
+    pub fn use_vhost(
+        &mut self,
+        pattern: impl Into<String>,
+        configure: impl FnOnce(&mut PipeContext),
+    ) {
+        let mut inner = PipeContext::empty();
+        configure(&mut inner);
+        self.vhosts.push((pattern.into(), Arc::new(inner)));
+    }
+
+    /// vhost 匹配：host 已去端口；`*.x` 单层通配只吃一层标签。
+    fn vhost_matches(pattern: &str, host: &str) -> bool {
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            return host
+                .strip_suffix(suffix)
+                .and_then(|head| head.strip_suffix('.'))
+                .is_some_and(|label| !label.is_empty() && !label.contains('.'));
+        }
+        pattern.eq_ignore_ascii_case(host)
+    }
+
+    /// 剥 Host 头端口（IPv4/域名形态；IPv6 字面量原样返回，vhost 匹配
+    /// 场景以域名为主，不作 IPv6 展开处理）。
+    fn vhost_host_key(host: &str) -> &str {
+        match host.rsplit_once(':') {
+            Some((h, port)) if !h.contains(':') && !port.is_empty() && port.parse::<u16>().is_ok() => h,
+            _ => host,
+        }
     }
 
     /// 添加请求体大小限制中间件
@@ -1694,7 +1976,7 @@ impl PipeContext {
                     if !flag.doc.tag.is_empty() {
                         Some(flag.doc.tag.to_string())
                     } else {
-                        // 回退到原有逻辑（基于路径）
+                        // 回退：基于路径推导
                         let mut otag = None;
                         if let Some(idx) = flag.path.rfind('/') {
                             if idx > 0 {
@@ -1870,13 +2152,11 @@ impl PipeContext {
             }
             url_path
         };
-        //
         ret.insert(format!("{url_path}index.json"), {
             let bytes = Self::openapi_index_json().into_bytes();
             let static_bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
             Cow::Borrowed(static_bytes)
         });
-        //
         for name in DocAsset::iter() {
             if name == "swagger-initializer.js" {
                 ret.insert(
@@ -1955,6 +2235,45 @@ impl PipeContext {
         )));
     }
 
+    /// 注册 CONNECT-UDP 会话处理器（RFC 9298 MASQUE）。URL 路径前缀匹配
+    /// 语义与 [`Self::use_webtransport`] 一致；h3 承载（`:protocol` 扩展
+    /// CONNECT + HTTP 数据报）与 h1/h2 承载（capsule 隧道，h1 为 CONNECT +
+    /// well-known 目标路径，h2 为扩展 CONNECT + DATAGRAM capsule）三传输
+    /// 共用同一注册表与会话类型。会话目标地址解析自请求 `:path` 的
+    /// well-known 模板（兼容旧 draft 的 `:authority` 形态）。代理场景典型
+    /// 用法：
+    /// `ctx.use_connect_udp("/.well-known/masque/udp", |s| async move { let _ = s.pump_to_udp().await; });`
+    #[cfg(feature = "masque")]
+    pub fn use_connect_udp<F, Fut>(&mut self, url_path: impl Into<String>, handler: F)
+    where
+        F: Fn(ConnectUdpSession) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.items.push(PipeContextItem::ConnectUdp((
+            url_path.into(),
+            Arc::new(Box::new(move |session| Box::pin(handler(session)))),
+        )));
+    }
+
+    /// 注册 CONNECT-IP 会话处理器（RFC 9486 MASQUE，IP 层代理）。URL 路径
+    /// 前缀匹配语义同 [`Self::use_connect_udp`]；h2 承载（扩展 CONNECT +
+    /// DATAGRAM capsule）与 h1 承载（CONNECT + `/.well-known/masque/ip`）
+    /// 本期可用，h3 承载受上游 h3 crate `:protocol` 白名单限制待放行。
+    /// 载荷为 IP 包（Context ID 0），地址/路由协商经控制 capsule
+    /// （ADDRESS_ASSIGN / ADDRESS_REQUEST / ROUTE_ADVERTISEMENT，编解码
+    /// 助手见 [`crate::utils::capsule`]）；TUN 设备对接由 handler 承担。
+    #[cfg(feature = "masque")]
+    pub fn use_connect_ip<F, Fut>(&mut self, url_path: impl Into<String>, handler: F)
+    where
+        F: Fn(ConnectIpSession) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.items.push(PipeContextItem::ConnectIp((
+            url_path.into(),
+            Arc::new(Box::new(move |session| Box::pin(handler(session)))),
+        )));
+    }
+
     #[cfg(feature = "webrtc")]
     pub fn use_webrtc(&mut self) -> crate::webrtc::WebRTCBuilder<'_> {
         crate::webrtc::WebRTCBuilder::new(self)
@@ -1970,10 +2289,33 @@ impl PipeContext {
         req: &mut HttpRequest,
         skip: usize,
     ) -> HttpResponse {
+        // vhost 路由：Host（去端口）命中内层管线即整条接管；命中后改由
+        // 内层 ctx 走同一分发体（内层不再查自身 vhosts，天然防环），
+        // 未命中任一 pattern 落回本层。不用 async 递归（自引用 future
+        // 编译器无法证明 Send），拆成 vhost 解析 + dispatch_once 两段。
+        if !self2.vhosts.is_empty() {
+            if let Some(host) = req.get_header_host() {
+                let host_key = Self::vhost_host_key(host);
+                for (pattern, inner) in &self2.vhosts {
+                    if Self::vhost_matches(pattern, host_key) {
+                        return Self::dispatch_once(inner.as_ref(), req, skip).await;
+                    }
+                }
+            }
+        }
+        Self::dispatch_once(self2, req, skip).await
+    }
+
+    /// 单层管线分发（CORS 预检 + 管线条目循环），vhost 命中后的内层
+    /// 处理与本层回落共用。
+    async fn dispatch_once(
+        self2: &PipeContext,
+        req: &mut HttpRequest,
+        skip: usize,
+    ) -> HttpResponse {
         // 无 CORS 配置时不做 Origin/Access-Control-Request-Method 头查找
-        // （depth=1 每请求两次哈希查找纯开销）；行为等价——原实现的预检分支
-        // 只在配置存在且两头齐备时才有意义，apply_cors_headers 无配置时
-        // 本就直接返回。
+        // （每请求两次哈希查找纯开销）；无配置时预检分支本无意义，
+        // apply_cors_headers 也直接返回。
         let has_cors = self2.cors_config().is_some();
         let mut response = if has_cors
             && req.method == HttpMethod::OPTIONS
@@ -1998,6 +2340,26 @@ impl PipeContext {
         skip: usize,
     ) -> HttpResponse {
         if req.method == HttpMethod::CONNECT {
+            // CONNECT 隧道注册表：逐个尝试，处理器以 upgrade_tunnel 接管
+            // 底层连接（req.stream 被取走）或返回响应都视为已处理；全部
+            // 放弃才回落 501。接管形态下 h1 连接循环检查 req.stream.is_none()
+            // 终止，不再向已升级的连接写任何 HTTP 响应。
+            // （RFC 9298 §3.2 的 h1 CONNECT-UDP 不是 CONNECT 方法，走下方
+            // ConnectUdp/ConnectIp 管线臂的 Upgrade 握手分发。）
+            for item in &self2.items {
+                if let PipeContextItem::ConnectTunnel(handler) = item {
+                    let res = match handler {
+                        CustomHandler::Sync(f) => f(req),
+                        CustomHandler::Async(f) => f(req).await,
+                    };
+                    if req.stream.is_none() {
+                        return HttpResponse::new();
+                    }
+                    if let Some(res) = res {
+                        return res;
+                    }
+                }
+            }
             return HttpResponse::text("CONNECT method is not implemented").with_status(501);
         }
 
@@ -2014,7 +2376,6 @@ impl PipeContext {
             };
         }
 
-        // 执行 Postprocess 的辅助函数
         async fn execute_postprocess(
             handlers: &[PipeContextItem],
             req: &mut HttpRequest,
@@ -2031,8 +2392,8 @@ impl PipeContext {
 
         // HEAD→GET 回退公共执行体：以 GET 语义调用 handler、还原方法并清空
         // body（HEAD 只保留头），再走 postprocess 返回。精确表与动态路由两
-        // 处回退共用（原六行内联×2 去重）。用嵌套 fn 而非闭包：&mut 参数
-        // 需高阶生命周期，闭包 + async块 推断不出 HRTB。
+        // 处回退共用。用嵌套 fn 而非闭包：&mut 参数需高阶生命周期，
+        // 闭包 + async块 推断不出 HRTB。
         async fn run_get_fallback(
             handler_ref: HttpHandler,
             req: &mut HttpRequest,
@@ -2058,6 +2419,8 @@ impl PipeContext {
                     // Postprocess 已在函数开始时收集,在此跳过
                     continue;
                 }
+                // CONNECT 隧道在函数开头的 CONNECT 分支统一处理
+                PipeContextItem::ConnectTunnel(_) => continue,
                 PipeContextItem::Cors(_) => continue,
                 PipeContextItem::Handlers => {
                     // 先查精确匹配表（静态路由热路径），未命中再按段匹配动态路由
@@ -2266,7 +2629,6 @@ impl PipeContext {
                             crate::etag_string(content_hash, item.len() as u64)
                         };
 
-                        // Execute preflight check
                         match req.check_precondition_headers(meta.as_ref(), Some(etag.as_str())) {
                             PreflightResult::NotModified => {
                                 let mut res = HttpResponse::empty().with_status(304);
@@ -2282,30 +2644,22 @@ impl PipeContext {
                                 return res;
                             }
                             PreflightResult::Proceed => {
-                                // Continue processing
                             }
                         }
 
                         if Self::should_apply_range(req, meta.as_ref(), Some(etag.as_str()))
                         {
-                            if let Some(parsed_range) =
-                                req.get_header_key(HeaderItem::Range).and_then(|range| {
-                                    Self::parse_single_byte_range(range, item.len() as u64)
-                                })
-                            {
-                                match parsed_range {
-                                    Some((start, end)) => {
-                                        let data = item[start as usize..=end as usize].to_vec();
-                                        let mut res = HttpResponse::from_mem_file(
-                                            &req.url_path,
-                                            data,
-                                            false,
-                                            None,
-                                        )
-                                        .with_status(206);
+                            if let Some(range_header) = req.get_header_key(HeaderItem::Range) {
+                                match crate::utils::range::parse_bytes_ranges(
+                                    range_header,
+                                    item.len() as u64,
+                                ) {
+                                    crate::utils::range::RangeSpec::Ignore => {}
+                                    crate::utils::range::RangeSpec::Unsatisfiable => {
+                                        let mut res = HttpResponse::empty().with_status(416);
                                         res.add_header(
                                             "Content-Range".into(),
-                                            format!("bytes {start}-{end}/{}", item.len()).into(),
+                                            format!("bytes */{}", item.len()).into(),
                                         );
                                         res.add_header("Accept-Ranges".into(), "bytes".into());
                                         Self::add_validators(
@@ -2316,12 +2670,38 @@ impl PipeContext {
                                         maybe_execute_postprocess!(res);
                                         return res;
                                     }
-                                    None => {
-                                        let mut res = HttpResponse::empty().with_status(416);
-                                        res.add_header(
-                                            "Content-Range".into(),
-                                            format!("bytes */{}", item.len()).into(),
-                                        );
+                                    crate::utils::range::RangeSpec::Satisfiable(ranges) => {
+                                        let mut res = match ranges.as_slice() {
+                                            [only] => {
+                                                let data = item[only.start as usize
+                                                    ..=only.end as usize]
+                                                    .to_vec();
+                                                HttpResponse::partial_content(
+                                                    Self::static_file_mime(&req.url_path),
+                                                    *only,
+                                                    item.len() as u64,
+                                                    data,
+                                                )
+                                            }
+                                            multi => {
+                                                let parts = multi
+                                                    .iter()
+                                                    .map(|r| {
+                                                        (
+                                                            *r,
+                                                            item[r.start as usize
+                                                                ..=r.end as usize]
+                                                                .to_vec(),
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>();
+                                                HttpResponse::multipart_byteranges(
+                                                    Self::static_file_mime(&req.url_path),
+                                                    item.len() as u64,
+                                                    &parts,
+                                                )
+                                            }
+                                        };
                                         res.add_header("Accept-Ranges".into(), "bytes".into());
                                         Self::add_validators(
                                             &mut res,
@@ -2350,7 +2730,6 @@ impl PipeContext {
                     return res;
                 }
                 PipeContextItem::LimitSize(_max_header, max_body) => {
-                    // 检查 body 大小
                     let body_len = req.body.len();
                     if body_len > *max_body {
                         let mut res = HttpResponse::text(format!(
@@ -2436,7 +2815,6 @@ impl PipeContext {
                                     Some(crate::etag_string(content_hash, data.len() as u64))
                                 };
 
-                                // Execute preflight check
                                 match req.check_precondition_headers(None, etag.as_deref()) {
                                     PreflightResult::NotModified => {
                                         HttpResponse::empty().with_status(304)
@@ -2588,6 +2966,26 @@ impl PipeContext {
                 PipeContextItem::WebTransport(_) => {
                     // WebTransport 在 HTTP/3 层处理，这里不会到达
                     // CONNECT 请求已经在 serve_http3_impl 中处理
+                }
+                // RFC 9298 §3.2 / RFC 9484 §4 h1 形态：Upgrade 握手请求
+                // （GET + Upgrade: connect-udp|connect-ip）流经管线时在此
+                // 拦截接管（升级分支附着流后分发）。h2/h3 走各自传输的
+                // 扩展 CONNECT 分发，不经此路径。
+                #[cfg(feature = "masque")]
+                PipeContextItem::ConnectUdp((prefix, handler)) => {
+                    if let Some(res) =
+                        masque::maybe_handle_h1_capsule_udp(req, prefix, handler).await
+                    {
+                        return res;
+                    }
+                }
+                #[cfg(feature = "masque")]
+                PipeContextItem::ConnectIp((prefix, handler)) => {
+                    if let Some(res) =
+                        masque::maybe_handle_h1_capsule_ip(req, prefix, handler).await
+                    {
+                        return res;
+                    }
                 }
             }
         }
@@ -2749,7 +3147,7 @@ impl HttpServer {
 
     /// 开关 ultraspeed 模式（opt-in 极简头模式）：开启后本服务产生的响应
     /// 不再附带任何默认附加头（Date/Server/Content-Type/Pragma/
-    /// Cache-Control），仅保留协议必需的 Connection，线上形态收敛为
+    /// Cache-Control），仅保留协议必需的 Connection，响应形态为
     /// 「状态行 + Connection + Content-Length + body」，用于对字节量敏感
     /// 的极致吞吐场景。用户在 handler 里显式 `add_header`/`append_header`
     /// 的头不受影响，照常输出。
@@ -2761,6 +3159,15 @@ impl HttpServer {
     /// 共享同一状态。
     pub fn ultraspeed(&mut self, enabled: bool) -> &mut Self {
         crate::global_config::ServerConfig::set_ultraspeed(enabled);
+        self
+    }
+
+    /// 设置 Alt-Svc 广告头（进程级全局，须在服务开始前调用；详见
+    /// [`crate::global_config::ServerConfig::set_alt_svc`]）：设置后每个
+    /// 默认头响应附带 `Alt-Svc: <value>`，典型值 `h3=":443"` 通告 HTTP/3
+    /// 替代服务。传空字符串视为不设置。
+    pub fn alt_svc(&mut self, value: impl Into<String>) -> &mut Self {
+        crate::global_config::ServerConfig::set_alt_svc(value);
         self
     }
 
@@ -2816,10 +3223,9 @@ impl HttpServer {
         }
 
         tokio::spawn(async {
-            let mut interval = interval(Duration::from_secs(60)); // 每60秒清理一次
+            let mut interval = interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
-                // 调用SessionCache的清理方法
                 crate::SessionCache::cleanup_expired_sessions();
             }
         });
@@ -3005,7 +3411,6 @@ impl HttpServer {
         client_addr: SocketAddr,
         stream: HttpStream,
     ) {
-        // 检查是否有速率限制配置
         let rate_limit = pipe_ctx.items.iter().find_map(|item| {
             if let PipeContextItem::TransferRate(inbound, outbound) = item {
                 Some((*inbound, *outbound))
@@ -3014,7 +3419,6 @@ impl HttpServer {
             }
         });
 
-        // 如果有速率限制，使用 RateLimitedStream 包装
         let mut stream: HttpStream = if let Some((inbound_rate, outbound_rate)) = rate_limit {
             HttpStream::RateLimited(crate::utils::tcp_stream::RateLimitedStream::new(
                 stream,
@@ -3030,20 +3434,22 @@ impl HttpServer {
         Self::spawn_connection(&pipe_ctx, async move {
             let mut buf: Vec<u8> = Vec::with_capacity(4096);
             // 游标化消费缓冲：buf[pos..] 为未消费残留，advance 统一推进
-            // （残留耗尽 clear 零 memmove、超水位一次 drain），替代每请求
-            // copy_within（见 HttpBufCursor）
+            // （残留耗尽 clear 零 memmove、超水位一次 drain），见 HttpBufCursor
             let mut cursor = crate::full::HttpBufCursor::new(&mut buf);
             // httparse 头槽连接级复用：解析函数把槽按 MaybeUninit 对待
             // （httparse 1.10 保证旧值从不被读、解析后切片收缩到本次写入数），
-            // 跨请求复用免去每请求 ~1.5KB 栈数组初始化（d8 批内逐请求一次）
+            // 跨请求复用免去每请求 ~1.5KB 栈数组初始化
             let mut header_slots = [httparse::EMPTY_HEADER; 48];
             // 静态模板快路径的拼装缓冲（Date 前缀+当前日期+后缀），连接级复用
             let mut tpl_scratch = Vec::<u8>::with_capacity(512);
             // 静态模板快路径的实例级守卫：仅默认管线形态（无 CORS/预处理/
             // 后处理等附加管线项）允许命中，每连接判定一次（请求路径零开销）
             let tpl_allowed = conn_ctx.allows_static_templates();
+            // 静态 103 Early Hints 字节块（opt-in）：每连接读一次引用，
+            // 请求路径零开销
+            let early_hint_bytes = conn_ctx.early_hint_bytes.as_deref();
             let mut req = HttpRequest::new();
-            // writev 合并：待发响应批量队列
+            // 批合并：待发响应批量队列
             let mut batch = ResponseBatcher::new();
             // 每连接一根读超时 Sleep（避免每请求经 timeout() 新建 Sleep 带来的
             // TimerEntry 分配与时间轮操作）。重臂策略见循环内：距上次重臂不足
@@ -3060,8 +3466,8 @@ impl HttpServer {
                 // the next iteration and are not affected.
                 let request_timeout = crate::global_config::ServerConfig::get_request_timeout().await;
                 // read future 的 buf/stream 借用须在结果产出后立刻结束
-                // （后续写路径还要用 stream），故包一层块作用域；语义与原
-                // timeout(request_timeout, read).await 完全一致。
+                // （后续写路径还要用 stream），故包一层块作用域；语义等价于
+                // timeout(request_timeout, read).await。
                 #[cfg(feature = "bench-phases")]
                 let t_read = std::time::Instant::now();
                 let outcome = {
@@ -3076,7 +3482,7 @@ impl HttpServer {
                     );
                     tokio::pin!(read);
                     // Err(None) = 超时；Err(Some(msg)) = 解析错误
-                    // 读阶段超时懒重臂（depth=1 热路径）：每请求仍取一次
+                    // 读阶段超时懒重臂（持续请求热路径）：每请求仍取一次
                     // Instant::now 判断，但距上次重臂不足 SLACK 时沿用现有
                     // armed deadline 跳过 reset——持续流量下空闲预算始终
                     // ≥ timeout-SLACK，空闲语义从「timeout 整」放宽为
@@ -3136,12 +3542,11 @@ impl HttpServer {
                     // Timed out waiting for a complete request: close the
                     // connection without a response.
                     Err(None) => {
-                        // 先解析后 flush 重构后的超时出口：读 future 内嵌的
-                        // 冲刷若被超时掐断（如对端不读导致 writev 长时间
-                        // 挂起），批内待发响应尚未落盘，关连接前补一次冲刷
-                        // 尝试（写失败静默、连接随即销毁；与解析错误出口的
-                        // 冲刷同款，任何阻塞读前必有冲刷的红线在超时路径
-                        // 同样成立）。
+                        // 超时出口：读 future 内嵌的冲刷若被超时掐断
+                        // （如对端不读导致 writev 长时间挂起），批内待发
+                        // 响应尚未落盘，关连接前补一次冲刷尝试（写失败静默、
+                        // 连接随即销毁；与解析错误出口的冲刷同款，「任何阻塞
+                        // 读前必冲刷」红线在超时路径同样成立）。
                         if batch.has_pending() {
                             let _ = batch.flush(&mut stream).await;
                         }
@@ -3155,6 +3560,20 @@ impl HttpServer {
                     req.get_header_accept_encoding()
                 };
                 let conn = req.get_header_connection();
+                // 静态 103 Early Hints（注册时预构建字节，opt-in）：先冲刷
+                // 此前积压响应保写序，再对 1.1 GET/HEAD 直写中间响应。
+                if let Some(eh) = early_hint_bytes {
+                    if req.version >= 11
+                        && matches!(req.method, HttpMethod::GET | HttpMethod::HEAD)
+                    {
+                        if batch.has_pending() && batch.flush(&mut stream).await.is_err() {
+                            break;
+                        }
+                        if stream.write_all(eh).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 // 静态响应模板快路径：未登记模板时原子开关短路，零开销。
                 // 命中门控（GET、keep-alive、无压缩协商、无请求体）→ 跳过
                 // 管线分发与序列化，预构造字节补当前 Date 写出。
@@ -3204,7 +3623,16 @@ impl HttpServer {
                         continue;
                     }
                 }
-                if conn == HttpConnection::Upgrade && req.is_websocket() {
+                // RFC 9298 §3.2 / RFC 9484 §4：CONNECT-UDP / CONNECT-IP 的
+                // h1 形态是 GET + Connection: Upgrade + Upgrade:
+                // connect-udp|connect-ip 的升级握手，与 websocket 升级同一
+                // 拦截位；未命中注册表则按普通请求走管线。
+                #[cfg(feature = "masque")]
+                let capsule_upgrade = conn == HttpConnection::Upgrade
+                    && masque::capsule_upgrade_protocol(&req).is_some();
+                #[cfg(not(feature = "masque"))]
+                let capsule_upgrade = false;
+                if conn == HttpConnection::Upgrade && (req.is_websocket() || capsule_upgrade) {
                     // 升级握手续接同一 socket：先冲刷此前积压的响应，保写序
                     if batch.flush(&mut stream).await.is_err() {
                         break;
@@ -3232,6 +3660,35 @@ impl HttpServer {
                     }
                     break;
                 }
+                // CONNECT 隧道接管：附着连接流后分发，隧道处理器经
+                // upgrade_tunnel/connect_tunnel_to 拿走流（200 已由处理器
+                // 写出）；分发返回后 req.stream 残留（未接管，如 501 回落）
+                // 则 take 回唯一引用写出响应并关连接。接管形态下连接不再
+                // 讲 HTTP，直接终止。
+                if req.method == HttpMethod::CONNECT {
+                    if batch.flush(&mut stream).await.is_err() {
+                        break;
+                    }
+                    // 单引用 Arc 附流：隧道处理器 take 后即唯一引用，可
+                    // 还原 owned 流拆读写半部（见 upgrade_tunnel）
+                    req.stream = Some(Arc::new(Mutex::new(stream)));
+                    let mut res = PipeContext::handle_request(conn_ctx.as_ref(), &mut req, 0).await;
+                    if let Some(stream_arc) = req.stream.take() {
+                        let mut stream_guard = stream_arc.lock().await;
+                        if res
+                            .write_to_stream(
+                                &mut stream_guard,
+                                CompressMode::None,
+                                Some(req.method),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    break;
+                }
                 #[cfg(feature = "bench-phases")]
                 let t_dispatch = std::time::Instant::now();
                 // gRPC-Web h1 拦截点：content-type 是 grpc-web 家族且路径
@@ -3251,7 +3708,7 @@ impl HttpServer {
                 }
                 // 批合并（流水线感知直写快路径）：
                 // 批空且 buf 已被当前请求耗尽（buf.len()==n，纯字节比较零解析
-                // 成本，depth=1 常态）→ 响应直写，退化为独立读写：
+                // 成本，keep-alive 单请求常态）→ 响应直写，退化为独立读写：
                 // write_to_stream 走栈上头块+头体两段零拷贝 writev，省掉
                 // as_bytes 堆分配+头体 memcpy 和批处理往返；否则照旧入队
                 // 攒批，冲刷交给 should_flush / 循环头守卫 /
@@ -3293,7 +3750,7 @@ impl HttpServer {
                         }
                     }
                 }
-                // 响应内存归还线程本地池（depth=1 热路径）：头表/体缓冲已
+                // 响应内存归还线程本地池（每请求热路径）：头表/体缓冲已
                 // 序列化完毕，mem::take 后 res 以空默认成员 drop 零成本。
                 // 靠后于全部写路径，此时 res 不再被引用。
                 #[cfg(feature = "bench-phases")]
@@ -3320,7 +3777,6 @@ impl HttpServer {
         key_file: &str,
         alpn: Option<Vec<Vec<u8>>>,
     ) -> anyhow::Result<TlsAcceptor> {
-        // 初始化 rustls CryptoProvider（如果尚未初始化）
         init_rustls_crypto_provider();
 
         let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
@@ -3346,7 +3802,7 @@ impl HttpServer {
         crate::grpc::startup_prepare();
         let pipe_ctx = Arc::clone(&self.pipe_ctx);
 
-        // 每核 current-thread 拓扑（方案A，默认启用）：环境变量
+        // 每核 current-thread 拓扑（默认启用）：环境变量
         // POTATO_PER_CORE=0 显式关闭。N 个工作线程各持独立 current-thread
         // runtime 与 SO_REUSEPORT 监听，连接终身单线程亲和（无工作窃取与
         // 跨线程唤醒）。平台不支持 SO_REUSEPORT 时静默回退共享监听拓扑。
@@ -3368,7 +3824,6 @@ impl HttpServer {
             return Self::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
         }
 
-        // 启动后台SessionCache清理任务
         Self::start_session_cache_cleanup();
 
         let listener = bind_reuse_listener(addr, self.reuse_port).await?;
@@ -3390,7 +3845,7 @@ impl HttpServer {
         if let Some(v) = std::env::var_os("POTATO_PER_CORE") {
             return v != *std::ffi::OsStr::new("0");
         }
-        // 默认值（方案A 默认化）按构建 profile：release 启用每核拓扑，
+        // 默认值按构建 profile：release 启用每核拓扑，
         // debug 构建（含 cargo test 默认 profile）回退共享监听拓扑——测试
         // 进程并行起几十个服务器，每服务器 N worker 线程会放大到上千线程
         // 且就绪窗口随 N 变长，共享拓扑才是测试环境的稳定默认。
@@ -3445,7 +3900,7 @@ impl HttpServer {
         }
     }
 
-    /// 每核 current-thread 拓扑（实验，方案A）：每工作线程一个独立
+    /// 每核 current-thread 拓扑（实验）：每工作线程一个独立
     /// current-thread runtime 与 SO_REUSEPORT 监听，accept 与该连接全部
     /// 请求-响应处理终身留在同一线程（tokio 多线程调度器的 run-queue
     /// 原子操作与跨线程唤醒全部消失，线程本地池命中率 100%）。
@@ -3456,8 +3911,7 @@ impl HttpServer {
     ///
     /// 停机语义：本 future 挂起在「全部 worker 退出」通知上，不阻塞调用方
     /// 执行器线程；被 [`Self::finish_serve`] 的 select 丢弃时 stop 发送端
-    /// 随之释放，各 worker 的 `changed()` 解除阻塞并退出 accept 循环（修复
-    /// 旧版 join 被丢弃后 worker 成孤儿、停机后仍继续 accept 的问题）。
+    /// 随之释放，各 worker 的 `changed()` 解除阻塞并退出 accept 循环。
     /// 全部 worker 绑定失败时报错返回，与共享拓扑的绑定失败语义对齐。
     pub(crate) async fn serve_per_core(
         addr: SocketAddr,
@@ -3713,7 +4167,7 @@ impl HttpServer {
         #[cfg(feature = "grpc")]
         crate::grpc::startup_prepare();
 
-        // 每核 current-thread 拓扑（实验，方案A 延伸）：TLS 握手任务同样
+        // 每核 current-thread 拓扑（实验）：TLS 握手任务同样
         // 落在 worker 本地 runtime（accept 不被握手阻塞），握手完成后的
         // 请求-响应处理终身单线程。平台不支持 SO_REUSEPORT 时静默回退
         // 共享监听拓扑。
@@ -3947,7 +4401,6 @@ impl HttpServer {
         mut stream: HttpStream,
         acme_manager: &crate::acme::AcmeManager,
     ) {
-        // 先读取部分数据检查是否是ACME挑战
         let mut buf = vec![0u8; 4096];
         // 首读同样包请求超时，防止空闲连接永久占用连接槽
         let first_read = tokio::time::timeout(
@@ -3964,10 +4417,8 @@ impl HttpServer {
             return;
         }
 
-        // 检查是否是ACME挑战请求
         let initial_data = String::from_utf8_lossy(&buf[..n]);
         if initial_data.contains("/.well-known/acme-challenge/") {
-            // 解析请求路径
             if let Some(path_start) = initial_data.find("/.well-known/acme-challenge/") {
                 let path_end = initial_data[path_start..]
                     .find(|c: char| c.is_whitespace() || c == ' ')
@@ -3977,16 +4428,12 @@ impl HttpServer {
                 let token = &full_path["/.well-known/acme-challenge/".len()..];
 
                 if let Some(response) = Self::acme_challenge_response(acme_manager, token).await {
-                    // 返回ACME挑战响应
                     let _ = stream.write_all(response.as_bytes()).await;
                     return;
                 }
             }
         }
 
-        // 正常HTTP请求处理 - 需要重新实现完整请求处理
-        // 这里简化处理，实际应该将initial_data和后续数据一起处理
-        // 由于复杂度较高，暂时只支持已缓存证书的常规请求
         // WithPreRead 包装流：首读数据回塞流头部，交给标准 h1 处理
         Self::spawn_http1_connection(
             pipe_ctx,
@@ -4003,7 +4450,7 @@ mod ultraspeed_template_tests {
 
     /// ultraspeed 模式模板 pieces 形态锚：开关置位期构建的模板无 Date 头，
     /// 整段字节进前缀、后缀为空段（写出端据此跳过 Date 补插），响应形态
-    /// 收敛为「状态行 + Connection + Content-Length + body」；开关还原后
+    /// 为「状态行 + Connection + Content-Length + body」；开关恢复后
     /// 的构建保持默认 Date 前缀/后缀两段结构。两阶段取测试锁串行化，防
     /// 并行翻开关测试对全局态交叉污染；唯一路径防模板缓存条目串扰。
     #[test]

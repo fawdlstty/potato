@@ -26,6 +26,10 @@ pub enum HttpStream {
     },
     /// 速率限制的流
     RateLimited(RateLimitedStream),
+    /// HTTP/2 单流（RFC 8441 WebSocket over HTTP/2 专用）：包 h2 流的
+    /// 收发半部，WebSocket 会话经字节流语义驱动 h2 DATA 帧
+    #[cfg(feature = "http2")]
+    H2(H2Stream),
 }
 
 impl HttpStream {
@@ -45,6 +49,15 @@ impl HttpStream {
 
     pub fn from_duplex_stream(stream: tokio::io::DuplexStream) -> Self {
         HttpStream::DuplexStream(stream)
+    }
+
+    /// 包 h2 流收发半部（RFC 8441 WebSocket over HTTP/2 握手点使用）
+    #[cfg(feature = "http2")]
+    pub fn from_h2_stream(
+        recv: h2::RecvStream,
+        send: h2::SendStream<bytes::Bytes>,
+    ) -> Self {
+        Self::H2(H2Stream::new(recv, send))
     }
 
     /// 创建一个带预读取缓冲区的HttpStream
@@ -89,19 +102,23 @@ impl HttpStream {
                             ));
                         }
                         HttpStream::RateLimited(s) => Box::pin(s.read(buf)).await?,
+                        #[cfg(feature = "http2")]
+                        HttpStream::H2(s) => s.read(buf).await?,
                     }
                 }
             }
             HttpStream::RateLimited(s) => Box::pin(s.read(buf)).await?,
+            // h2 流走 AsyncRead trait 形态（io::Result 由 anyhow ? 收编）
+            #[cfg(feature = "http2")]
+            HttpStream::H2(s) => s.read(buf).await?,
         })
     }
 
     /// 直读进 Vec 备用容量（零拷贝零清零读路径）：`Vec` 的备用容量按未
     /// 初始化内存直写，省掉「栈缓冲 read + extend 中转拷贝」的每请求
-    /// 一次 4KB 栈清零与一次 body 级 memcpy（keep-alive d1 热路径）。
-    /// WithPreRead 预读数据优先吐出（一次性整段入 buf，长度不受调用方
-    /// 缓冲限制，语义与旧 copy+drain 等价且更完整）；RateLimited 冷路径
-    /// 走既有节奏化 read（栈缓冲中转，限速流读侧本就带 pacing 成本）。
+    /// 一次 4KB 栈清零与一次 body 级 memcpy。WithPreRead 预读数据优先
+    /// 吐出（一次性整段入 buf，长度不受调用方缓冲限制）；RateLimited
+    /// 冷路径走节奏化 read（栈缓冲中转，限速流读侧本就带 pacing 成本）。
     pub async fn read_into_vec(&mut self, buf: &mut Vec<u8>) -> anyhow::Result<usize> {
         use tokio::io::AsyncReadExt as _;
         Ok(match self {
@@ -130,6 +147,8 @@ impl HttpStream {
                 buf.extend_from_slice(&tmp[..n]);
                 n
             }
+            #[cfg(feature = "http2")]
+            HttpStream::H2(s) => s.read_buf(buf).await?,
         })
     }
 
@@ -150,8 +169,12 @@ impl HttpStream {
                 HttpStream::DuplexStream(s) => s.write_all(buf).await?,
                 HttpStream::WithPreRead { .. } => return Err(anyhow::Error::msg("nested WithPreRead stream is not supported")),
                 HttpStream::RateLimited(s) => Box::pin(s.write_all(buf)).await?,
+                #[cfg(feature = "http2")]
+                HttpStream::H2(s) => s.write_all(buf).await?,
             },
             HttpStream::RateLimited(s) => Box::pin(s.write_all(buf)).await?,
+            #[cfg(feature = "http2")]
+            HttpStream::H2(s) => s.write_all(buf).await?,
         }
         Ok(())
     }
@@ -159,8 +182,8 @@ impl HttpStream {
     /// flush 必须在 `write_all` 之后由调用方显式执行：tokio-rustls 的
     /// AsyncWrite 允许 `write_all` 返回时仍有密文滞留内部缓冲（socket 发送
     /// 缓冲写满后不再前进），尾部数据若不 flush 永不出网——服务端按
-    /// Content-Length 等不到完整请求体，实测部分上游服务对 >~64KiB 的
-    /// 请求长挂 120s 后回 502。
+    /// Content-Length 等不到完整请求体，部分上游服务对 >~64KiB 的请求
+    /// 长挂 120s 后回 502。
     pub async fn flush(&mut self) -> anyhow::Result<()> {
         use tokio::io::AsyncWriteExt as _;
         match self {
@@ -171,10 +194,25 @@ impl HttpStream {
             HttpStream::ClientTls(s) => s.flush().await?,
             HttpStream::DuplexStream(s) => s.flush().await?,
             // WithPreRead / RateLimited 只出现在服务端 / ACME 路径，客户端
-            // 请求发送不经过它们
+            // 请求发送不经过它们；h2 帧由连接任务驱动外发，无独立冲刷点
             HttpStream::WithPreRead { .. } | HttpStream::RateLimited(_) => {}
+            #[cfg(feature = "http2")]
+            HttpStream::H2(_) => {}
         }
         Ok(())
+    }
+
+    /// 隧道语义下的读写半部拆分：`tokio::io::split` 的薄封装（内部锁只在
+    /// 单次 poll 内持有，读挂起即释放，双向并发不互饿）。依赖下方的
+    /// AsyncRead/AsyncWrite trait 实现；RateLimited 变体读侧按 Unsupported
+    /// 拒绝——限速连接升级为隧道等于绕过限速，按语义不支持。
+    pub fn into_tunnel_halves(
+        self,
+    ) -> (
+        tokio::io::ReadHalf<Self>,
+        tokio::io::WriteHalf<Self>,
+    ) {
+        tokio::io::split(self)
     }
 
     pub async fn write_all_vectored2(&mut self, a: &[u8], b: &[u8]) -> anyhow::Result<()> {
@@ -197,8 +235,18 @@ impl HttpStream {
                     s.write_all(a).await?;
                     s.write_all(b).await?;
                 }
+                #[cfg(feature = "http2")]
+                HttpStream::H2(s) => {
+                    s.write_all(a).await?;
+                    s.write_all(b).await?;
+                }
             },
             HttpStream::RateLimited(s) => {
+                s.write_all(a).await?;
+                s.write_all(b).await?;
+            }
+            #[cfg(feature = "http2")]
+            HttpStream::H2(s) => {
                 s.write_all(a).await?;
                 s.write_all(b).await?;
             }
@@ -241,6 +289,261 @@ async fn write_all_vectored2_inner<W: AsyncWrite + Unpin>(
         } else {
             b_off += n;
         }
+    }
+}
+
+// ===== 标准 trait 形态（CONNECT 隧道读写半部拆分依赖）=====
+//
+// 委托各变体的 tokio poll 实现；WithPreRead 先吐预读缓冲再落到内层流。
+// RateLimited 变体不支持 trait 形态：其节奏化读写在 poll 形态下无法
+// 落地（需跨 await 的 sleep），且限速连接本就不该升级为隧道绕过限速。
+
+impl tokio::io::AsyncRead for HttpStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // 全部变体无内部 Pin 投影需求（字段级 Unpin），get_mut 安全
+        let this = self.get_mut();
+        match this {
+            HttpStream::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
+            HttpStream::ServerTls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
+            HttpStream::ClientTls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            HttpStream::DuplexStream(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            HttpStream::WithPreRead {
+                stream,
+                pre_read_data,
+            } => {
+                if !pre_read_data.is_empty() {
+                    let len = pre_read_data.len().min(buf.remaining());
+                    buf.put_slice(&pre_read_data[..len]);
+                    pre_read_data.drain(..len);
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::pin::Pin::new(&mut **stream).poll_read(cx, buf)
+                }
+            }
+            HttpStream::RateLimited(_) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "rate-limited stream does not support tunnel relay",
+            ))),
+            #[cfg(feature = "http2")]
+            HttpStream::H2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for HttpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match this {
+            HttpStream::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
+            HttpStream::ServerTls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
+            HttpStream::ClientTls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            HttpStream::DuplexStream(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            HttpStream::WithPreRead { stream, .. } => {
+                std::pin::Pin::new(&mut **stream).poll_write(cx, buf)
+            }
+            HttpStream::RateLimited(_) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "rate-limited stream does not support tunnel relay",
+            ))),
+            #[cfg(feature = "http2")]
+            HttpStream::H2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        match this {
+            HttpStream::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "tls")]
+            HttpStream::ServerTls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "tls")]
+            HttpStream::ClientTls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            HttpStream::DuplexStream(s) => std::pin::Pin::new(s).poll_flush(cx),
+            HttpStream::WithPreRead { stream, .. } => {
+                std::pin::Pin::new(&mut **stream).poll_flush(cx)
+            }
+            HttpStream::RateLimited(_) => std::task::Poll::Ready(Ok(())),
+            #[cfg(feature = "http2")]
+            HttpStream::H2(_) => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        match this {
+            HttpStream::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
+            HttpStream::ServerTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
+            HttpStream::ClientTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            HttpStream::DuplexStream(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            HttpStream::WithPreRead { stream, .. } => {
+                std::pin::Pin::new(&mut **stream).poll_shutdown(cx)
+            }
+            HttpStream::RateLimited(_) => std::task::Poll::Ready(Ok(())),
+            #[cfg(feature = "http2")]
+            HttpStream::H2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+// ===== HTTP/2 单流适配器（RFC 8441 WebSocket over HTTP/2）=====
+//
+// 把 h2 流的接收半部（RecvStream）与发送半部（SendStream）包成
+// AsyncRead/AsyncWrite 字节流语义，经 HttpStream::H2 变体接入后，
+// WebSocket 会话（full::Websocket）与 h1 升级形态共用同一套帧层逻辑。
+//
+// - 读：poll_data 取 DATA 帧（取出即释放接收窗口，防客户端等
+//   WINDOW_UPDATE 死锁），超出本次缓冲装不下的残余挂 pending 下次先吐；
+//   流终结（END_STREAM 或连接关闭）返回 0 字节读出（EOF 语义）。
+// - 写：reserve_capacity 登记本次写量 → poll_capacity 等发送窗口 →
+//   send_data 按窗口量发送（流量控制感知，不做无界缓冲）。
+// - 关：poll_shutdown / Drop 发空 DATA 帧 + END_STREAM 半关闭发送侧
+//   （SendStream 被 drop 而未置 eos 会触发 RST，Drop 兜底保证正常收尾
+//   的 WebSocket 连接以 eos 而非 RST 收束）。
+#[cfg(feature = "http2")]
+pub struct H2Stream {
+    recv: h2::RecvStream,
+    send: h2::SendStream<bytes::Bytes>,
+    /// poll_data 取到但本次调用缓冲装不下的残余（AsyncRead 单次只读出
+    /// buf 剩余量的字节）
+    pending: Option<bytes::Bytes>,
+}
+
+#[cfg(feature = "http2")]
+impl H2Stream {
+    pub fn new(recv: h2::RecvStream, send: h2::SendStream<bytes::Bytes>) -> Self {
+        Self {
+            recv,
+            send,
+            pending: None,
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+impl Drop for H2Stream {
+    fn drop(&mut self) {
+        // 正常收尾兜底：空 DATA + END_STREAM 半关闭发送侧。流已被 RST /
+        // 连接已关 / 已置 eos 时该调用失败，静默吞掉（Drop 不得 panic）
+        let _ = self.send.send_data(bytes::Bytes::new(), true);
+    }
+}
+
+#[cfg(feature = "http2")]
+impl tokio::io::AsyncRead for H2Stream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        // 上次残余优先吐出
+        if let Some(chunk) = this.pending.as_mut() {
+            let n = chunk.len().min(buf.remaining());
+            let front = chunk.split_to(n);
+            buf.put_slice(&front);
+            if chunk.is_empty() {
+                this.pending = None;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        match this.recv.poll_data(cx) {
+            std::task::Poll::Ready(Some(Ok(mut chunk))) => {
+                if chunk.is_empty() {
+                    // 空 DATA 帧不过账：消费掉继续等下一帧（立即重排本任务，
+                    // 队列有限必收敛到非空帧或流终结）
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                // 取出即释放接收窗口，否则客户端发满默认窗口（64KB）后
+                // 等 WINDOW_UPDATE 形成死锁
+                let _ = this.recv.flow_control().release_capacity(chunk.len());
+                let n = chunk.len().min(buf.remaining());
+                let front = chunk.split_to(n);
+                buf.put_slice(&front);
+                if !chunk.is_empty() {
+                    this.pending = Some(chunk);
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Some(Err(e))) => std::task::Poll::Ready(Err(std::io::Error::other(e))),
+            // 流终结（END_STREAM 或连接关闭）：0 字节读出 = EOF
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+impl tokio::io::AsyncWrite for H2Stream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            // 空写无语义（WS 帧头恒非空，不会走到这里）
+            return std::task::Poll::Ready(Ok(0));
+        }
+        // 登记本次写量后等发送窗口：无窗口即挂起（h2 已登记 WINDOW_UPDATE
+        // 唤醒）。poll_capacity 返回当前已分配的总窗口量，恒大于零
+        this.send.reserve_capacity(buf.len());
+        match this.send.poll_capacity(cx) {
+            std::task::Poll::Ready(Some(Ok(cap))) => {
+                let n = cap.min(buf.len());
+                if n == 0 {
+                    return std::task::Poll::Pending;
+                }
+                this.send
+                    .send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false)
+                    .map_err(std::io::Error::other)?;
+                std::task::Poll::Ready(Ok(n))
+            }
+            // 窗口通道终结（流被 RST / 连接关闭）
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(Err(
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "h2 send capacity closed"),
+            )),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // h2 帧由连接任务驱动外发，无独立冲刷点
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        // 空 DATA + END_STREAM 半关闭发送侧；已 eos / 已被 RST 的重复调用
+        // 失败按 Ok 收尾（幂等语义）
+        let _ = this.send.send_data(bytes::Bytes::new(), true);
+        std::task::Poll::Ready(Ok(()))
     }
 }
 
@@ -348,7 +651,9 @@ impl RateLimitedStream {
 
         let admitted_bytes = (admitted_bits / 8) as usize;
 
-        self.stream.read(&mut buf[..admitted_bytes]).await
+        // UFCS 显式走固有 read：Box<HttpStream> 接收器在 HttpStream 实现
+        // AsyncRead 后会被 AsyncReadExt::read（io::Result）抢解析
+        HttpStream::read(self.stream.as_mut(), &mut buf[..admitted_bytes]).await
     }
 
     pub async fn write_all(&mut self, buf: &[u8]) -> anyhow::Result<()> {

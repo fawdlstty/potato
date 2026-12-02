@@ -56,6 +56,8 @@ enum WebsocketRole {
 /// 当前帧的已解析帧头（帧体未到齐期间挂在连接上，跨取消恢复）。
 struct FrameHeader {
     opcode: u8,
+    /// RFC 7692 permessage-deflate：RSV1 置位 = 该消息经整消息压缩。
+    rsv1: bool,
     payload_len: usize,
     /// 帧头总字节数（2 + 扩展长度域 + 掩码键）。
     header_len: usize,
@@ -347,6 +349,76 @@ pub fn build_ws_upgrade_response(ws_key: &str) -> Vec<u8> {
 const LITE_WS_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 const LITE_WS_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
+// ---------------------------------------------------------------------------
+// permessage-deflate helpers (RFC 7692) — std 构建专属（flate2 随 std 启用）
+// ---------------------------------------------------------------------------
+
+/// permessage-deflate 压缩级别（0-9）：固定 4（中低档，CPU 成本与压缩率折
+/// 中；如需调整改此常量即可）。
+#[cfg(feature = "std")]
+const WS_DEFLATE_LEVEL: u32 = 4;
+
+/// 整消息压缩（raw deflate，无 zlib 头）：每消息新建 Compress 并以 Sync
+/// flush 收尾——产出 permessage-deflate 标准尾部 `00 00 FF FF`（空存储块），
+/// 且压缩器不复用，即 server_no_context_takeover（每消息独立上下文）语义。
+#[cfg(feature = "std")]
+pub(crate) fn ws_deflate_message(input: &[u8]) -> Vec<u8> {
+    use flate2::{Compress, Compression, FlushCompress, Status};
+
+    let mut compressor = Compress::new(Compression::new(WS_DEFLATE_LEVEL), false);
+    // 输出上界按 zlib compressBound 口径（n + n>>12 + n>>14 + n>>25 + 13，
+    // 该式已含 sync flush 尾部与位对齐垫的余量）再放 8 字节余量，一次调用
+    // 必容纳全部输出。fresh compressor + 足量输出下 CompressError 不可能出现
+    //（zlib deflate 仅在内部状态非法时报错）。
+    let bound = input.len() + (input.len() >> 12) + (input.len() >> 14) + (input.len() >> 25) + 21;
+    let mut out = vec![0u8; bound.max(64)];
+    let status = compressor
+        .compress(input, &mut out, FlushCompress::Sync)
+        .expect("deflate with fresh compressor and compressBound-sized output cannot fail");
+    debug_assert!(matches!(status, Status::Ok | Status::StreamEnd | Status::BufError));
+    out.truncate(compressor.total_out() as usize);
+    out
+}
+
+/// 整消息解压（raw deflate，无 zlib 头）：输入以 sync flush 尾（`00 00 FF FF`
+/// 空存储块）收尾、无 BFINAL 收尾块，解压循环以「输入耗尽且零产出」为自然
+/// 终点。输出截断到 `max_size`（防压缩炸弹），超限即协议错误。
+#[cfg(feature = "std")]
+pub(crate) fn ws_inflate_message(input: &[u8], max_size: usize) -> anyhow::Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let mut decomp = Decompress::new(false);
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+    let mut cursor = 0usize;
+    loop {
+        let before_out = decomp.total_out();
+        let before_in = decomp.total_in();
+        let status = decomp
+            .decompress(&input[cursor..], &mut scratch, FlushDecompress::Sync)
+            .map_err(|e| anyhow::anyhow!("WebSocket deflate decompress failed: {e}"))?;
+        out.extend_from_slice(&scratch[..(decomp.total_out() - before_out) as usize]);
+        cursor += (decomp.total_in() - before_in) as usize;
+        if out.len() > max_size {
+            anyhow::bail!("WebSocket decompressed message too large: exceeds {max_size} bytes");
+        }
+        match status {
+            // 收尾块解出 = 完整 deflate 流终点
+            Status::StreamEnd => break,
+            // BufError = 零进展：输入耗尽即 sync-flush 结尾流的自然终点；
+            // 输入尚有剩余 = 流被截断/损坏，按协议错误报错（防死循环）
+            Status::BufError => {
+                if cursor < input.len() {
+                    anyhow::bail!("WebSocket deflate stream truncated");
+                }
+                break;
+            }
+            Status::Ok => {}
+        }
+    }
+    Ok(out)
+}
+
 /// 从 rbuf 纯函数解析帧头（不消费任何字节）。`client_role` = 本端为客户端
 /// （只收服务器帧）；RFC 6455 §5.1 方向规则：client 帧必须掩码，server 帧
 /// 必须不掩码，违例即字节流已错位。`Ok(None)` = 字节不足，需补读。
@@ -355,6 +427,9 @@ fn parse_ws_header(rbuf: &[u8], client_role: bool) -> anyhow::Result<Option<Fram
         return Ok(None);
     }
     let opcode = rbuf[0] & 0b0000_1111;
+    // RFC 7692：RSV1（0x40）= 该数据消息经 permessage-deflate 整消息压缩。
+    // 仅提取记录，语义（校验/解压）由消息组装点按构建目标决定。
+    let rsv1 = rbuf[0] & 0b0100_0000 != 0;
     let masked = rbuf[1] & 0b1000_0000 != 0;
     if masked == client_role {
         return Err(anyhow::anyhow!(
@@ -401,6 +476,7 @@ fn parse_ws_header(rbuf: &[u8], client_role: bool) -> anyhow::Result<Option<Fram
     };
     Ok(Some(FrameHeader {
         opcode,
+        rsv1,
         payload_len,
         header_len: 2 + ext_len + if masked { 4 } else { 0 },
         mask_key,
@@ -422,16 +498,17 @@ async fn rbuf_fill<S: WebsocketIo>(socket: &mut S, rbuf: &mut Vec<u8>) -> anyhow
 /// rbuf 纯解析、落定即缓存于 `frame`，帧体未到齐只做「向 rbuf 补字节」一种
 /// await（字节永不消费）；帧体整帧进 rbuf 后才一次性消费解掩码。中途被取
 /// 消重入：帧头缓存仍在、rbuf 字节仍在，从断点续齐——绝不把帧体中段当帧
-/// 头读（那会让字节流整体错位）。
+/// 头读（那会让字节流整体错位）。返回值附带 RSV1 位（RFC 7692 整消息压缩
+/// 标志），语义由消息组装点解释。
 async fn recv_frame<S: WebsocketIo>(
     socket: &mut S,
     client_role: bool,
     rbuf: &mut Vec<u8>,
     frame: &mut Option<FrameHeader>,
-) -> anyhow::Result<WsFrameImpl> {
-    let (opcode, payload_len, header_len, mask_key) = loop {
+) -> anyhow::Result<(WsFrameImpl, bool)> {
+    let (opcode, rsv1, payload_len, header_len, mask_key) = loop {
         if let Some(done) = frame.as_ref() {
-            break (done.opcode, done.payload_len, done.header_len, done.mask_key);
+            break (done.opcode, done.rsv1, done.payload_len, done.header_len, done.mask_key);
         }
         match parse_ws_header(rbuf, client_role)? {
             Some(done) => *frame = Some(done),
@@ -450,18 +527,21 @@ async fn recv_frame<S: WebsocketIo>(
         }
     }
     Ok(match opcode {
-        0x0 => WsFrameImpl::PartData(payload),
-        0x1 => WsFrameImpl::Text(payload),
-        0x2 => WsFrameImpl::Binary(payload),
-        0x8 => WsFrameImpl::Close,
-        0x9 => WsFrameImpl::Ping,
-        0xA => WsFrameImpl::Pong,
+        0x0 => (WsFrameImpl::PartData(payload), rsv1),
+        0x1 => (WsFrameImpl::Text(payload), rsv1),
+        0x2 => (WsFrameImpl::Binary(payload), rsv1),
+        0x8 => (WsFrameImpl::Close, rsv1),
+        0x9 => (WsFrameImpl::Ping, rsv1),
+        0xA => (WsFrameImpl::Pong, rsv1),
         _ => return Err(anyhow::anyhow!("unsupported WebSocket opcode: {opcode:#04x}")),
     })
 }
 
 /// 组装完整消息（[`Websocket::recv`] 与自由函数形态共用）：Ping 自动按角
-/// 色回 Pong；分片重组（PartData 累积）+ 64MiB 消息上限。
+/// 色回 Pong；分片重组（PartData 累积）+ 64MiB 消息上限。std 构建额外承
+/// 接 RFC 7692 语义：首数据帧 RSV1 置位 = 整消息压缩，全部分片重组完成后
+/// 整消息解压（压缩作用于整消息而非单帧）；RSV1 出现在续帧/控制帧按协议
+/// 错误处理。no_std 下 RSV1 信息直接忽略，行为与无扩展时代零变化。
 async fn assemble_message<S: WebsocketIo, R: FnMut(&mut [u8])>(
     socket: &mut S,
     client_role: bool,
@@ -470,8 +550,33 @@ async fn assemble_message<S: WebsocketIo, R: FnMut(&mut [u8])>(
     frame: &mut Option<FrameHeader>,
 ) -> anyhow::Result<WsFrame> {
     let mut accum: Vec<u8> = Vec::new();
+    #[cfg(feature = "std")]
+    let mut compressed = false;
     loop {
-        match recv_frame(socket, client_role, rbuf, frame).await? {
+        let (msg, rsv1) = recv_frame(socket, client_role, rbuf, frame).await?;
+        // RSV1 语义校验与解压钩子仅在 std 构建参与（flate2 随 std 启用）
+        #[cfg(feature = "std")]
+        match msg {
+            WsFrameImpl::Close | WsFrameImpl::Ping | WsFrameImpl::Pong => {
+                if rsv1 {
+                    return Err(anyhow::anyhow!(
+                        "WebSocket protocol error: RSV1 set on control frame"
+                    ));
+                }
+            }
+            // 续帧一律不得携带 RSV1（压缩标志只出现在消息首帧）
+            WsFrameImpl::PartData(_) => {
+                if rsv1 {
+                    return Err(anyhow::anyhow!(
+                        "WebSocket protocol error: RSV1 set on continuation frame"
+                    ));
+                }
+            }
+            WsFrameImpl::Binary(_) | WsFrameImpl::Text(_) => compressed = rsv1,
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = rsv1;
+        match msg {
             WsFrameImpl::Close => return Err(anyhow::anyhow!("WebSocket close frame received")),
             WsFrameImpl::Ping => {
                 if client_role {
@@ -483,10 +588,24 @@ async fn assemble_message<S: WebsocketIo, R: FnMut(&mut [u8])>(
             WsFrameImpl::Pong => {}
             WsFrameImpl::Binary(data) => {
                 accum.extend(data);
+                #[cfg(feature = "std")]
+                if compressed {
+                    return Ok(WsFrame::Binary(ws_inflate_message(
+                        &accum,
+                        LITE_WS_MAX_MESSAGE_SIZE,
+                    )?));
+                }
                 return Ok(WsFrame::Binary(accum));
             }
             WsFrameImpl::Text(data) => {
                 accum.extend(data);
+                #[cfg(feature = "std")]
+                if compressed {
+                    let inflated = ws_inflate_message(&accum, LITE_WS_MAX_MESSAGE_SIZE)?;
+                    let text = String::from_utf8(inflated)
+                        .map_err(|_| anyhow::anyhow!("invalid UTF-8 in WebSocket text frame"))?;
+                    return Ok(WsFrame::Text(text));
+                }
                 let text = String::from_utf8(accum)
                     .map_err(|_| anyhow::anyhow!("invalid UTF-8 in WebSocket text frame"))?;
                 return Ok(WsFrame::Text(text));

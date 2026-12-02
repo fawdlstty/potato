@@ -37,6 +37,14 @@ pub(crate) async fn try_handle_h2(
     client_addr: SocketAddr,
 ) -> anyhow::Result<H2GrpcOutcome> {
     let _ = &pipe_ctx; // CORS 不适用于 h2 gRPC 响应；参数保留对齐拦截点签名
+    // Connect RPC 拦截（原生 gRPC 分支之前）：Connect 家族 content-type 且
+    // 路径命中注册表才接管；None = 非 Connect 请求，继续下方原生 gRPC /
+    // gRPC-Web 流程
+    if let Some(outcome) =
+        super::connect::try_handle_h2(&mut req_head, &mut respond, req, client_addr).await
+    {
+        return outcome.map(|()| H2GrpcOutcome::Handled);
+    }
     let Some((info, dispatch)) = route_request(req, true) else {
         return Ok(H2GrpcOutcome::Fallback(Box::new((req_head, respond))));
     };
@@ -112,8 +120,9 @@ fn send_trailers_only(
     Ok(())
 }
 
-/// 带容量等待的数据发送（h2 流控窗口耗尽时等待 WINDOW_UPDATE）
-async fn send_data_all(
+/// 带容量等待的数据发送（h2 流控窗口耗尽时等待 WINDOW_UPDATE）；
+/// pub(crate) 供 Connect streaming 响应（connect.rs）复用
+pub(crate) async fn send_data_all(
     stream: &mut h2::SendStream<Bytes>,
     mut data: Bytes,
 ) -> Result<(), h2::Error> {

@@ -88,6 +88,10 @@ message Oneofs {
     bytes c_bytes = 3;
     TopLevelEnum c_enum = 4;
     Inner c_msg = 5;
+    // XxxValue 包装成员（变体载荷裸 prim 回归面：曾因包装 Option 外壳直入
+    // 编码臂而无法编译）
+    google.protobuf.StringValue c_wrapper_string = 7;
+    google.protobuf.BytesValue c_wrapper_bytes = 8;
   }
   int32 before = 6;
 }

@@ -734,19 +734,15 @@ macro_rules! __potato_parse_headers {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __potato_detect_url_version {
-    // 检测 http11() 包装器
     (http11($url:expr)) => {
         $crate::client::http11($url)
     };
-    // 检测 http2() 包装器
     (http2($url:expr)) => {
         $crate::client::http2($url)
     };
-    // 检测 http3() 包装器
     (http3($url:expr)) => {
         $crate::client::http3($url)
     };
-    // 默认情况：直接使用 URL（HTTP/1.1）
     ($url:expr) => {
         $crate::client::http11($url)
     };
@@ -1120,7 +1116,6 @@ impl TransferSession {
         let request_method = req.method;
         write_request_to_stream(&mut stream, req).await?;
 
-        // 读取响应头，判断是否为流式响应
         let mut buf: Vec<u8> = Vec::with_capacity(4096);
         let (mut res, hdr_len) = read_until_headers_complete(&mut stream, &mut buf).await?;
 
@@ -1146,7 +1141,7 @@ impl TransferSession {
 
             res.body = HttpResponseBody::Stream(rx);
         } else {
-            // 非流式：使用原有逻辑完整读取响应
+            // 非流式：完整读取响应
             let (res_complete, _) = HttpResponse::from_stream_with_request_method(
                 &mut buf,
                 &mut stream,
@@ -1160,7 +1155,6 @@ impl TransferSession {
                 .map(|conn| !conn.eq_ignore_ascii_case("close"))
                 .unwrap_or(true);
             if reusable {
-                // 将连接放回连接池以便复用
                 self.conns.insert(conn_key, stream);
             }
         }

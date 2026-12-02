@@ -49,10 +49,8 @@ async fn main() -> anyhow::Result<()> {
     let mut server = potato::HttpServer::new("0.0.0.0:8080");
 
     server.configure(|ctx| {
-        // 设置全局限制: Header 1MB, Body 10MB
         ctx.use_limit_size(1024 * 1024, 10 * 1024 * 1024);
 
-        // 注册 handlers
         ctx.use_handlers();
     });
 

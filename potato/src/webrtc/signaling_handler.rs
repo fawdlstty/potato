@@ -84,7 +84,6 @@ impl WebRtcSignalingHandler {
 
     /// 处理WebSocket升级请求
     pub async fn handle_websocket(&self, req: &mut HttpRequest) -> Result<()> {
-        // 升级到WebSocket
         let mut ws = req.upgrade_websocket().await?;
 
         // 每个连接拿到一个服务端分配的 id，peer_id 的注册与操作都校验归属；
@@ -124,7 +123,6 @@ impl WebRtcSignalingHandler {
 
         loop {
             tokio::select! {
-                // 接收WebSocket消息
                 result = ws.recv() => {
                     match result? {
                         WsFrame::Text(text) => {
@@ -268,11 +266,9 @@ impl WebRtcSignalingHandler {
             }
         }
 
-        // 获取房间信息
         if let Some(room) = self.sfu.get_room(&params.room_id).await {
             let peers = room.get_peers_info().await;
 
-            // 发送响应
             let response = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "join_room",
@@ -306,13 +302,11 @@ impl WebRtcSignalingHandler {
 
         println!("Peer {} 开始推流到房间 {}", params.peer_id, params.room_id);
 
-        // 处理Offer并生成Answer
         let answer_sdp = self
             .sfu
             .handle_offer(&params.peer_id, &params.room_id, &params.sdp)
             .await?;
 
-        // 发送Answer响应
         let response = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "answer",
@@ -360,9 +354,7 @@ impl WebRtcSignalingHandler {
             println!("订阅者 {} 的消息通道已注册", params.subscriber_id);
         }
 
-        // 检查是否提供了SDP Offer
         if let Some(offer_sdp) = &params.sdp {
-            // 处理订阅Offer，返回Answer
             let answer_sdp = self
                 .sfu
                 .handle_subscribe(
@@ -373,7 +365,6 @@ impl WebRtcSignalingHandler {
                 )
                 .await?;
 
-            // 发送Answer响应
             let response = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "answer",
@@ -388,7 +379,6 @@ impl WebRtcSignalingHandler {
 
             ws.send_text(&response.to_string()).await?;
         } else {
-            // 没有SDP，返回错误提示
             let response = serde_json::json!({
                 "jsonrpc": "2.0",
                 "error": {
@@ -411,11 +401,9 @@ impl WebRtcSignalingHandler {
             params.peer_id, params.room_id
         );
 
-        // 将ICE候选添加到对应的PeerConnection
         if let Some(room) = self.sfu.get_room(&params.room_id).await {
             let peers = room.peers.lock().await;
 
-            // 查找对应的peer并添加ICE候选
             if let Some(peer) = peers.get(&params.peer_id) {
                 let ice_candidate = webrtc::peer_connection::RTCIceCandidateInit {
                     candidate: params.candidate.clone(),

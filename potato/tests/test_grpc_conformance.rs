@@ -560,6 +560,30 @@ async fn grpc_conformance_full_field_roundtrip() {
         Some(pb::conformance::v1::Choice::CEnum(TopLevelEnum::T_BIG))
     );
 
+    // oneof 包装成员（XxxValue）：变体载荷裸 prim，wire/JSON 往返
+    let one = client
+        .echo_oneofs(
+            Some(pb::conformance::v1::Choice::CWrapperBytes(b"wb-bytes".to_vec())),
+            1,
+        )
+        .await
+        .expect("echo_oneofs wrapper bytes");
+    assert_eq!(
+        one.choice,
+        Some(pb::conformance::v1::Choice::CWrapperBytes(b"wb-bytes".to_vec()))
+    );
+    let one = client
+        .echo_oneofs(
+            Some(pb::conformance::v1::Choice::CWrapperString("ws".to_string())),
+            1,
+        )
+        .await
+        .expect("echo_oneofs wrapper string");
+    assert_eq!(
+        one.choice,
+        Some(pb::conformance::v1::Choice::CWrapperString("ws".to_string()))
+    );
+
     let one = client
         .echo_oneofs(None, 0)
         .await

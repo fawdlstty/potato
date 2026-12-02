@@ -2,15 +2,40 @@
 
 extern crate alloc;
 
+// crate 内使用生成的 gRPC 代码（full/grpc/health.rs include OUT_DIR 产物）
+// 与 potato-macro 属性宏时，生成物/宏展开物里的 `::potato::` 绝对路径
+// 需要本 crate 能以 potato 名字解析——extern crate self 是标准解法。
+// 下游用户 crate 不受影响（其 ::potato 指向真正的依赖 crate）。
+#[cfg(feature = "grpc")]
+extern crate self as potato;
+
 #[cfg(feature = "std")]
 mod full;
 
 #[cfg(feature = "std")]
 pub use full::*;
 
+#[cfg(feature = "metrics")]
+pub mod metrics;
+
+#[cfg(feature = "mcp")]
+pub mod mcp;
+
+#[cfg(feature = "a2a")]
+pub mod a2a;
+
+#[cfg(feature = "mercure")]
+pub mod mercure;
+
+#[cfg(feature = "tus")]
+pub mod tus;
+
+#[cfg(feature = "signatures")]
+pub mod signatures;
+
 // lite 在 std 下也参与编译：其 websocket 子模块（泛型 WebsocketIo 客户端）
-// 与 block_on 执行器对单线程泵模型有用，经独立命名空间导出——lite 顶层
-// 的 HttpMethod/HttpRequest 等与 full 同名，仍只在 no_std 下 glob 导出。
+// 与 block_on 执行器对单线程泵模型同样有用；lite 顶层的 HttpMethod/HttpRequest
+// 等与 full 同名，仅在 no_std 下 glob 导出。
 #[allow(dead_code, unused_imports)]
 mod lite;
 

@@ -16,8 +16,11 @@
 
 pub mod client;
 pub mod compress;
+pub mod connect;
 pub mod context;
 pub mod decode_error;
+pub mod health;
+pub mod reflection;
 pub mod registry;
 pub mod server_common;
 pub mod server_h1;

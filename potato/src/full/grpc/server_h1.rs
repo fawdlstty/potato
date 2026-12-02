@@ -22,6 +22,12 @@ pub(crate) async fn try_handle_h1(
     pipe_ctx: &crate::server::PipeContext,
     req: &mut HttpRequest,
 ) -> Option<HttpResponse> {
+    // Connect RPC 拦截（gRPC-Web 判定之前）：Connect 家族 content-type 且
+    // 路径命中注册表才接管；application/grpc 家族不归 Connect，继续走下方
+    // gRPC-Web / 回落流程
+    if let Some(res) = super::connect::try_handle_h1(pipe_ctx, req).await {
+        return Some(res);
+    }
     let (info, dispatch) = route_request(req, false)?;
 
     if info.unsupported_suffix {

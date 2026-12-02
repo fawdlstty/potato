@@ -455,6 +455,11 @@ impl<'a> Gen<'a> {
             let ty = match &f.kind {
                 // oneof 变体内消息一律 Box 断环
                 FKind::Msg(t) => format!("::std::boxed::Box<{}>", self.msg_path(scope, *t)),
+                // XxxValue 包装成员：变体载荷持裸 prim（包装 Option 在变体边界
+                // 解掉，与标量成员裸载荷一致——编码臂以 &prim 直编，解码臂补
+                // Some 包回；否则编码/长度/JSON 臂拿到 &Option<prim> 与裸 prim
+                // 表达式类型不符，生成代码无法编译）
+                FKind::Wk(WkKind::Wrapper(p)) => prim_rust(*p).to_string(),
                 other => self.singular_kind_ty(scope, other),
             };
             s.push_str(&format!("    {variant}({ty}),\n"));
@@ -475,10 +480,17 @@ impl<'a> Gen<'a> {
                 "                    {pn:?} => ::std::result::Result::Ok(Self::{variant}({expr})),\n",
                 pn = f.proto_name,
                 expr = {
-                    // 变体值消息为 Box
+                    // 变体值消息为 Box；XxxValue 包装成员变体载荷为裸 prim，
+                    // wb_from_json 产 Option<prim>（proto3 包装内无 presence，
+                    // 缺省即零值），解包落裸 prim
                     if matches!(f.kind, FKind::Msg(_)) {
                         format!(
                             "::std::boxed::Box::new({})",
+                            self.json_dec_kind(scope, &f.kind, "fv")
+                        )
+                    } else if matches!(f.kind, FKind::Wk(WkKind::Wrapper(_))) {
+                        format!(
+                            "{}.unwrap_or_default()",
                             self.json_dec_kind(scope, &f.kind, "fv")
                         )
                     } else {
@@ -537,7 +549,7 @@ impl<'a> Gen<'a> {
         let mut s = String::new();
         s.push_str(&format!("impl {} {{\n", m.name));
 
-        // encode（父消息嵌套编码同样调用本方法，不再另设 encode_fields 双名）
+        // encode（父消息嵌套编码同样调用本方法，不另设字段级编码入口）
         s.push_str("    /// proto 二进制编码（payload 直写缓冲）\n    pub fn encode(&self, buf: &mut ::std::vec::Vec<u8>) {\n");
         for f in &plain {
             s.push_str(&self.gen_encode_field(scope, f));
@@ -944,6 +956,17 @@ impl<'a> Gen<'a> {
                     cut_ld_stmt(),
                 ));
             }
+            FKind::Wk(WkKind::Wrapper(_)) => {
+                // 包装成员变体载荷为裸 prim：wb_decode 产 Option<prim>
+                //（proto3 包装内无 presence，缺省即零值），解包落裸 prim
+                s.push_str(&format!(
+                    "                {n} => {{\n                    {}\
+                     \x20                   {dst} = ::std::option::Option::Some({enum_name}::{variant}({}.unwrap_or_default()));\n\
+                     \x20               }}\n",
+                    cut_ld_stmt(),
+                    self.val_dec_expr(scope, &f.kind, "&mut sub"),
+                ));
+            }
             FKind::Wk(_) => {
                 s.push_str(&format!(
                     "                {n} => {{\n                    {}\
@@ -1018,6 +1041,13 @@ impl<'a> Gen<'a> {
                 let val = if matches!(f.kind, FKind::Msg(_)) {
                     format!(
                         "::std::boxed::Box::new({})",
+                        self.json_dec_kind(scope, &f.kind, "fv")
+                    )
+                } else if matches!(f.kind, FKind::Wk(WkKind::Wrapper(_))) {
+                    // 包装成员变体载荷为裸 prim：wb_from_json 产 Option<prim>
+                    //（proto3 包装内无 presence，缺省即零值），解包落裸 prim
+                    format!(
+                        "{}.unwrap_or_default()",
                         self.json_dec_kind(scope, &f.kind, "fv")
                     )
                 } else {

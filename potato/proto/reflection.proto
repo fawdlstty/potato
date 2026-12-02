@@ -1,0 +1,65 @@
+// gRPC Server Reflection 协议消息（对齐 grpc.reflection.v1alpha 官方
+// reflection.proto；v1 的消息 wire 形态与 v1alpha 完全一致）。
+// 只放 message 不放 service：ServerReflectionInfo 是 bidi streaming，
+// 不在 potato-build 代码生成支持范围内；服务端语义在
+// full/grpc/reflection.rs 手工实现（单请求帧 -> 单响应消息，unary 形态
+// 承载），v1alpha / v1 两个服务名共用本组消息。
+syntax = "proto3";
+
+package grpc.reflection.v1alpha;
+
+// 扩展号查询请求（containing_type 为定义扩展的消息全名）
+message ExtensionRequest {
+  string containing_type = 1;
+  int32 extension_number = 2;
+}
+
+message ServerReflectionRequest {
+  string host = 1;
+  oneof message_request {
+    // 按文件名查询描述符
+    string file_by_filename = 3;
+    // 按符号全名（message/enum/service）查询所在文件描述符
+    string file_containing_symbol = 4;
+    // 查询某消息某字段号的扩展描述符
+    ExtensionRequest file_containing_extension = 5;
+    // 查询某类型全部扩展号
+    string all_extension_numbers_of_type = 6;
+    // 列出服务器全部服务（host 语义同上，值为空串）
+    string list_services = 7;
+  }
+}
+
+message FileDescriptorResponse {
+  // 目标文件 + 全部传递依赖文件的 FileDescriptorProto 字节（依赖序）
+  repeated bytes file_descriptor_proto = 1;
+}
+
+message ExtensionNumberResponse {
+  string base_type_name = 1;
+  repeated int32 extension_number = 2;
+}
+
+message ListServiceResponse {
+  repeated ServiceResponse service = 1;
+}
+
+message ServiceResponse {
+  string name = 1;
+}
+
+message ErrorResponse {
+  int32 error_code = 1;
+  string error_message = 2;
+}
+
+message ServerReflectionResponse {
+  string valid_host = 1;
+  ServerReflectionRequest original_request_info = 2;
+  oneof message_response {
+    FileDescriptorResponse file_descriptor_response = 4;
+    ExtensionNumberResponse all_extension_numbers_response = 5;
+    ListServiceResponse list_services_response = 6;
+    ErrorResponse error_response = 7;
+  }
+}

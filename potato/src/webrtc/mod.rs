@@ -10,6 +10,7 @@ pub mod room;
 pub mod server;
 pub mod signaling;
 pub mod signaling_handler;
+pub mod whip_whep;
 
 pub use client::*;
 pub use datachannel::*;
@@ -19,6 +20,7 @@ pub use room::*;
 pub use server::*;
 pub use signaling::*;
 pub use signaling_handler::*;
+pub use whip_whep::*;
 
 use crate::PipeContext;
 use std::sync::Arc;
@@ -76,7 +78,6 @@ impl<'a> WebRTCBuilder<'a> {
 
     /// 完成配置并注册到PipeContext
     pub fn finish(self) {
-        // 将WebRTC配置添加到PipeContext
         let sfu = Arc::new(crate::webrtc::WebRTCSFU::new(self.config));
         let handler = Arc::new(crate::webrtc::WebRtcSignalingHandler::new(sfu));
         self.ctx.add_webrtc(handler);

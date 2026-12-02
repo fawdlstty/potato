@@ -20,11 +20,10 @@ pub struct H2SessionImpl {
 }
 
 impl H2SessionImpl {
-    /// TLS + ALPN h2 会话（既有语义，get!/post! 等 h2 客户端入口使用）
+    /// TLS + ALPN h2 会话（get!/post! 等 h2 客户端入口使用）
     pub async fn new(host: String, port: u16) -> anyhow::Result<Self> {
         let tls_stream = super::connect_host_tls(&host, port, &[b"h2"]).await?;
 
-        // 执行 HTTP/2 握手
         let (sender, connection) = h2::client::handshake(tls_stream).await?;
 
         // 启动连接驱动任务
@@ -124,7 +123,6 @@ impl H2Session {
             .as_mut()
             .ok_or_else(|| anyhow!("session implementation not initialized"))?;
 
-        // 构建 HTTP/2 请求
         let uri_str = format!("https://{}{}", sess_impl.unique_host.0, req.url_path);
         let uri: http::Uri = if !req.url_query.is_empty() {
             format!("{uri_str}{}", req.query_string()).parse()?
@@ -136,7 +134,6 @@ impl H2Session {
 
         let mut builder = http::Request::builder().method(method_str).uri(uri);
 
-        // 添加请求头
         for (key, value) in req.headers.iter() {
             if let (Ok(name), Ok(val)) = (
                 http::header::HeaderName::from_str(key.to_str()),
@@ -149,10 +146,8 @@ impl H2Session {
         let has_body = !req.body.is_empty();
         let request = builder.body(())?;
 
-        // 发送请求
         let (response_future, stream) = sess_impl.sender.send_request(request, !has_body)?;
 
-        // 如果有请求体，发送数据
         if has_body {
             let mut send_stream = stream;
             send_stream
@@ -160,7 +155,6 @@ impl H2Session {
                 .map_err(|e| anyhow!("Failed to send request body: {e}"))?;
         }
 
-        // 等待响应
         let response = response_future.await?;
         let status = response.status().as_u16();
         let response_headers: Vec<(String, String)> = response
@@ -173,7 +167,6 @@ impl H2Session {
             })
             .collect();
 
-        // 检查是否是 SSE 响应
         let is_sse = response_headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
@@ -181,7 +174,6 @@ impl H2Session {
             .unwrap_or(false);
 
         if is_sse {
-            // 处理 SSE 流式响应
             let (tx, rx) = mpsc::channel(64);
             let mut body = response.into_body();
 
@@ -204,7 +196,6 @@ impl H2Session {
                 HttpResponseBody::Stream(rx),
             ))
         } else {
-            // 处理普通响应
             let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
             let mut body = response.into_body();
             let mut body_data = Vec::new();

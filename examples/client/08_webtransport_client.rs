@@ -4,7 +4,7 @@
 //!
 //! 运行方式:
 //! ```bash
-//! cargo run --features http3 --example 33_webtransport_client
+//! cargo run --features http3 --example 08_webtransport_client
 //! ```
 
 #[tokio::main]
@@ -14,19 +14,15 @@ async fn main() -> anyhow::Result<()> {
 
     println!("WebTransport 连接已建立");
 
-    // 发送数据报
     println!("发送数据报...");
     wt.send_datagram(b"Hello from client!").await?;
 
-    // 打开双向流
     println!("打开双向流...");
     let mut stream = wt.open_bi().await?;
 
-    // 发送数据
     stream.send(b"Hello via stream!").await?;
     println!("已发送流数据");
 
-    // 接收响应
     match stream.recv().await {
         Ok(Some(data)) => {
             println!("收到响应: {:?}", String::from_utf8_lossy(&data));

@@ -1,6 +1,5 @@
 use potato::{http_get, HttpRequest, HttpResponse, HttpServer};
 
-// 使用宏标注预处理函数
 #[potato::preprocess]
 async fn global_preprocess(req: &mut HttpRequest) -> anyhow::Result<Option<HttpResponse>> {
     println!("[Preprocess] Request: {} {}", req.method, req.url_path);
@@ -9,7 +8,6 @@ async fn global_preprocess(req: &mut HttpRequest) -> anyhow::Result<Option<HttpR
     Ok(None)
 }
 
-// 使用宏标注后处理函数
 #[potato::postprocess]
 async fn global_postprocess(_req: &mut HttpRequest, res: &mut HttpResponse) -> anyhow::Result<()> {
     println!(
@@ -42,7 +40,6 @@ async fn main() {
         // 注册全局后处理函数（必须是 #[potato::postprocess] 标注的函数）
         ctx.use_postprocess(global_postprocess);
 
-        // 其他路由配置
         ctx.use_handlers();
     });
 

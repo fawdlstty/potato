@@ -1,7 +1,6 @@
 // grpc_demo server：serve_http2_without_encrypt + 同端口普通路由共存。
 // gRPC / gRPC-Web 服务端示例（potato-build 生成 + #[potato::grpc] 注册），
-// 配套 protos/greeter.proto 与 build.rs（examples/server/35/36 文档示例已
-// 并入本工程，此处为唯一维护副本）。
+// 配套 protos/greeter.proto 与 build.rs，此处为唯一维护副本。
 //
 // 生成契约（potato-build 打散规则）：
 // - 请求消息顶层字段逐个打散为方法参数（一层不递归）；Empty/零字段消息 -> 无参；

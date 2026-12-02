@@ -3,7 +3,7 @@
 //! [`GrpcChannel`] 管理到目标的 h2 连接（断线重连一次）与默认 metadata；
 //! 生成的 `XxxClient` 把打散参数重组进消息 struct、帧封装后经本通道
 //! 收发，trailers 里的 `grpc-status` 判定成败。unary 与 server-streaming
-//! 两形态；client-streaming/bidi 第三期。
+//! 两形态；client-streaming/bidi 尚未实现。
 
 use super::compress::gzip_decompress;
 use super::status::{status_from_http_code, Result, Status};

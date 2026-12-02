@@ -24,7 +24,7 @@ pub struct Lexer {
     line: usize,
 }
 
-/// 溢出/格式错误统一为 Err(usize 行号)。
+/// 溢出/格式错误统一为 Err(带行号前缀的消息)。
 pub type LexResult<T> = Result<T, String>;
 
 impl Lexer {

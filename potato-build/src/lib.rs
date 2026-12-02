@@ -17,6 +17,7 @@
 
 mod ast;
 mod codegen;
+mod descriptor;
 mod lexer;
 mod parser;
 mod resolve;
@@ -140,9 +141,19 @@ impl Builder {
             parsed.insert(name.clone(), file);
         }
 
-        let files: Vec<ast::File> = parsed.into_values().collect();
+        let named_files: Vec<(String, ast::File)> = parsed.into_iter().collect();
+        // 描述符产出需要「文件名 + AST 结构」与「resolve 后字段类型」两份
+        // 信息：AST 克隆一份供描述符遍历，本体交给 resolve（文件都很小）
+        let desc_src: Vec<(String, ast::File)> = named_files
+            .iter()
+            .map(|(n, f)| (n.clone(), f.clone()))
+            .collect();
+        let files: Vec<ast::File> = named_files.into_iter().map(|(_, f)| f).collect();
         let model = resolve::resolve(files).map_err(BuildError)?;
-        Ok(codegen::generate(&model))
+        let mut code = codegen::generate(&model);
+        let descriptors = descriptor::build(&desc_src, &model)?;
+        code.push_str(&descriptor::emit_statics(&descriptors));
+        Ok(code)
     }
 }
 

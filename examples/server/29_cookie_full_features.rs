@@ -1,6 +1,5 @@
 /// SessionCache 完整Cookie功能示例
 /// 展示如何使用CookieBuilder配置完整的cookie属性
-/// （含原 28_session_cache_cookie 示例的基础读写与 Session 数据组合用法）
 
 use potato::{HttpResponse, HttpServer, SessionCache, CookieBuilder};
 use chrono::Utc;
@@ -22,7 +21,7 @@ async fn cookie_simple(cache: &mut SessionCache) -> HttpResponse {
     }))
 }
 
-// SessionCache数据与Cookie组合使用示例（原 28_session_cache_cookie 示例）
+// SessionCache数据与Cookie组合使用示例
 #[potato::http_get("/cookie/combined")]
 async fn cookie_combined(cache: &mut SessionCache) -> HttpResponse {
     // 使用SessionCache存储会话数据

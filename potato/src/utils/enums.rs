@@ -10,10 +10,10 @@ pub enum HttpConnection {
 impl HttpConnection {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(val: &str) -> Option<Self> {
-        // 单 token 快路径（d1/d8 热路径常态）：无逗号时免 split 迭代器与
-        // 多段扫描，逐个 len 优先的 eq_ignore_ascii_case 直判。语义与下方
-        // 多 token 循环完全一致：单 token 下 Upgrade/Close/Keep-Alive 的
-        // 优先级规则退化为逐个判别，结果相同；全空白 token 同样返回 None。
+        // 单 token 快路径：无逗号时免 split 迭代器与多段扫描，逐个
+        // len 优先的 eq_ignore_ascii_case 直判。语义与下方多 token 循环
+        // 完全一致：单 token 下 Upgrade/Close/Keep-Alive 的优先级规则
+        // 退化为逐个判别，结果相同；全空白 token 同样返回 None。
         if !val.contains(',') {
             let token = val.trim();
             return if token.eq_ignore_ascii_case("Upgrade") {

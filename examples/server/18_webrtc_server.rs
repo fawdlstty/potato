@@ -4,7 +4,7 @@
 //!
 //! 运行方式:
 //! ```bash
-//! cargo run --features webrtc --example 28_webrtc_server
+//! cargo run --features webrtc --example 18_webrtc_server
 //! ```
 
 #[tokio::main]

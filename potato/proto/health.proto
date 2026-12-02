@@ -1,0 +1,25 @@
+// gRPC 标准健康检查协议（grpc.health.v1，规范见
+// grpc/grpc/blob/master/doc/health-checking.md）。由 potato 内置实现并
+// 随 grpc feature 自动注册，业务方经 potato::grpc::health::* 设置状态。
+syntax = "proto3";
+
+package grpc.health.v1;
+
+message HealthCheckRequest {
+  string service = 1;
+}
+
+message HealthCheckResponse {
+  enum ServingStatus {
+    UNKNOWN = 0;
+    SERVING = 1;
+    NOT_SERVING = 2;
+    SERVICE_UNKNOWN = 3;
+  }
+  ServingStatus status = 1;
+}
+
+service Health {
+  rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+  rpc Watch(HealthCheckRequest) returns (stream HealthCheckResponse);
+}

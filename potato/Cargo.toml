@@ -1,6 +1,6 @@
 [package]
 name = "potato"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -30,7 +30,7 @@ http = { version = "1.5.0", optional = true }
 httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
 jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"], optional = true }
-potato-macro = { version = "0.5.0", path = "../potato-macro" }
+potato-macro = { version = "0.5.1", path = "../potato-macro" }
 linkme = { version = "0.3.37" }
 rand = { version = "0.10.2", optional = true }
 rustc-hash = { version = "2.1.1", optional = true }
@@ -70,6 +70,9 @@ x509-parser = { version = "0.18.1", optional = true }
 webrtc = { version = "0.20.3", optional = true }
 rtc = { version = "0.20.3", optional = true }
 uuid = { version = "1.26.0", features = ["v4"], optional = true }
+# http signatures（版本与 jsonwebtoken rust_crypto 传递依赖严格对齐，不引入新依赖树）
+ed25519-dalek = { version = "2.2.0", optional = true, default-features = false, features = ["fast", "std", "zeroize"] }
+p256 = { version = "0.13.2", optional = true, default-features = false, features = ["ecdsa", "std"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 # jemalloc
@@ -98,11 +101,18 @@ windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock", "Win32
 
 [build-dependencies]
 # grpc feature 下编译期解析 proto/conformance*.proto 生成字段往返测试代码
-potato-build = { version = "0.5.0", path = "../potato-build" }
+potato-build = { version = "0.5.1", path = "../potato-build" }
 
 [dev-dependencies]
 rcgen = "0.14.5"
 time = "0.3.55"
+# CONNECT-UDP 端到端回环测试用（版本与 [dependencies] 同源，不引入新依赖树）
+h3 = { version = "0.0.8" }
+h3-quinn = { version = "0.0.10" }
+http = { version = "1.5.0" }
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+bytes = { version = "1.12.1" }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
 
 [features]
 default = ["std", "websocket", "openapi", "tls"]
@@ -145,6 +155,14 @@ http2 = ["std", "tls", "dep:h2", "dep:bytes"]
 grpc = ["std", "http2"]
 http3 = ["std", "tls", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:bytes", "dep:rcgen"]
 webtransport = ["http3"]
+# RFC 9298 MASQUE CONNECT-UDP：h3 扩展 CONNECT + HTTP 数据报（RFC 9297）
+masque = ["http3"]
+metrics = ["std"]
+mcp = ["std"]
+a2a = ["std"]
+mercure = ["std"]
+tus = ["std"]
+signatures = ["std", "dep:ed25519-dalek", "dep:p256"]
 jemalloc = ["std", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys", "dep:tikv-jemallocator"]
 openapi = ["std"]
 ssh = ["std", "dep:russh"]
@@ -152,4 +170,23 @@ tls = ["std", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:webpki-roots"]
 webdav = ["std", "dep:bytes", "dep:dav-server", "dep:futures-util", "dep:webpki-roots"]
 acme = ["std", "tls", "dep:instant-acme", "dep:x509-parser"]
 webrtc = ["std", "dep:webrtc", "dep:rtc", "dep:uuid", "dep:bytes", "tls"]
-full = ["std", "websocket", "openapi", "ssh", "tls", "http2", "grpc", "http3", "webdav", "acme", "webrtc"]
+full = [
+    "std",
+    "websocket",
+    "openapi",
+    "ssh",
+    "tls",
+    "http2",
+    "grpc",
+    "http3",
+    "masque",
+    "webdav",
+    "acme",
+    "webrtc",
+    "metrics",
+    "mcp",
+    "a2a",
+    "mercure",
+    "tus",
+    "signatures",
+]

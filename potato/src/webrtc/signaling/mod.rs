@@ -25,10 +25,10 @@ pub enum SignalingMethod {
 
 /// 信令消息结构(JSON-RPC 2.0格式)
 ///
-/// 反序列化时按 `method` 显式分发解析 `params`：此前 params 用
-/// `#[serde(untagged)]` 按声明序试解，首个变体只要求 room_id 字段
-/// （未知字段被忽略），导致 join_room/ice_candidate 等消息全部被解析
-/// 成首个变体、信令各分支永不可达。
+/// 反序列化时按 `method` 显式分发解析 `params`。禁止改回
+/// `#[serde(untagged)]` 按声明序试解：首个变体只要求 room_id 字段
+/// （未知字段被忽略）会遮蔽其余变体，join_room/ice_candidate 等
+/// 消息全部解析成首变体、信令各分支永不可达。
 #[derive(Serialize, Debug, Clone)]
 pub struct SignalingMessage {
     pub jsonrpc: String,
@@ -44,8 +44,8 @@ pub struct SignalingMessage {
 ///
 /// `untagged` 仅为序列化形态服务：线上 `params` 必须是裸参数对象
 /// （而非 `{"JoinRoom":{...}}` 外部标签形态）。**禁止直接对本枚举做
-/// 反序列化**——untagged 按声明序试解会复活变体遮蔽问题，解析必须
-/// 经 `SignalingMessage` 的手动 `Deserialize` 按 `method` 分发。
+/// 反序列化**——untagged 按声明序试解会令首变体遮蔽其余变体，解析
+/// 必须经 `SignalingMessage` 的手动 `Deserialize` 按 `method` 分发。
 #[derive(Serialize, Debug, Clone)]
 #[serde(untagged)]
 pub enum SignalingParams {
@@ -113,7 +113,7 @@ pub struct SubscribeParams {
     pub room_id: String,
     pub publisher_id: String,
     pub subscriber_id: String,
-    pub sdp: Option<String>, // 添加SDP字段，用于携带Offer
+    pub sdp: Option<String>, // 携带订阅 Offer 的 SDP
     #[serde(rename = "type")]
     pub sdp_type: Option<String>, // "offer" 或 "answer"
 }

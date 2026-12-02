@@ -29,7 +29,7 @@ pub async fn serve_http2_impl(
         Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
     )?;
 
-    // 每核 current-thread 拓扑（实验，方案A 延伸）：TLS 握手与 h2 连接
+    // 每核 current-thread 拓扑（实验）：TLS 握手与 h2 连接
     // 处理均落在 worker 本地 runtime（accept 不被握手阻塞）。平台不支持
     // SO_REUSEPORT 时静默回退共享监听拓扑。
     if super::HttpServer::per_core_enabled() && super::HttpServer::reuseport_supported() {
@@ -143,7 +143,11 @@ fn h2_server_builder() -> h2_server::Builder {
     h2_builder
         .max_concurrent_streams(128)
         .max_header_list_size(16 * 1024)
-        .max_frame_size(16 * 1024);
+        .max_frame_size(16 * 1024)
+        // RFC 8441：发布 SETTINGS_ENABLE_CONNECT_PROTOCOL 放行扩展 CONNECT
+        //（:protocol 伪头）承载 WebSocket；未开启时 h2 库会对带 :protocol
+        // 的请求直接 RST（PROTOCOL_ERROR）
+        .enable_connect_protocol();
     h2_builder
 }
 
@@ -196,7 +200,6 @@ async fn handle_http2_connection(
         .unwrap_or(false);
 
     if !negotiated_h2 {
-        // HTTP/1.1连接，使用spawn_http1_connection处理
         use crate::utils::tcp_stream::HttpStream;
         super::HttpServer::spawn_http1_connection(
             pipe_ctx,
@@ -234,6 +237,51 @@ async fn handle_h2_request(
     pipe_ctx: Arc<PipeContext>,
     client_addr: SocketAddr,
 ) -> anyhow::Result<()> {
+    // RFC 8441 分支：扩展 CONNECT（:protocol 伪头）在普通管线之前拦截。
+    // h2 库仅在服务端开启 enable_connect_protocol 时放行该形态，并把
+    // :protocol 值放进请求 extensions（::h2::ext::Protocol）
+    if req_head.method() == http::Method::CONNECT {
+        let protocol = req_head
+            .extensions()
+            .get::<h2::ext::Protocol>()
+            .map(|p| p.as_str().to_lowercase());
+        match protocol.as_deref() {
+            Some("websocket") => {
+                return handle_websocket_over_h2(req_head, respond).await;
+            }
+            // RFC 9298 CONNECT-UDP / RFC 9486 CONNECT-IP（capsule 承载，
+            // masque feature）：注册表分发，未注册路径按代理未授权回 404
+            #[cfg(feature = "masque")]
+            Some("connect-udp") => {
+                return super::masque::handle_connect_udp_over_h2(
+                    req_head,
+                    respond,
+                    &pipe_ctx,
+                    client_addr,
+                )
+                .await;
+            }
+            #[cfg(feature = "masque")]
+            Some("connect-ip") => {
+                return super::masque::handle_connect_ip_over_h2(
+                    req_head,
+                    respond,
+                    &pipe_ctx,
+                    client_addr,
+                )
+                .await;
+            }
+            // 未识别的扩展 CONNECT 协议（websocket over h3 等，RFC 9220
+            // 系列）：不认识即 RST，留出后续协议分支位
+            Some(_) => {
+                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                return Ok(());
+            }
+            // 无 :protocol 的普通 CONNECT：照旧走普通管线（与既有行为一致）
+            None => {}
+        }
+    }
+
     let mut req = match super::build_h2_like_request(
         super::h2_method_to_http_method(req_head.method())?,
         req_head.uri(),
@@ -254,14 +302,17 @@ async fn handle_h2_request(
     };
 
     // gRPC 拦截点（serve_http2 TLS 与 serve_http2_without_encrypt 共用，唯一一处）：
-    // content-type 是 grpc 家族且方法为 POST 时尝试 gRPC 分发；路径
-    // 不在注册表内 → Fallback，原样回落普通 HTTP 管线（共存硬保证）。
+    // content-type 是 grpc 家族或 Connect 家族且方法为 POST 时尝试分发；
+    // 路径不在注册表内 → Fallback，原样回落普通 HTTP 管线（共存硬保证）。
     #[cfg(feature = "grpc")]
     let (mut req_head, mut respond) = {
         let take_over = req.method == HttpMethod::POST
             && req
                 .get_header("content-type")
-                .map(crate::grpc::is_grpc_content_type)
+                .map(|ct| {
+                    crate::grpc::is_grpc_content_type(ct)
+                        || crate::grpc::connect::is_connect_content_type(ct)
+                })
                 .unwrap_or(false);
         if take_over {
             match crate::grpc::try_handle_h2(req_head, respond, &mut req, Arc::clone(&pipe_ctx), client_addr).await? {
@@ -387,5 +438,93 @@ async fn handle_h2_request(
         }
     }
 
+    Ok(())
+}
+
+/// RFC 8441 WebSocket over HTTP/2 单流处理：校验 RFC 6455 握手头（扩展
+/// CONNECT 本身不带 Upgrade/Connection 头，只看 version/key），以 200 +
+/// Sec-WebSocket-Accept 应答（RFC 8441 语义：响应头不带 Upgrade/
+/// Connection）后把 h2 流包装进与 h1 升级路径同一类型的 WebSocket 会话，
+/// permessage-deflate 全局开关语义自动继承。
+async fn handle_websocket_over_h2(
+    req_head: http::Request<h2::RecvStream>,
+    mut respond: h2_server::SendResponse<bytes::Bytes>,
+) -> anyhow::Result<()> {
+    use crate::global_config::ServerConfig;
+
+    let headers = req_head.headers();
+    let get_str = |name: &str| -> Option<&str> { headers.get(name).and_then(|v| v.to_str().ok()) };
+    // RFC 6455 §4.2.1 同款校验（与 full::is_websocket 语义一致）：version
+    // 必须为 13，key 必须为 24 字符 base64 字符集
+    let version_ok = get_str("sec-websocket-version") == Some("13");
+    let key_ok = get_str("sec-websocket-key")
+        .map(|val| {
+            val.len() == 24
+                && val
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        })
+        .unwrap_or(false);
+    if !version_ok || !key_ok {
+        let response = http::Response::builder()
+            .status(400)
+            .body(())
+            .map_err(|e| anyhow::anyhow!("Failed to build response: {e}"))?;
+        let _ = respond.send_response(response, true);
+        return Ok(());
+    }
+    let ws_key = get_str("sec-websocket-key").unwrap_or("").to_string();
+    // RFC 7692 协商：全局开关开启且请求携带 permessage-deflate offer 才
+    // 接受（与 h1 upgrade_websocket 同款语义，响应参数也一致）
+    let deflate = ServerConfig::get_ws_permessage_deflate()
+        && get_str("sec-websocket-extensions")
+            .map(crate::full::accepts_permessage_deflate)
+            .unwrap_or(false);
+    // Sec-WebSocket-Accept 计算复用 h1 握手助手：from_websocket 构造的
+    // 101 响应内含按 RFC 6455 算好的 accept 值，此处仅取用
+    let ws_accept = crate::HttpResponse::from_websocket(&ws_key)
+        .get_header("Sec-WebSocket-Accept")
+        .unwrap_or("")
+        .to_string();
+
+    let mut builder = http::Response::builder().status(200);
+    builder = builder.header("sec-websocket-accept", ws_accept);
+    if deflate {
+        builder = builder.header(
+            "sec-websocket-extensions",
+            "permessage-deflate; server_no_context_takeover",
+        );
+    }
+    let response = builder
+        .body(())
+        .map_err(|e| anyhow::anyhow!("Failed to build response: {e}"))?;
+    // 不带 END_STREAM：流保持打开进入双向帧传输
+    let send_stream = respond
+        .send_response(response, false)
+        .map_err(|e| anyhow::anyhow!("Failed to send handshake response: {e}"))?;
+
+    let stream = Arc::new(tokio::sync::Mutex::new(
+        crate::utils::tcp_stream::HttpStream::from_h2_stream(req_head.into_body(), send_stream),
+    ));
+    let mut ws = crate::Websocket::from_negotiated_stream(stream, deflate);
+    // 会话循环：h2 扩展 CONNECT 无路由分发（h1 的 webrtc 等处理器按
+    // GET + 路径分发，不认扩展 CONNECT），默认按回显语义驱动帧层；上层
+    // 需要自定义语义时在此挂接分发。close 帧或链路断开即结束。
+    loop {
+        match ws.recv().await {
+            Ok(crate::WsFrame::Text(text)) => {
+                if ws.send_text(&text).await.is_err() {
+                    break;
+                }
+            }
+            Ok(crate::WsFrame::Binary(bin)) => {
+                if ws.send_binary(bin).await.is_err() {
+                    break;
+                }
+            }
+            // close 帧或链路断开：会话结束
+            Err(_) => break,
+        }
+    }
     Ok(())
 }

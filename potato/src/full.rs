@@ -63,6 +63,8 @@ use std::time::UNIX_EPOCH;
 use std::{collections::HashMap, collections::HashSet, future::Future, pin::Pin};
 use strum::Display;
 use thread_local::ThreadLocal;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::Mutex;
 use utils::bytes::CompressExt;
@@ -149,7 +151,7 @@ impl std::fmt::Display for SessionCacheError {
 impl std::error::Error for SessionCacheError {}
 
 // SessionCache 的内部管理器(私有)
-// 注意：JWT 密钥现在统一使用 global_config 中的 SERVER_JWT_SECRET
+// JWT 密钥统一使用 global_config 中的 SERVER_JWT_SECRET
 static SESSION_CACHE_MANAGER: std::sync::LazyLock<DashMap<[u8; 32], (SessionCache, Instant)>> =
     std::sync::LazyLock::new(DashMap::new);
 
@@ -247,7 +249,6 @@ impl CookieBuilder {
         }
 
         if let Some(expires) = self.expires {
-            // 将Unix时间戳转换为HTTP日期格式
             let datetime = chrono::DateTime::<chrono::Utc>::from_timestamp(expires, 0);
             if let Some(dt) = datetime {
                 parts.push(format!(
@@ -376,10 +377,8 @@ impl SessionCache {
         if let Ok(cookies) = self.response_cookies.read() {
             for cookie in cookies.iter() {
                 let cookie_str = if cookie.is_delete_cookie() {
-                    // 移除cookie
                     cookie.to_delete_cookie_string()
                 } else {
-                    // 设置cookie
                     cookie.to_set_cookie_string()
                 };
                 response.append_header(Cow::Borrowed("Set-Cookie"), Cow::Owned(cookie_str));
@@ -563,13 +562,10 @@ impl SessionCache {
             .entry(token_key)
             .or_insert_with(|| (SessionCache::new(), expires_at));
 
-        // 检查是否过期，如果过期则重新创建
         if entry.value().1 < now {
-            // 已过期,重新创建
             *entry.value_mut() = (SessionCache::new(), expires_at);
         }
 
-        // 返回session的克隆
         Ok(entry.value().0.clone())
     }
 
@@ -806,8 +802,8 @@ macro_rules! push_response_headers {
 }
 
 /// URI 合法字符表：条目为 0 表示非法，否则为字节自身。
-/// 移植自 http-1.5.0 `uri::URI_CHARS`（判定语义一致；>127 全非法，
-/// 保证合法条目段必为合法单字节 UTF-8）。
+/// 判定语义与 http crate 的 `uri::URI_CHARS` 一致；>127 全非法，
+/// 保证合法条目段必为合法单字节 UTF-8。
 #[rustfmt::skip]
 const URI_CHARS: [u8; 256] = [
     //  0      1      2      3      4      5      6      7      8      9
@@ -841,9 +837,8 @@ const URI_CHARS: [u8; 256] = [
 
 /// Host 头 authority 语法校验（仅 accept/reject 判定）。
 /// 与 `http::uri::Authority::from_str(..).is_ok()` 判定逐分支等价：
-/// http 的 `TryFrom<&[u8]>` 校验通过后会 `Bytes::copy_from_slice` 拷贝一份
-/// （depth=1 每请求一次堆分配 + 拷贝 + 释放），校验-only 场景纯浪费，
-/// 故移植 `validate_authority_bytes` + `create_authority` 的截断拒绝规则：
+/// http 的 `TryFrom<&[u8]>` 校验通过后还会 `Bytes::copy_from_slice` 拷贝
+/// 一份，校验-only 场景纯属浪费，故按同款截断拒绝规则本地零分配实现：
 /// 首个 `/`、`?`、`#` 处截断后要求恰好消费全部输入。
 fn validate_authority_str(s: &str) -> bool {
     let s = s.as_bytes();
@@ -929,9 +924,9 @@ fn validate_authority_str(s: &str) -> bool {
 }
 
 /// TE 头分词迭代器：逗号拆分 + trim + 滤空（免中间 Vec/String 分配；
-/// 大小写判定由调用方 `eq_ignore_ascii_case` 完成，与旧「先小写再全等」
-/// 语义一致）。请求侧 `has_chunked_transfer_encoding`、响应侧
-/// `transfer_encoding_has_chunked` 与请求序列化 `as_bytes` 三处共用。
+/// 大小写判定由调用方 `eq_ignore_ascii_case` 完成）。请求侧
+/// `has_chunked_transfer_encoding`、响应侧 `transfer_encoding_has_chunked`
+/// 与请求序列化 `as_bytes` 三处共用。
 fn transfer_encoding_tokens(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',')
         .map(|part| part.trim())
@@ -949,6 +944,37 @@ impl std::fmt::Display for HttpDateParseError {
 }
 
 impl std::error::Error for HttpDateParseError {}
+
+/// 大小写不敏感剥离 `Authorization` 头的 scheme 前缀（如 `basic`/`bearer`，
+/// RFC 7235 scheme 大小写不敏感），返回去前导空白后的凭据子串；scheme 与
+/// 凭据间以空白分隔，缺失空白即认证信息残缺，返回 None。
+fn strip_ascii_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
+    let (head, rest) = value.split_once([' ', '\t'])?;
+    head.eq_ignore_ascii_case(scheme).then(|| rest.trim_start())
+}
+
+/// CONNECT 隧道泵（单向搬运）：读半 → 写半逐块转发，读侧 EOF 时对本
+/// 泵的写半执行 shutdown（半关闭语义向对端传播），写侧错误即静默结束。
+/// 读写半部所有权分向（[`HttpStream::into_tunnel_halves`] /
+/// `TcpStream::into_split`），任一方向挂读不影响另一方向——锁内挂读的
+/// 双向互饿死锁在所有权模型下结构性不存在。
+async fn tunnel_pump<R, W>(mut r: R, mut w: W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
+            return Ok(());
+        }
+        if w.write_all(&buf[..n]).await.is_err() {
+            return Ok(());
+        }
+    }
+}
 
 /// Parse HTTP date format to Unix timestamp
 /// Supports RFC 7231 standard HTTP date formats:
@@ -1157,6 +1183,10 @@ pub struct Websocket {
     /// true when this endpoint dialled out (client role), false for upgraded
     /// server-side connections. Drives RFC 6455 masking direction checks.
     is_client: bool,
+    /// RFC 7692 permessage-deflate 已协商启用（握手时确定，连接生命周期内
+    /// 不变）：发送侧对数据消息整消息 raw deflate 压缩并置 RSV1；接收侧对
+    /// 首数据帧 RSV1 置位的消息在完成点整消息解压。控制帧不参与压缩。
+    deflate: bool,
 }
 
 impl Websocket {
@@ -1173,6 +1203,15 @@ impl Websocket {
         let random_bytes: [u8; 16] = rand::random();
         let key = base64::engine::general_purpose::STANDARD.encode(random_bytes);
         req.apply_header(Headers::Sec_WebSocket_Key(key));
+        // RFC 7692：开关开启时随握手携带 permessage-deflate offer；是否启
+        // 用以响应头确认（服务端可拒绝扩展，拒绝则按普通 WS 连接走）。
+        let want_deflate = ServerConfig::get_ws_permessage_deflate();
+        if want_deflate {
+            req.apply_header(Headers::Custom((
+                "Sec-WebSocket-Extensions".to_string(),
+                "permessage-deflate".to_string(),
+            )));
+        }
         let res = sess.do_request(req).await?;
         if res.http_code != 101 {
             let body_str = match &res.body {
@@ -1181,6 +1220,11 @@ impl Websocket {
             };
             Err(anyhow!("Server return code[{}]: {body_str}", res.http_code))?;
         }
+        let deflate = want_deflate
+            && res
+                .get_header("Sec-WebSocket-Extensions")
+                .map(accepts_permessage_deflate)
+                .unwrap_or(false);
         let stream = sess
             .sess_impl
             .ok_or_else(|| anyhow!("session impl is null"))?
@@ -1190,7 +1234,22 @@ impl Websocket {
             stream,
             rbuf: Vec::new(),
             is_client: true,
+            deflate,
         })
+    }
+
+    /// 从既有流直接构造服务端 WS 会话（RFC 8441 WebSocket over HTTP/2）：
+    /// 200 + Sec-WebSocket-Accept 握手响应已由 h2 请求循环写出，这里只
+    /// 接管帧层；deflate 协商结果由调用方按 h1 升级路径同款语义（全局
+    /// 开关 + 客户端 offer）传入。
+    #[cfg(feature = "http2")]
+    pub(crate) fn from_negotiated_stream(stream: Arc<Mutex<HttpStream>>, deflate: bool) -> Self {
+        Self {
+            stream,
+            rbuf: Vec::new(),
+            is_client: false,
+            deflate,
+        }
     }
 
     /// 从内部读缓冲取 n 字节（不足时从底层流补读）。帧字节一律先落入
@@ -1227,7 +1286,10 @@ impl Websocket {
         Ok(())
     }
 
-    async fn recv_impl(&mut self) -> anyhow::Result<WsFrameImpl> {
+    /// 取一帧。返回值附带 RSV1 位（RFC 7692 整消息压缩标志）：仅数据帧允
+    /// 许置位，控制帧携带 RSV1 即协议错误（在此处拦截，消息组装点只处理数
+    /// 据帧语义）。
+    async fn recv_impl(&mut self) -> anyhow::Result<(WsFrameImpl, bool)> {
         let mut stream = self.stream.lock().await;
         let buf = {
             let mut buf = [0u8; 2];
@@ -1236,8 +1298,8 @@ impl Websocket {
             );
             buf
         };
-        //let fin = buf[0] & 0b1000_0000 != 0;
         let opcode = buf[0] & 0b0000_1111;
+        let rsv1 = buf[0] & 0b0100_0000 != 0;
         let payload_len = {
             let payload_len = buf[1] & 0b0111_1111;
             match payload_len {
@@ -1285,12 +1347,16 @@ impl Websocket {
             }
         }
         match opcode {
-            0x0 => Ok(WsFrameImpl::PartData(payload)),
-            0x1 => Ok(WsFrameImpl::Text(payload)),
-            0x2 => Ok(WsFrameImpl::Binary(payload)),
-            0x8 => Ok(WsFrameImpl::Close),
-            0x9 => Ok(WsFrameImpl::Ping),
-            0xA => Ok(WsFrameImpl::Pong),
+            0x0 => Ok((WsFrameImpl::PartData(payload), rsv1)),
+            0x1 => Ok((WsFrameImpl::Text(payload), rsv1)),
+            0x2 => Ok((WsFrameImpl::Binary(payload), rsv1)),
+            // 控制帧（Close/Ping/Pong）不得携带压缩标志（RFC 7692 §5）
+            0x8..=0xA if rsv1 => Err(anyhow::Error::msg(
+                "WebSocket protocol error: RSV1 set on control frame",
+            )),
+            0x8 => Ok((WsFrameImpl::Close, false)),
+            0x9 => Ok((WsFrameImpl::Ping, false)),
+            0xA => Ok((WsFrameImpl::Pong, false)),
             _ => Err(anyhow::Error::msg("unsupported opcode")),
         }
     }
@@ -1307,8 +1373,7 @@ impl Websocket {
             // 必须一气呵成——timeout 掐在帧中段会把解析进度连同 future 一
             // 起丢弃，字节虽经 rbuf 保留，下一次调用却会从当前字节位重新
             // 按帧头解析，字节流整体错位（表现为好端端的连接被误判
-            // masking violation / unsupported opcode 而关闭；空闲 ping 越
-            // 短〔如 100ms 写延迟上界形态〕命中概率越高，实测复现）。
+            // masking violation / unsupported opcode 而关闭）。
             // 阶段一（可取消）：等待帧头 ≥2 字节进入 rbuf；取消即续等，
             // 已读字节留 rbuf 不丢。
             let header_ready = {
@@ -1359,7 +1424,21 @@ impl Websocket {
             // 对端既有能力发出帧头即有能力发完帧（TCP 保证或错）；真死链
             // 由下一轮空闲间隙的 ping 失败计数兜底。调用方若在此前 drop 整
             // 个 recv future（连接关闭语义）则无所谓进度。
-            match self.recv_impl().await? {
+            let (frame, rsv1) = self.recv_impl().await?;
+            // RFC 7692 接收语义：未协商扩展却收到 RSV1 = 协议错误；续帧不得
+            // 携带 RSV1（整消息压缩标志只允许出现在消息首帧，解压发生在消息
+            // 完成点——本编解码器 Text/Binary 即消息完成帧）。
+            if rsv1 {
+                if !self.deflate {
+                    anyhow::bail!(
+                        "WebSocket protocol error: RSV1 set but permessage-deflate not negotiated"
+                    );
+                }
+                if matches!(frame, WsFrameImpl::PartData(_)) {
+                    anyhow::bail!("WebSocket protocol error: RSV1 set on continuation frame");
+                }
+            }
+            match frame {
                 WsFrameImpl::Close => return Err(anyhow::Error::msg("close frame")),
                 WsFrameImpl::Ping => self.send_impl(WsFrameImpl::Pong).await?,
                 WsFrameImpl::Pong => {
@@ -1367,6 +1446,11 @@ impl Websocket {
                 }
                 WsFrameImpl::Binary(data) => {
                     tmp.extend(data);
+                    if rsv1 {
+                        // 整消息解压（压缩作用于整消息；输出截断到消息上限）
+                        tmp = ws_inflate_message(&tmp, max_message)?;
+                        return Ok(WsFrame::Binary(tmp));
+                    }
                     if tmp.len() > max_message {
                         anyhow::bail!("WebSocket message too large: exceeds {max_message} bytes");
                     }
@@ -1374,7 +1458,9 @@ impl Websocket {
                 }
                 WsFrameImpl::Text(data) => {
                     tmp.extend(data);
-                    if tmp.len() > max_message {
+                    if rsv1 {
+                        tmp = ws_inflate_message(&tmp, max_message)?;
+                    } else if tmp.len() > max_message {
                         anyhow::bail!("WebSocket message too large: exceeds {max_message} bytes");
                     }
                     let ret_str = String::from_utf8(tmp).unwrap_or("".to_string());
@@ -1391,7 +1477,7 @@ impl Websocket {
     }
 
     async fn send_impl(&mut self, frame: WsFrameImpl) -> anyhow::Result<()> {
-        let (fin, opcode, payload) = match frame {
+        let (fin, opcode, mut payload) = match frame {
             WsFrameImpl::Close => (true, 0x8, vec![]),
             WsFrameImpl::Ping => (true, 0x9, vec![]),
             WsFrameImpl::Pong => (true, 0xA, vec![]),
@@ -1399,12 +1485,21 @@ impl Websocket {
             WsFrameImpl::Text(data) => (true, 0x1, data),
             WsFrameImpl::PartData(data) => (false, 0x0, data),
         };
+        // RFC 7692 发送语义：已协商扩展时数据消息（Text/Binary，即本编解码
+        // 器的完整 fin 消息）整消息 raw deflate 压缩，帧头 RSV1 置位；控制
+        // 帧与续帧不压缩（续帧 RSV1 按协议必须为 0）。每消息新建压缩器不保
+        // 留上下文（server_no_context_takeover 语义）。
+        let mut rsv1 = false;
+        if self.deflate && matches!(opcode, 0x1 | 0x2) {
+            payload = ws_deflate_message(&payload);
+            rsv1 = true;
+        }
         let payload_len = payload.len();
         // RFC 6455 §5.1: client-to-server frames MUST be masked, server-to-
         // client frames MUST NOT be. Mirror the recv direction check.
         let mask_bit = if self.is_client { 0x80 } else { 0x00 };
         let mut buf = vec![];
-        buf.push((fin as u8) << 7 | opcode);
+        buf.push((fin as u8) << 7 | if rsv1 { 0x40 } else { 0 } | opcode);
         if payload_len < 126 {
             buf.push((payload_len as u8) | mask_bit);
         } else if payload_len < 65536 {
@@ -1459,6 +1554,83 @@ impl Websocket {
     }
 }
 
+/// 判定 `Sec-WebSocket-Extensions` 头值是否为接受的 permessage-deflate：
+/// 按头语法以逗号分 offer（多 offer 场景取第一个名字匹配的），offer 内以
+/// 分号分参数，首个参数即扩展名（参数按简化语义一律忽略）。
+pub(crate) fn accepts_permessage_deflate(value: &str) -> bool {
+    value.split(',').any(|offer| {
+        offer
+            .split(';')
+            .next()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("permessage-deflate"))
+    })
+}
+
+/// permessage-deflate 压缩级别（0-9）：固定 4（中低档，CPU 成本与压缩率
+/// 折中；如需调整改此常量即可）。
+const WS_DEFLATE_LEVEL: u32 = 4;
+
+/// 整消息压缩（raw deflate，无 zlib 头）：每消息新建 Compress 并以 Sync
+/// flush 收尾——产出 permessage-deflate 标准尾部 `00 00 FF FF`（空存储块），
+/// 且压缩器不复用，即 server_no_context_takeover（每消息独立上下文）语义。
+/// 与 lite::websocket 的同名助手互为副本（full.rs 在 std 无 websocket 的
+/// feature 组合下也参与编译，不能依赖 lite::websocket）。
+fn ws_deflate_message(input: &[u8]) -> Vec<u8> {
+    use flate2::{Compress, Compression, FlushCompress, Status};
+
+    let mut compressor = Compress::new(Compression::new(WS_DEFLATE_LEVEL), false);
+    // 输出上界按 zlib compressBound 口径（n + n>>12 + n>>14 + n>>25 + 13，
+    // 该式已含 sync flush 尾部与位对齐垫的余量）再放 8 字节余量，一次调用
+    // 必容纳全部输出。fresh compressor + 足量输出下 CompressError 不可能出
+    // 现（zlib deflate 仅在内部状态非法时报错）。
+    let bound = input.len() + (input.len() >> 12) + (input.len() >> 14) + (input.len() >> 25) + 21;
+    let mut out = vec![0u8; bound.max(64)];
+    let status = compressor
+        .compress(input, &mut out, FlushCompress::Sync)
+        .expect("deflate with fresh compressor and compressBound-sized output cannot fail");
+    debug_assert!(matches!(status, Status::Ok | Status::StreamEnd | Status::BufError));
+    out.truncate(compressor.total_out() as usize);
+    out
+}
+
+/// 整消息解压（raw deflate，无 zlib 头）：输入以 sync flush 尾（`00 00 FF FF`
+/// 空存储块）收尾、无 BFINAL 收尾块，解压循环以「输入耗尽且零产出」为自然
+/// 终点。输出截断到 `max_size`（防压缩炸弹），超限即协议错误。
+fn ws_inflate_message(input: &[u8], max_size: usize) -> anyhow::Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let mut decomp = Decompress::new(false);
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+    let mut cursor = 0usize;
+    loop {
+        let before_out = decomp.total_out();
+        let before_in = decomp.total_in();
+        let status = decomp
+            .decompress(&input[cursor..], &mut scratch, FlushDecompress::Sync)
+            .map_err(|e| anyhow::anyhow!("WebSocket deflate decompress failed: {e}"))?;
+        out.extend_from_slice(&scratch[..(decomp.total_out() - before_out) as usize]);
+        cursor += (decomp.total_in() - before_in) as usize;
+        if out.len() > max_size {
+            anyhow::bail!("WebSocket decompressed message too large: exceeds {max_size} bytes");
+        }
+        match status {
+            // 收尾块解出 = 完整 deflate 流终点
+            Status::StreamEnd => break,
+            // BufError = 零进展：输入耗尽即 sync-flush 结尾流的自然终点；
+            // 输入尚有剩余 = 流被截断/损坏，按协议错误报错（防死循环）
+            Status::BufError => {
+                if cursor < input.len() {
+                    anyhow::bail!("WebSocket deflate stream truncated");
+                }
+                break;
+            }
+            Status::Ok => {}
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug)]
 pub enum WsFrame {
     Binary(Vec<u8>),
@@ -1507,16 +1679,16 @@ pub struct HttpRequest {
     pub exts: HashMap<TypeId, Arc<dyn Any + Send + Sync + 'static>>,
     stream: Option<Arc<Mutex<HttpStream>>>,
     /// 解析期特判头缓存（仅 `from_headers_part_with_limits_into` 在解析
-    /// 头表时填充，`clear_for_reuse` / 构造器重置为 None）：d1/d8 热路径
-    /// 的 5 次特判头线性扫描降为 0 次。None = 未缓存（手动构造的请求、
+    /// 头表时填充，`clear_for_reuse` / 构造器重置为 None）：热路径命中
+    /// 即免特判头线性扫描。None = 未缓存（手动构造的请求、
     /// 或解析遇到非精确覆盖的边界值——多段 TE/Expect、CL 溢出等），
-    /// getter 回落头表扫描，语义与原实现一致。值语义与头表同步：
+    /// getter 回落头表扫描。值语义与头表同步：
     /// 头表 insert 为同名覆盖（last-wins），缓存条目在解析循环内同样
     /// 按最后出现的值覆盖；解析后改动头表不在缓存跟踪范围内（框架内
     /// 解析→取值链路无中间改动）。
     cache_accept_encoding: Option<CompressMode>,
     cache_connection: Option<HttpConnection>,
-    /// CL 解析值（缺席=Some(0)）；溢出等无法精确复刻 parse 语义的值记
+    /// CL 解析值（缺席=Some(0)）；溢出等无法精确重现 parse 语义的值记
     /// None 回落（回落路径照常产出原错误）
     cache_content_length: Option<usize>,
     /// TE 单段 "chunked" 判定（缺席=Some(false)）；多段/未认知值记 None
@@ -1892,7 +2064,7 @@ impl HttpRequest {
     }
 
     pub fn get_header_accept_encoding(&self) -> CompressMode {
-        // 解析期缓存命中（d1/d8 热路径）：免头表扫描 + negotiate 开销
+        // 解析期缓存命中：免头表扫描 + negotiate 开销
         if let Some(mode) = self.cache_accept_encoding {
             return mode;
         }
@@ -1986,8 +2158,28 @@ impl HttpRequest {
         self.get_header_key(HeaderItem::Host)
     }
 
+    /// 解析 `Authorization: Basic base64(user:pass)` 请求头，返回
+    /// `(用户名, 密码)`。scheme 大小写不敏感；`user:pass` 以 UTF-8 解码，
+    /// 含非法 base64 或缺失冒号时返回 None（RFC 7617）。
+    pub fn basic_auth_credentials(&self) -> Option<(String, String)> {
+        let value = self.get_header_key(HeaderItem::Authorization)?;
+        let rest = strip_ascii_scheme(value, "basic")?;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(rest).ok()?;
+        let decoded = String::from_utf8(decoded).ok()?;
+        let (user, pass) = decoded.split_once(':')?;
+        Some((user.to_string(), pass.to_string()))
+    }
+
+    /// 解析 `Authorization: Bearer <token>` 请求头，返回 token 部分
+    /// （RFC 6750）。scheme 大小写不敏感；token 为去掉前导空白后的
+    /// 原始子串。
+    pub fn bearer_token(&self) -> Option<&str> {
+        let value = self.get_header_key(HeaderItem::Authorization)?;
+        strip_ascii_scheme(value, "bearer")
+    }
+
     pub fn get_header_connection(&self) -> HttpConnection {
-        // 解析期缓存命中（d1/d8 热路径，is_websocket 亦经此）：免头表扫描
+        // 解析期缓存命中（is_websocket 亦经此）：免头表扫描
         if let Some(conn) = self.cache_connection.clone() {
             return conn;
         }
@@ -2141,14 +2333,29 @@ impl HttpRequest {
             .get_header("Sec-WebSocket-Key")
             .unwrap_or("")
             .to_string();
-        // let ws_ext = req.get_header("Sec-WebSocket-Extensions").unwrap_or("".to_string());
+        // RFC 7692 协商：开关开启且请求携带 permessage-deflate offer 才接受。
+        // 简化语义：响应 `permessage-deflate; server_no_context_takeover`
+        // （服务端每消息独立压缩不保上下文）；offer 的窗口等参数忽略——
+        // 解压用 15-bit 窗口可解任意小窗口压缩流，符合 RFC 7692。解析不
+        // 匹配/开关关闭 → 不带扩展头，按普通 WS 连接走。
+        let deflate = ServerConfig::get_ws_permessage_deflate()
+            && self
+                .get_header("Sec-WebSocket-Extensions")
+                .map(accepts_permessage_deflate)
+                .unwrap_or(false);
         let stream = match self.stream.take() {
             Some(stream) => stream,
             None => Err(anyhow!("connot get stream"))?,
         };
         {
             let mut stream = stream.lock().await;
-            let res = HttpResponse::from_websocket(&ws_key);
+            let mut res = HttpResponse::from_websocket(&ws_key);
+            if deflate {
+                res.headers.insert(
+                    Cow::Borrowed("Sec-WebSocket-Extensions"),
+                    Cow::Borrowed("permessage-deflate; server_no_context_takeover"),
+                );
+            }
             stream
                 .write_all(&res.as_bytes(CompressMode::None, None))
                 .await?;
@@ -2157,7 +2364,56 @@ impl HttpRequest {
             stream,
             rbuf: Vec::new(),
             is_client: false,
+            deflate,
         })
+    }
+
+    /// CONNECT 隧道接管：向客户端写 `200 Connection Established` 并拿走
+    /// 底层连接，返回 owned 流供调用方拆读写半部双向泵字节。仅对 CONNECT
+    /// 请求且连接流仍附着（h1 路径）时可用；h2/h3 请求无附着流，返回
+    /// 错误。接管后连接循环检测到流已被取走即终止，不再向该连接写 HTTP
+    /// 响应。
+    pub async fn upgrade_tunnel(&mut self) -> anyhow::Result<HttpStream> {
+        if self.method != HttpMethod::CONNECT {
+            Err(anyhow!("tunnel upgrade requires a CONNECT request"))?;
+        }
+        let stream = self
+            .stream
+            .take()
+            .ok_or_else(|| anyhow!("no attached stream (CONNECT tunnel is h1 only)"))?;
+        {
+            let mut s = stream.lock().await;
+            s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            s.flush().await?;
+        }
+        // h1 循环以单引用 Arc 附流（501 回落路径用 take 取回），此处
+        // 剥 Arc 与内部互斥体还原 owned 流交调用方拆半部；引用计数异常
+        // 即拒绝接管
+        Ok(
+            Arc::try_unwrap(stream)
+                .map_err(|_| anyhow!("tunnel stream handle is shared"))?
+                .into_inner(),
+        )
+    }
+
+    /// CONNECT 正向代理一键语义：连目标 + 200 响应 + 双向泵字节直到任一
+    /// 方向断开（EOF 经写半 shutdown 半关闭传播，两泵自然收束）。返回即
+    /// 隧道结束。`authority` 即 CONNECT 请求行目标（`req.url_path`，
+    /// `host:port` 形态；省略端口时按 443）。
+    pub async fn connect_tunnel_to(&mut self, authority: &str) -> anyhow::Result<()> {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
+            None => (authority.to_string(), 443),
+        };
+        let target = TcpStream::connect((host.as_str(), port)).await?;
+        let tunnel = self.upgrade_tunnel().await?;
+        let (tunnel_r, tunnel_w) = tunnel.into_tunnel_halves();
+        let (target_r, target_w) = target.into_split();
+        let up = tokio::spawn(tunnel_pump(tunnel_r, target_w));
+        let down = tokio::spawn(tunnel_pump(target_r, tunnel_w));
+        let _ = tokio::join!(up, down);
+        Ok(())
     }
 
     pub async fn get_client_addr(&self) -> anyhow::Result<SocketAddr> {
@@ -2202,10 +2458,10 @@ impl HttpRequest {
             .map(|limit| limit.min(ServerConfig::get_max_header_bytes()))
             .unwrap_or_else(ServerConfig::get_max_header_bytes);
         let hdr_len = loop {
-            // 游标语义：buf[read_pos..] 是未消费请求字节（d8 流水线残留），
+            // 游标语义：buf[read_pos..] 是未消费请求字节（流水线残留），
             // 解析与切片全部相对 read_pos；消费量以本函数返回值表达，由调用
-            // 方推进游标（水位 compact 见连接循环），免除每请求 copy_within
-            // memmove。空游标时解析必然 Partial（httparse 对空输入不产出请
+            // 方推进游标（水位 compact 见连接循环），避免逐请求 memmove。
+            // 空游标时解析必然 Partial（httparse 对空输入不产出请
             // 求行），跳过解析直接读一轮。
             if cursor.len() > cursor.pos() {
                 if let Some(hdr_len) =
@@ -2214,10 +2470,9 @@ impl HttpRequest {
                     break hdr_len;
                 }
             }
-            // 阻塞读前冲刷（先解析后 flush 重构）：走到这里即 buf 不含完整
-            // 请求头、下一步 read 必阻塞，先冲掉批内待发响应。buf 已含完整
-            // 请求时解析直接成功——零冲刷零探测，取代原连接循环顶的
-            // buf_holds_complete_request 探测 + 完整 httparse 扫描。
+            // 阻塞读前冲刷：走到这里即 buf 不含完整请求头、下一步 read 必
+            // 阻塞，先冲掉批内待发响应；buf 已含完整请求时解析直接成功，
+            // 零冲刷零额外探测。
             Self::flush_pending_before_read(&mut batch, stream).await?;
             // 直读 buf 备用容量（read_into_vec 零拷贝零清零）：省掉 4KB 栈
             // 缓冲清零与请求字节的中转 memcpy；keep-alive 稳态 buf 恒有
@@ -2303,7 +2558,7 @@ impl HttpRequest {
         };
 
         // 按 Content-Type 解析 body 到 body_pairs/body_files。
-        // 无 body 的请求（d1 keep-alive GET 常态）直接跳过：空体解析是
+        // 无 body 的请求（keep-alive GET 常态）直接跳过：空体解析是
         // 纯 no-op（json/form/multipart 对空输入均不产出条目），
         // 省去每请求一次 Content-Type 头查找。
         if has_request_body {
@@ -2323,9 +2578,7 @@ impl HttpRequest {
                 .map(|s| s.to_string())
         };
 
-        // 根据内容类型字符串处理请求体
         if let Some(content_type_str) = content_type_str {
-            // 解析内容类型
             let content_type_parsed = HttpContentType::from_str(&content_type_str);
 
             match content_type_parsed {
@@ -2488,7 +2741,7 @@ impl HttpRequest {
         // 头槽复用（连接循环级）：httparse 1.10 官方保证解析内部把槽按
         // MaybeUninit 对待——旧值从不被读、解析后切片收缩到本次写入数
         // （ShrinkOnDrop），因此跨请求复用脏槽安全且免去每请求 ~1.5KB 栈
-        // 初始化。头计数改用收缩后的切片长度（take_while name 非空在脏槽
+        // 初始化。头计数按收缩后的切片长度计（take_while name 非空在脏槽
         // 下会误判）。
         // SAFETY（协变缩短）：Header<'static> 是 Header<'buf> 的子类型（生命
         // 周期参数为纯类型级标注，值表示不变），此 transmute 只把槽元素类型
@@ -2564,7 +2817,7 @@ impl HttpRequest {
         req.parse_request_target(target)?;
         req.version = rreq.version.unwrap_or(1) + 10;
         // 特判头缓存缺席默认值（version 已定，头循环内命中即按 last-wins
-        // 覆盖；见 cache_* 字段注释）。缺席结果与 getter 原语义一致：
+        // 覆盖；见 cache_* 字段注释）。缺席结果与 getter 语义一致：
         // AE→negotiate("")、Connection→按 version、CL→0、TE/Expect→false
         req.cache_accept_encoding = Some(CompressMode::None);
         req.cache_connection = Some(if req.version >= 11 {
@@ -2581,11 +2834,9 @@ impl HttpRequest {
             }
             let header_value = str::from_utf8(h.value)?;
             let normalized_header_value = header_value.trim();
-            // 特判头单次判别值分派（d1 热路径）：from_str 内部已完成一次
-            // (首字符,长度) 预筛 + 大小写不敏感全名校验，据其判别值分派，
-            // 免去此前每头最多 4 次大小写不敏感字符串比较。命中集合与原
-            // eq_ignore_ascii_case 四连判完全一致（try_from_str 同为
-            // eq_ignore_ascii_case 全名校验）。
+            // 特判头单次判别值分派：from_str 内部已完成一次 (首字符,长度)
+            // 预筛 + 大小写不敏感全名校验，据其判别值分派，免线性扫描比较
+            // （try_from_str 同为大小写不敏感全名校验）。
             enum SpecialHeader {
                 ContentLength,
                 TransferEncoding,
@@ -3044,16 +3295,16 @@ fn thread_date_str(current_ts: i64) -> &'static str {
     slot.as_str()
 }
 
-/// 连接级游标缓冲：buf[pos..] 为未消费请求字节（d8 流水线残留）。
+/// 连接级游标缓冲：buf[pos..] 为未消费请求字节（流水线残留）。
 /// `advance` 统一消费推进——残留耗尽 clear（零 memmove）、超水位 drain
-/// 一次搬移——替代旧版每请求 copy_within 的逐请求 memmove。
+/// 一次搬移，避免逐请求 memmove。
 pub(crate) struct HttpBufCursor<'a> {
     buf: &'a mut Vec<u8>,
     pos: usize,
 }
 
 /// 游标 compact 水位：未消费残留超过该值才做一次 drain 搬移
-/// （d8 深流水线残留一般 <2KB，常态零 memmove；水位同时约束 buf 尺寸上限）
+/// （流水线残留一般 <2KB，常态零 memmove；水位同时约束 buf 尺寸上限）
 const BUF_COMPACT_WATERMARK: usize = 16 * 1024;
 
 impl<'a> HttpBufCursor<'a> {
@@ -3108,10 +3359,9 @@ pub(crate) fn now_http_date_bytes() -> &'static [u8] {
 }
 
 /// 全局 Date 秒戳缓存：后台线程每 250ms 刷新一次原子秒值，`default_headers`
-/// / 模板快路径读原子替代每响应一次 `SystemTime::now`（vDSO ~20ns/响应，
-/// d8 批内逐响应递增）。Date 是秒粒度头，缓存滞后 ≤250ms 与秒粒度语义相容
-/// （秒边界处的响应 Date 归属相邻秒，与原实现「构造时刻取整秒」仅在边界
-/// 半秒窗口内不同，actix DateService 周期刷新同款口径）。
+/// / 模板快路径读原子，免每响应一次 `SystemTime::now`。Date 是秒粒度头，
+/// 缓存滞后 ≤250ms 与秒粒度语义相容（秒边界处的响应 Date 归属相邻秒，
+/// actix DateService 周期刷新同款口径）。
 static DATE_TICK_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static DATE_TICKER: LazyLock<()> = LazyLock::new(|| {
@@ -3140,7 +3390,7 @@ fn cached_date_secs() -> i64 {
 }
 
 /// SystemTime → RFC1123 HTTP 日期串（Last-Modified 头构造，静态文件/
-/// 嵌入资源等路径共用；epoch 之前的时间返回 None，与原内联实现一致）
+/// 嵌入资源等路径共用；epoch 之前的时间返回 None）
 pub(crate) fn http_date_string(t: std::time::SystemTime) -> Option<String> {
     t.duration_since(UNIX_EPOCH).ok().map(|duration| {
         chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + duration)
@@ -3153,6 +3403,23 @@ pub(crate) fn http_date_string(t: std::time::SystemTime) -> Option<String> {
 /// jemalloc 档四处共用同一格式串）
 pub(crate) fn etag_string(modified_secs: u64, size: u64) -> String {
     format!("\"{modified_secs:x}-{size:x}\"")
+}
+
+/// multipart/byteranges 边界串计数器（[`HttpResponse::multipart_byteranges`]
+/// 专用）：时间戳纳秒 + 原子递增，避免同进程内近邻响应同边界。
+static BYTERANGES_BOUNDARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 生成一次性的 multipart/byteranges 边界串。
+pub(crate) fn byteranges_boundary() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    format!(
+        "potato-byteranges-{:x}{:x}",
+        nanos,
+        BYTERANGES_BOUNDARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 #[derive(Debug)]
@@ -3183,11 +3450,11 @@ impl Clone for HttpResponse {
     }
 }
 
-/// 响应内存线程本地池（depth=1 热路径）：复用响应头表（头表
+/// 响应内存线程本地池（热路径）：复用响应头表（头表
 /// 一次 ~768B 分配 + 清零 + 释放）与二进制体缓冲，免去每响应的分配/
 /// 释放往返。仅 potato 自身可用——公开接口零变化：无 `Drop`（加 Drop
 /// 会禁止用户按值移出 `HttpResponse` 字段，破坏既有用法），构造器取池、
-/// 服务端序列化完成后经 `recycle_response` 显式归还（`mem::take` 换出，
+/// 服务端序列化完成后经 `recycle_into_pool` 显式归还（`mem::take` 换出，
 /// 原响应以空默认成员 drop）。用户构造后未发送即丢弃的响应走正常释放，
 /// 只是池不回血，无泄漏无别名。
 ///
@@ -3332,8 +3599,7 @@ impl HttpResponse {
         // SystemTime::now；秒粒度语义见 cached_date_secs 注释
         let current_ts = cached_date_secs();
 
-        // depth=1 热路径：每响应一条 Date 头。旧实现 Cow::Owned(String).clone()
-        // 每响应一次堆分配；改为每线程一根启动期泄漏的固定槽（Box::leak，
+        // 每响应一条 Date 头：每线程一根启动期泄漏的固定槽（Box::leak，
         // 约 48B/线程，容量有界），秒切换时原地重写内容，同秒内全部响应
         // 零分配共享同一 &'static str。
         // UnsafeCell 内部可变性依据：ThreadLocal 保证仅本线程访问；重写只在
@@ -3343,7 +3609,7 @@ impl HttpResponse {
         let date_str = thread_date_str(current_ts);
 
         // 预留容量一次性建表：6 个标准头一表装下，避免 collect 途中按
-        // 增长策略多次 rehash 重分配（depth=1 每响应热路径）。
+        // 增长策略多次 rehash 重分配（每响应热路径）。
         // 优先从线程本地响应池取回收表（零分配），池空则原地建表。
         let mut headers = take_pooled_headers();
         headers.insert("Date".into(), Cow::Borrowed(date_str));
@@ -3352,6 +3618,9 @@ impl HttpResponse {
         headers.insert("Content-Type".into(), cnt_type.into());
         headers.insert("Pragma".into(), "no-cache".into());
         headers.insert("Cache-Control".into(), "no-cache".into());
+        if let Some(alt_svc) = crate::global_config::ServerConfig::alt_svc() {
+            headers.insert("Alt-Svc".into(), Cow::Borrowed(alt_svc));
+        }
         headers
     }
 
@@ -3380,8 +3649,8 @@ impl HttpResponse {
         }
     }
 
-    /// 覆写状态码（链式）：`HttpResponse::text(..).with_status(413)` 之类的
-    /// 错误/特殊状态响应三行样板（构造 + 改 code + 返回）收敛为一行。
+    /// 链式覆写状态码：`HttpResponse::text(..).with_status(413)` 直接得到
+    /// 错误/特殊状态响应，免构造后另行改 code 的样板。
     pub fn with_status(mut self, http_code: u16) -> Self {
         self.http_code = http_code;
         self
@@ -3397,6 +3666,66 @@ impl HttpResponse {
 
     pub fn bad_request(payload: impl Into<String>) -> Self {
         Self::html(payload).with_status(400)
+    }
+
+    /// 428 Precondition Required：要求请求携带前置条件头（如 If-Match），
+    /// 用于防丢失更新（lost update）场景。
+    pub fn precondition_required() -> Self {
+        let mut res = Self::html("precondition required").with_status(428);
+        res.add_header("Accept-Precondition".into(), "If-Match".into());
+        res
+    }
+
+    /// 429 Too Many Requests：限流拒绝标准响应，常配 [`retry_after_secs`]。
+    pub fn too_many_requests() -> Self {
+        Self::html("too many requests").with_status(429)
+    }
+
+    /// 503 Service Unavailable：服务过载/维护，常配 [`retry_after_secs`]。
+    pub fn service_unavailable() -> Self {
+        Self::html("service unavailable").with_status(503)
+    }
+
+    /// 链式添加 `Retry-After: <secs>` 头（秒数形态；HTTP 日期形态请用
+    /// [`add_header`](Self::add_header) 自行传值）。配合 503/429 状态使用。
+    pub fn retry_after_secs(mut self, secs: u64) -> Self {
+        self.headers
+            .insert("Retry-After".into(), Cow::Owned(secs.to_string()));
+        self
+    }
+
+    /// 链式添加 RFC 9331 系限流头：`RateLimit-Limit` / `RateLimit-Remaining`
+    /// / `RateLimit-Reset`。值形态由调用方决定（常见为请求数或秒数）。
+    pub fn rate_limit(
+        mut self,
+        limit: impl Into<Cow<'static, str>>,
+        remaining: impl Into<Cow<'static, str>>,
+        reset: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.headers.insert("RateLimit-Limit".into(), limit.into());
+        self.headers
+            .insert("RateLimit-Remaining".into(), remaining.into());
+        self.headers.insert("RateLimit-Reset".into(), reset.into());
+        self
+    }
+
+    /// 链式添加 `Server-Timing` 性能度量头，值形态如
+    /// `"db;dur=53, app;dur=47.2"`（RFC 9110 §8.8.5 / Server-Timing API）。
+    pub fn server_timing(mut self, value: impl Into<Cow<'static, str>>) -> Self {
+        self.headers.insert("Server-Timing".into(), value.into());
+        self
+    }
+
+    /// 401 + `WWW-Authenticate: Basic realm="..."`：HTTP Basic 认证挑战
+    /// 响应。realm 中的 `"` 会被转义，保证头值合法。
+    pub fn unauthorized_basic(realm: &str) -> Self {
+        let realm = realm.replace('"', "'");
+        let mut res = Self::html("unauthorized").with_status(401);
+        res.add_header(
+            "WWW-Authenticate".into(),
+            Cow::Owned(format!("Basic realm=\"{realm}\"")),
+        );
+        res
     }
 
     pub fn empty() -> Self {
@@ -3426,6 +3755,31 @@ impl HttpResponse {
         let mut res = Self::chunked(rx);
         res.add_header("Content-Type".into(), "text/event-stream".into());
         res
+    }
+
+    /// MJPEG 流响应（`multipart/x-mixed-replace`）：IP 摄像头/浏览器
+    /// `<img>` 直接播放的 JPEG 推流形态。channel 每条消息为一帧 JPEG，
+    /// 须先用 [`mjpeg_frame`](Self::mjpeg_frame) 组帧（写入边界与
+    /// Content-Length 头）再发送。
+    pub fn mjpeg(rx: Receiver<Vec<u8>>) -> Self {
+        let mut res = Self::chunked(rx);
+        res.add_header(
+            "Content-Type".into(),
+            "multipart/x-mixed-replace; boundary=frame".into(),
+        );
+        res
+    }
+
+    /// 组装一帧 MJPEG multipart 分段（`boundary=frame` 形态），返回值直接
+    /// 送入 [`mjpeg`](Self::mjpeg) 的 channel 即可。
+    pub fn mjpeg_frame(jpeg: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(jpeg.len() + 96);
+        frame.extend_from_slice(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ");
+        frame.extend_from_slice(jpeg.len().to_string().as_bytes());
+        frame.extend_from_slice(b"\r\n\r\n");
+        frame.extend_from_slice(jpeg);
+        frame.extend_from_slice(b"\r\n");
+        frame
     }
 
     /// Synchronously read the whole file into memory.
@@ -3466,12 +3820,10 @@ impl HttpResponse {
     ) -> Self {
         if let Some(meta) = meta {
             let mut ret = Self::from_mem_file(path, data, download, None);
-            // Add Last-Modified header
             if let Some(date_str) = meta.modified().ok().and_then(http_date_string) {
                 ret.add_header("Last-Modified".into(), date_str.into());
             }
 
-            // Add ETag header (format: "hex-file-modified-time-hex-file-size")
             if let Ok(modified) = meta.modified() {
                 if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
                     let etag = etag_string(duration.as_secs(), meta.len());
@@ -3544,6 +3896,64 @@ impl HttpResponse {
             trailers: ResponseHeaders::new(),
             body: HttpResponseBody::Data(vec![]),
         }
+    }
+
+    /// 206 Partial Content 单区间响应（RFC 9110 §14）：`data` 须为该闭区间
+    /// 的完整字节切片，`Content-Range` 按区间与总长生成。Last-Modified/ETag
+    /// 校验头由调用方按需补挂（静态路径经 `add_validators`）。
+    pub fn partial_content(
+        content_type: impl Into<Cow<'static, str>>,
+        range: crate::utils::range::ByteRange,
+        total_size: u64,
+        data: Vec<u8>,
+    ) -> Self {
+        let mut res = Self::empty();
+        res.http_code = 206;
+        res.add_header("Content-Type".into(), content_type.into());
+        res.add_header(
+            "Content-Range".into(),
+            Cow::Owned(range.content_range_value(total_size)),
+        );
+        res.add_header("Accept-Ranges".into(), "bytes".into());
+        res.body = HttpResponseBody::Data(data);
+        res
+    }
+
+    /// 206 multipart/byteranges 多区间响应（RFC 9110 §14.4）：单响应承载
+    /// 多个字节区间，每段自带 `Content-Type` + `Content-Range`。段数据由
+    /// 调用方切好传入；边界串按时间戳 + 原子计数生成（时间近邻碰撞概率
+    /// 可忽略，且段内为资源字节，含边界串形态的巧合可不计）。
+    pub fn multipart_byteranges(
+        content_type: impl Into<Cow<'static, str>>,
+        total_size: u64,
+        parts: &[(crate::utils::range::ByteRange, Vec<u8>)],
+    ) -> Self {
+        let content_type = content_type.into();
+        let boundary = byteranges_boundary();
+        let mut body = Vec::new();
+        for (range, data) in parts {
+            body.extend_from_slice(b"--");
+            body.extend_from_slice(boundary.as_bytes());
+            body.extend_from_slice(b"\r\nContent-Type: ");
+            body.extend_from_slice(content_type.as_bytes());
+            body.extend_from_slice(b"\r\nContent-Range: ");
+            body.extend_from_slice(range.content_range_value(total_size).as_bytes());
+            body.extend_from_slice(b"\r\n\r\n");
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"--\r\n");
+        let mut res = Self::empty();
+        res.http_code = 206;
+        res.add_header(
+            "Content-Type".into(),
+            Cow::Owned(format!("multipart/byteranges; boundary={boundary}")),
+        );
+        res.add_header("Accept-Ranges".into(), "bytes".into());
+        res.body = HttpResponseBody::Data(body);
+        res
     }
 
     pub fn add_trailer(&mut self, key: Cow<'static, str>, value: Cow<'static, str>) {
@@ -3653,7 +4063,7 @@ impl HttpResponse {
         ret
     }
 
-    /// 序列化进调用方提供的缓冲（d8 批合并 piece 池复用专用）：序列化代码
+    /// 序列化进调用方提供的缓冲（批合并 piece 池复用专用）：序列化代码
     /// 与 [`Self::as_bytes`] 同源同序，线上字节形态完全一致，仅目标缓冲
     /// 由调用方提供，便于 clear 后复用容量免去每响应一次序列化堆分配。
     pub(crate) fn as_bytes_into(
@@ -3691,11 +4101,10 @@ impl HttpResponse {
                 use std::io::Write as _;
                 let status_str = self.http_code.http_code_to_desp();
                 // 单遍直写序列化：常量前缀 extend + 手写整数十进制，绕开
-                // write! 的 fmt 机制调度开销（d8 批合并热路径每响应约
-                // 150~300ns）。字节形态与原 write! 版逐字节一致：状态行
-                // `"{version} {code} {desp}\r\n"`、头行 `"k: v\r\n"`、
-                // CL 行 `"Content-Length: {n}\r\n"` 均无宽度/精度格式。
-                // version 非 HTTP/1.1 时保留 write! 通用分支兜底。
+                // write! 的 fmt 机制调度开销。字节形态与 write! 分支逐字节
+                // 一致：状态行 `"{version} {code} {desp}\r\n"`、头行
+                // `"k: v\r\n"`、CL 行 `"Content-Length: {n}\r\n"` 均无宽度/
+                // 精度格式。version 非 HTTP/1.1 时保留 write! 通用分支兜底。
                 if self.version == "HTTP/1.1" {
                     ret.extend_from_slice(b"HTTP/1.1 ");
                     let mut tmp = [0u8; 20];
@@ -3720,10 +4129,10 @@ impl HttpResponse {
                 if cmode == CompressMode::Gzip && !suppress_body {
                     ret.extend_from_slice(b"Content-Encoding: gzip\r\n");
                 }
-                // 头部终止空行（v2.28 拍板修复的还原）：101 Switching Protocols
-                // 走本函数序列化（suppress_body 无 Content-Length 行），缺此
-                // 空行即畸形 101，RFC6455 客户端（浏览器/wslite）握手永久
-                // 挂死。与 write_to_stream 的线上形态对齐。
+                // 头部终止空行：101 Switching Protocols 走本函数序列化
+                // （suppress_body 无 Content-Length 行），缺此空行即畸形
+                // 101，RFC6455 客户端（浏览器/wslite）握手永久挂死。
+                // 与 write_to_stream 的线上形态对齐。
                 ret.extend_from_slice(b"\r\n");
                 if !suppress_body_by_method && !payload_ref.is_empty() {
                     ret.extend(payload_ref);
@@ -3798,11 +4207,8 @@ impl HttpResponse {
                     payload_ref = &[];
                 }
 
-                // 单遍直写序列化：直接写字节进目标缓冲。此前每头经
-                // ssformat! 先格式化进临时 SmallString 再 push_str 拷贝，
-                // 双重格式化在 depth=1 热路径实测比批处理 as_bytes 路径
-                // 慢约 3%（2026-11-24 ABBA 配对实锤）。热路径常量前缀
-                // extend + 手写整数十进制，字节形态与 write! 版一致。
+                // 单遍直写序列化：热路径常量前缀 extend + 手写整数十进制，
+                // 字节形态与下方 write! 通用分支一致。
                 use std::fmt::Write as _;
                 let mut ret = smallstr::SmallString::<[u8; 4096]>::new();
                 let status_str = self.http_code.http_code_to_desp();
@@ -3819,7 +4225,7 @@ impl HttpResponse {
                 // 6 标准头快速路径：与 as_bytes（as_bytes_into）的固定顺序
                 // 输出对齐，保证两轨线上字节形态一致。头循环骨架共用
                 // push_response_headers! 宏（写入介质为本轨道的 SmallString
-                // write!，栈上序列化优势保持不变）。
+                // write!，保持栈上序列化）。
                 push_response_headers!(ret, self.headers, self.multi_headers, true, write_header_kv_smallstr);
                 if !suppress_body_by_status {
                     ret.push_str("Content-Length: ");
@@ -3848,8 +4254,8 @@ impl HttpResponse {
                 let _ = write!(ret, "{} {} {status_str}\r\n", self.version, self.http_code);
                 // 流式响应统一由写出处补 TE: chunked，headers 里预置的
                 // （如 HttpResponse::chunked）必须跳过，避免重复头。
-                // 头循环骨架共用宏；$fast=false 保持流式响应的字节序与
-                // 原实现一致（无 6 头快路径重排）。
+                // 头循环骨架共用宏；$fast=false 不走 6 头快路径重排，
+                // 流式响应按插入序输出。
                 push_response_headers!(ret, self.headers, self.multi_headers, false, write_header_kv_smallstr);
                 if !suppress_body {
                     ret.push_str("Transfer-Encoding: chunked\r\n");
@@ -3869,12 +4275,10 @@ impl HttpResponse {
                     return Ok(());
                 }
 
-                // Send chunks
                 while let Some(chunk) = rx.recv().await {
                     if chunk.is_empty() {
                         break;
                     }
-                    // Write chunked encoding: length in hex, \r\n, data, \r\n
                     let chunk_len_hex = format!("{:x}\r\n", chunk.len());
                     stream.write_all(chunk_len_hex.as_bytes()).await?;
                     stream.write_all(&chunk).await?;
@@ -4052,9 +4456,8 @@ impl HttpResponse {
 
     pub fn get_header(&self, key: &str) -> Option<&str> {
         // 头表 get 本身大小写不敏感（标准头槽位掩码直达 + find_pos
-        // eq_ignore_ascii_case 线性扫描），此前先 http_std_case() 构造规范
-        // 键 String 纯属每次调用一次堆分配（depth=1 热路径每响应 2 次调用
-        // = 每请求 3 次 malloc/realloc，采样回溯实锤），直接传原始键。
+        // eq_ignore_ascii_case 线性扫描），直接传原始键，
+        // 免去构造规范键 String 的每次调用堆分配。
         self.headers.get(key).map(|a| a.as_ref())
     }
 }
@@ -4494,7 +4897,7 @@ Connection: keep-alive
 
     /// ultraspeed 模式响应形态锚：默认附加头（Date/Server/Content-Type/
     /// Pragma/Cache-Control）全部不发，仅保留协议必需的 Connection；用户
-    /// 显式 add_header 的头照常输出，序列化按插入序收敛为极简字节形态。
+    /// 显式 add_header 的头照常输出，序列化按插入序输出极简字节形态。
     /// 开关在响应构造后立即还原，最小化对并发测试的可见窗口（并发方依赖
     /// 的唯一构造点断言为 contains 形式，两种形态下均成立）。
     #[test]
@@ -4528,7 +4931,7 @@ mod authority_validator_equiv_tests {
     use std::str::FromStr;
 
     /// 校验器与 http::uri::Authority::from_str 判定逐例等价。
-    /// H 优化把 Host 校验换成本地零分配移植版，此测试钉死两套判定，
+    /// Host 校验为本地零分配实现，此测试钉死两套判定，
     /// http crate 升版若改变语义会在此暴露。
     #[test]
     fn host_validator_matches_http_crate_authority() {

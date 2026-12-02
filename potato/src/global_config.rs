@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
@@ -13,14 +13,25 @@ static SERVER_MAX_BODY_BYTES: AtomicUsize = AtomicUsize::new(100 * 1024 * 1024);
 static SERVER_MAX_CONNECTIONS: AtomicUsize = AtomicUsize::new(64 * 1024);
 static SERVER_WS_MAX_FRAME_SIZE: AtomicUsize = AtomicUsize::new(16 * 1024 * 1024); // 16MB per frame
 static SERVER_WS_MAX_MESSAGE_SIZE: AtomicUsize = AtomicUsize::new(64 * 1024 * 1024); // 64MB per message
+/// WebSocket permessage-deflate 扩展（RFC 7692，opt-in，默认关）：开启后
+/// 服务端 upgrade 对携带 offer 的连接接受扩展（简化语义
+/// `permessage-deflate; server_no_context_takeover`，消息级 raw deflate），
+/// 客户端 `Websocket::connect` 亦随此开关在请求头携带 offer。
+static SERVER_WS_PERMESSAGE_DEFLATE: AtomicBool = AtomicBool::new(false);
 static SERVER_REQUEST_TIMEOUT_NANOS: AtomicU64 = AtomicU64::new(60 * 1_000_000_000);
 static SERVER_TLS_HANDSHAKE_TIMEOUT: LazyLock<RwLock<Duration>> =
     LazyLock::new(|| RwLock::new(Duration::from_secs(10)));
 /// ultraspeed 模式（opt-in）：响应省略全部默认附加头（Date/Server/
 /// Content-Type/Pragma/Cache-Control），只保留协议必需的 Connection，
-/// 线上形态收敛为「状态行 + Connection + Content-Length + body」。
+/// 序列化形态为「状态行 + Connection + Content-Length + body」。
 /// 须在服务开始前设置（静态模板等响应字节按首次构建时刻的形态固化）。
 static SERVER_ULTRASPEED: AtomicBool = AtomicBool::new(false);
+
+/// Alt-Svc 广告值（opt-in，须在服务开始前设置）：设置后每个默认头响应
+/// 附带 `Alt-Svc: <value>`，用于向客户端通告同主机的 HTTP/3 等替代服务
+/// （如 `h3=":443"`）。OnceLock 只写一次：响应热路径读取为一次原子+
+/// 引用，无锁开销。
+static SERVER_ALT_SVC: LazyLock<OnceLock<String>> = LazyLock::new(OnceLock::new);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Claims {
@@ -100,6 +111,25 @@ impl ServerConfig {
         SERVER_WS_MAX_MESSAGE_SIZE.load(Ordering::Relaxed)
     }
 
+    /// 开关 WebSocket permessage-deflate 扩展（RFC 7692，默认关）：
+    /// - 服务端：upgrade 握手读到 `Sec-WebSocket-Extensions: permessage-deflate`
+    ///   offer 且开关开启时接受扩展，响应头返回
+    ///   `permessage-deflate; server_no_context_takeover`（简化语义：服务端
+    ///   每消息独立压缩不保上下文；窗口参数协商忽略——15-bit 窗口可解任意
+    ///   小窗口流）；数据消息整消息 raw deflate 压缩/解压，控制帧不压缩。
+    /// - 客户端：`Websocket::connect` 随同一开关在请求头携带 offer，并按
+    ///   响应头确认服务端接受后才启用压缩。
+    ///
+    /// 须在握手前设置；运行中途翻转只影响此后新建立的连接。
+    pub fn set_ws_permessage_deflate(enabled: bool) {
+        // 握手路径每连接一次原子读，Relaxed 足够（无跨变量序依赖）
+        SERVER_WS_PERMESSAGE_DEFLATE.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn get_ws_permessage_deflate() -> bool {
+        SERVER_WS_PERMESSAGE_DEFLATE.load(Ordering::Relaxed)
+    }
+
     pub async fn set_request_timeout(dur: Duration) {
         // 存纳秒原子量：请求热路径每请求读取，避免异步锁开销
         //（u64 纳秒上限约 584 年，Duration 截断风险可忽略）
@@ -120,7 +150,7 @@ impl ServerConfig {
 
     /// 开关 ultraspeed 模式：开启后响应不再附带任何默认附加头
     /// （Date/Server/Content-Type/Pragma/Cache-Control），仅保留协议必需的
-    /// Connection，序列化形态收敛为「状态行 + Connection + Content-Length +
+    /// Connection，序列化形态为「状态行 + Connection + Content-Length +
     /// body」。用户显式 `add_header` 的头不受影响，照常输出。
     ///
     /// 设置须发生在服务开始前：静态模板快路径等预构建字节按首次构建时刻
@@ -132,6 +162,21 @@ impl ServerConfig {
 
     pub fn get_ultraspeed() -> bool {
         SERVER_ULTRASPEED.load(Ordering::Relaxed)
+    }
+
+    /// 设置 Alt-Svc 广告值（opt-in，须在服务开始前调用，首次设置后固定）：
+    /// 设置后每个默认头响应附带 `Alt-Svc: <value>`，向客户端通告同主机的
+    /// 替代服务（HTTP/3 场景典型值 `h3=":443"`）。传空字符串视为清除。
+    pub fn set_alt_svc(value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            return;
+        }
+        let _ = SERVER_ALT_SVC.set(value);
+    }
+
+    pub(crate) fn alt_svc() -> Option<&'static str> {
+        SERVER_ALT_SVC.get().map(|s| s.as_str())
     }
 }
 

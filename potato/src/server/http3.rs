@@ -6,7 +6,9 @@ use bytes::Buf;
 use h3::server as h3_server;
 use quinn::crypto::rustls::QuicServerConfig;
 #[cfg(feature = "webtransport")]
-use quinn::{Connection, RecvStream, SendStream, VarInt};
+use quinn::Connection;
+#[cfg(feature = "webtransport")]
+use quinn::{RecvStream, SendStream, VarInt};
 #[cfg(feature = "webtransport")]
 use std::future::Future;
 use std::net::SocketAddr;
@@ -144,7 +146,6 @@ impl WebTransportStream {
 
     async fn recv_inner(&mut self) -> Result<Option<Vec<u8>>> {
         match self.recv.read_chunk(usize::MAX, false).await {
-            // read_chunk 返回 Some(chunk) 表示有数据
             Ok(Some(chunk)) if chunk.bytes.is_empty() => Box::pin(self.recv_inner()).await,
             Ok(Some(chunk)) => Ok(Some(chunk.bytes.to_vec())),
             // 流已正常关闭
@@ -153,7 +154,6 @@ impl WebTransportStream {
             Err(quinn::ReadError::ConnectionLost(_)) => Ok(None),
             // 流被对端重置，视为流关闭
             Err(quinn::ReadError::Reset(_)) => Ok(None),
-            // 流已关闭
             Err(quinn::ReadError::ClosedStream) => Ok(None),
             Err(e) => Err(anyhow::anyhow!("Failed to read from stream: {e}")),
         }
@@ -170,6 +170,18 @@ impl WebTransportStream {
 pub type WebTransportHandler = Box<
     dyn Fn(WebTransportSession) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> + Send + Sync,
 >;
+
+/// RFC 9298 CONNECT-UDP / RFC 9486 CONNECT-IP 会话与跨传输共享件已上移
+/// [`super::masque`]（h1/h2 capsule 隧道 + h3 数据报统一表面）；此处仅
+/// 引入 h3 分发所需项。
+#[cfg(feature = "masque")]
+use super::masque::{
+    classify_extended_connect, extract_protocol_pseudo, find_connect_ip_handler,
+    find_connect_udp_handler, parse_connect_udp_target, CAPSULE_MAX_FRAME, ConnectIpSession,
+    ExtendedConnectKind,
+};
+#[cfg(feature = "masque")]
+use crate::utils::capsule::CapsuleDecoder;
 
 /// quinn 服务端配置共用件：h3 ALPN + 传输参数（双向/单向各 100 并发流）。
 /// PEM 文件入口与自签名入口共用。
@@ -189,7 +201,6 @@ fn quinn_server_config_from_certs(
 
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(server_config));
 
-    // 配置 WebTransport 支持
     let transport_config = Arc::get_mut(&mut config.transport)
         .ok_or_else(|| anyhow::anyhow!("Failed to get mutable reference to transport config"))?;
     transport_config.max_concurrent_bidi_streams(100u32.into());
@@ -226,7 +237,6 @@ pub async fn serve_http3_without_encrypt_impl(
 
     let addr: SocketAddr = addr.parse()?;
 
-    // 使用 rcgen 生成自签名证书
     let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
     let cert_der = certified_key.cert.der();
     let key_der = certified_key.signing_key.serialize_der();
@@ -242,8 +252,8 @@ pub async fn serve_http3_without_encrypt_impl(
     Ok(())
 }
 
-/// h3 连接接受与请求流分发主循环（加密/自签名双入口共用，原两份
-/// 250 行循环逐字节同构）。endpoint 关闭（wait_idle）后返回。
+/// h3 连接接受与请求流分发主循环（加密/自签名双入口共用）。
+/// endpoint 关闭（wait_idle）后返回。
 async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeContext>) {
     while let Some(new_conn) = endpoint.accept().await {
         let pipe_ctx2 = Arc::clone(&pipe_ctx);
@@ -253,9 +263,24 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                 Err(_) => return,
             };
             let client_addr = conn.remote_address();
-            // 为 WebTransport 克隆连接
-            #[cfg(feature = "webtransport")]
+            // 为 WebTransport / CONNECT-UDP 克隆连接
+            #[cfg(any(feature = "webtransport", feature = "masque"))]
             let wt_conn = conn.clone();
+            // masque（RFC 9298）依赖 HTTP/3 数据报与扩展 CONNECT 能力协商：
+            // SETTINGS_H3_DATAGRAM（RFC 9297 §2.1.1，建议支持方恒发送 1）与
+            // 扩展 CONNECT（RFC 9298 §3.4 会话建立前提）。masque 关闭时维持
+            // 默认构建路径不变。
+            #[cfg(feature = "masque")]
+            let mut h3_conn: h3_server::Connection<_, bytes::Bytes> = {
+                let mut builder = h3_server::builder();
+                builder.enable_datagram(true);
+                builder.enable_extended_connect(true);
+                match builder.build(h3_quinn::Connection::new(conn)).await {
+                    Ok(conn) => conn,
+                    Err(_) => return,
+                }
+            };
+            #[cfg(not(feature = "masque"))]
             let mut h3_conn: h3_server::Connection<_, bytes::Bytes> =
                 match h3_server::Connection::new(h3_quinn::Connection::new(conn)).await {
                     Ok(conn) => conn,
@@ -269,7 +294,7 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                     Err(_) => break,
                 };
                 let pipe_ctx3 = Arc::clone(&pipe_ctx2);
-                #[cfg(feature = "webtransport")]
+                #[cfg(any(feature = "webtransport", feature = "masque"))]
                 let wt_conn = wt_conn.clone();
                 super::HttpServer::spawn_connection_untracked(&pipe_ctx2, async move {
                     let (req_head, mut stream) = match resolver.resolve_request().await {
@@ -277,12 +302,211 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                         Err(_) => return,
                     };
 
+                    // RFC 9298 CONNECT-UDP / RFC 9486 CONNECT-IP 与未注册扩展
+                    // 协议分发：在 webtransport 专属分支之前独立匹配，互不影响
+                    // （connect-udp / connect-ip 命中即消费请求，websocket 未
+                    // 注册显式 501，其余协议原样放行）。
+                    #[cfg(feature = "masque")]
+                    if req_head.method() == http::Method::CONNECT {
+                        if let Some(protocol) = extract_protocol_pseudo(&req_head) {
+                            match classify_extended_connect(&protocol) {
+                                Some(ExtendedConnectKind::ConnectUdp) => {
+                                    let path = req_head.uri().path();
+                                    if let Some(handler) =
+                                        find_connect_udp_handler(&pipe_ctx3.items, path)
+                                    {
+                                        // 目标地址：:path well-known 模板（RFC 9298
+                                        // §3.4），兼容旧 draft 的 :authority 形态
+                                        let target = parse_connect_udp_target(
+                                            path,
+                                            req_head.uri().authority().map(|a| a.as_str()),
+                                        );
+                                        let target = match target {
+                                            Some(t) => t,
+                                            None => {
+                                                let response = match http::Response::builder()
+                                                    .status(404)
+                                                    .body(())
+                                                {
+                                                    Ok(resp) => resp,
+                                                    Err(_) => return,
+                                                };
+                                                let _ = stream.send_response(response).await;
+                                                let _ = stream.finish().await;
+                                                return;
+                                            }
+                                        };
+                                        // RFC 9298 §3.5：响应须 2xx 并带
+                                        // capsule-protocol: ?1（capsule 协议启用标记）
+                                        let response = match http::Response::builder()
+                                            .status(200)
+                                            .header("capsule-protocol", "?1")
+                                            .body(())
+                                        {
+                                            Ok(resp) => resp,
+                                            Err(_) => return,
+                                        };
+                                        if stream.send_response(response).await.is_err() {
+                                            return;
+                                        }
+                                        // 会话存续期间 CONNECT 流保持开放（不
+                                        // finish）；数据报关联流关闭后对端数据报
+                                        // 依 RFC 9297 §2.1 由接收侧静默丢弃。
+                                        // Quarter Stream ID = QUIC 流 ID / 4；h3 的
+                                        // StreamId 无裸值导出，客户端双向流的
+                                        // index()（低 2 位 initiator=client、
+                                        // dir=bi 均为 0）正是流 ID/4
+                                        debug_assert!(stream.id().is_request());
+                                        let quarter = stream.id().index();
+                                        let (target_host, target_port) = target;
+                                        let session = super::masque::ConnectUdpSession::new_h3(
+                                            wt_conn,
+                                            quarter,
+                                            target_host,
+                                            target_port,
+                                            client_addr,
+                                        );
+                                        handler(session).await;
+                                        return;
+                                    }
+                                    // 无注册处理器：客户端已明确请求 connect-udp
+                                    // 协议，回落常规 HTTP 管线无意义，按代理
+                                    // 未授权该 target 语义回 404
+                                    let response =
+                                        match http::Response::builder().status(404).body(()) {
+                                            Ok(resp) => resp,
+                                            Err(_) => return,
+                                        };
+                                    let _ = stream.send_response(response).await;
+                                    let _ = stream.finish().await;
+                                    return;
+                                }
+                                Some(ExtendedConnectKind::ConnectIp) => {
+                                    // RFC 9486：IP 层代理，载荷走 HTTP 数据报
+                                    // （Context ID 0），控制 capsule 走 CONNECT 流
+                                    //（当前受 h3 0.0.8 :protocol 白名单限制，此
+                                    // 分支待上游放行后生效）。路径前缀匹配
+                                    // `/.well-known/masque/ip` 注册表。
+                                    let path = req_head.uri().path();
+                                    if let Some(handler) =
+                                        find_connect_ip_handler(&pipe_ctx3.items, path)
+                                    {
+                                        let response = match http::Response::builder()
+                                            .status(200)
+                                            .header("capsule-protocol", "?1")
+                                            .body(())
+                                        {
+                                            Ok(resp) => resp,
+                                            Err(_) => return,
+                                        };
+                                        if stream.send_response(response).await.is_err() {
+                                            return;
+                                        }
+                                        debug_assert!(stream.id().is_request());
+                                        let quarter = stream.id().index();
+                                        // CONNECT 流拆收发半部：收半部解码控制
+                                        // capsule 入 channel，发半部由 channel
+                                        // 驱动（两任务并行，会话侧 recv/select
+                                        // 数据报与控制 capsule）
+                                        let (ctrl_tx, ctrl_rx) =
+                                            tokio::sync::mpsc::channel::<
+                                                crate::utils::capsule::CapsuleFrame,
+                                            >(16);
+                                        let (out_tx, mut out_rx) =
+                                            tokio::sync::mpsc::channel::<
+                                                crate::utils::capsule::CapsuleFrame,
+                                            >(16);
+                                        // split() 返回序为（发半部, 收半部）
+                                        let (mut send_half, mut recv_half) = stream.split();
+                                        let mut decoder =
+                                            CapsuleDecoder::new(CAPSULE_MAX_FRAME);
+                                        super::HttpServer::spawn_connection_untracked(
+                                            &pipe_ctx3,
+                                            async move {
+                                                loop {
+                                                    match recv_half.recv_data().await {
+                                                        Ok(Some(mut chunk)) => {
+                                                            decoder.extend(
+                                                                &chunk.copy_to_bytes(
+                                                                    chunk.remaining(),
+                                                                ),
+                                                            );
+                                                            loop {
+                                                                match decoder.next_frame() {
+                                                                    Ok(Some(frame)) => {
+                                                                        if ctrl_tx.send(frame).await.is_err() {
+                                                                            return;
+                                                                        }
+                                                                    }
+                                                                    Ok(None) => break,
+                                                                    Err(_) => return,
+                                                                }
+                                                            }
+                                                        }
+                                                        Ok(None) | Err(_) => return,
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        super::HttpServer::spawn_connection_untracked(
+                                            &pipe_ctx3,
+                                            async move {
+                                                while let Some(frame) = out_rx.recv().await {
+                                                    if send_half
+                                                        .send_data(bytes::Bytes::from(
+                                                            frame.encode(),
+                                                        ))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        let session = ConnectIpSession::new_h3(
+                                            wt_conn,
+                                            quarter,
+                                            ctrl_rx,
+                                            out_tx,
+                                            client_addr,
+                                        );
+                                        handler(session).await;
+                                        return;
+                                    }
+                                    let response =
+                                        match http::Response::builder().status(404).body(()) {
+                                            Ok(resp) => resp,
+                                            Err(_) => return,
+                                        };
+                                    let _ = stream.send_response(response).await;
+                                    let _ = stream.finish().await;
+                                    return;
+                                }
+                                // RFC 9220 websocket over h3：注册点已预留，
+                                // 处理通道尚未实现，显式拒绝
+                                Some(ExtendedConnectKind::WebSocket) => {
+                                    let response =
+                                        match http::Response::builder().status(501).body(()) {
+                                            Ok(resp) => resp,
+                                            Err(_) => return,
+                                        };
+                                    let _ = stream.send_response(response).await;
+                                    let _ = stream.finish().await;
+                                    return;
+                                }
+                                // webtransport 交由下方专属分支；未知协议无语义
+                                Some(ExtendedConnectKind::WebTransport) | None => {}
+                            }
+                        }
+                    }
+
+
                     // 检查是否是 WebTransport CONNECT 请求
                     #[cfg(feature = "webtransport")]
                     if req_head.method() == http::Method::CONNECT {
                         if let Some(protocol) = req_head.headers().get(":protocol") {
                             if protocol == "webtransport" {
-                                // 检查路径是否匹配 WebTransport 路由
                                 let path = req_head.uri().path();
                                 let mut wt_handler: Option<&WebTransportHandler> = None;
 
@@ -314,7 +538,6 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                                     // 注意：不要调用 stream.finish()，因为 WebTransport 会话需要保持开放
                                     // HTTP/3 的 CONNECT 流在 WebTransport 会话期间应该保持开放
 
-                                    // 创建 WebTransport 会话并调用处理器
                                     let wt_session = WebTransportSession::new(wt_conn);
                                     handler(wt_session).await;
                                     return;
@@ -335,7 +558,7 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                         client_addr,
                     ) {
                         Ok(req) => req,
-                        Err(()) => {
+                        Err(_) => {
                             // Host 头与 :authority 不一致 → 400
                             let response = match http::Response::builder().status(400).body(()) {
                                 Ok(resp) => resp,
@@ -414,7 +637,6 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                         return;
                     }
 
-                    // trailers 先行过滤构建（res.body 部分移动前完成整体借用）
                     let trailers = super::build_h2_like_trailers(&res);
                     let suppress_body =
                         super::should_suppress_response_body(res.http_code, req.method);

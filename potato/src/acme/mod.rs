@@ -182,7 +182,6 @@ impl AcmeManager {
             )
             .await?;
 
-        // 保存账户凭据
         let creds_str = serde_json::to_string_pretty(&credentials)?;
         Self::write_file_atomically(account_path, &creds_str, true)?;
 
@@ -214,7 +213,6 @@ impl AcmeManager {
 
         println!("[ACME] Order created, processing authorizations...");
 
-        // 处理授权挑战
         let mut authorizations = order.authorizations();
         let mut challenges = Vec::new();
 
@@ -245,7 +243,6 @@ impl AcmeManager {
         }
 
         // 保存挑战信息供HTTP服务器使用
-        // 注意：这里会更新challenges，HTTP服务器会看到新的挑战
         println!(
             "[ACME] Saving {} challenges for HTTP server",
             challenges.len()
@@ -268,23 +265,18 @@ impl AcmeManager {
             }
         }
 
-        // 等待ACME服务器验证完成
-        // 注意：这里不再需要额外的sleep，因为set_ready后ACME服务器会立即开始验证
-        // HTTP服务器已经在上一步保存challenges时可以响应验证请求了
-
-        // 等待订单就绪
+        // set_ready 后 ACME 服务器立即开始验证，此时 challenges 已保存、
+        // HTTP 服务器可响应验证请求，无需额外 sleep 等待
         println!("[ACME] Waiting for order to be ready...");
         let status = order.poll_ready(&RetryPolicy::default()).await?;
         if status != OrderStatus::Ready {
             return Err(anyhow::anyhow!("unexpected order status: {:?}", status));
         }
 
-        // 完成订单并获取证书
         println!("[ACME] Order ready, finalizing...");
         let private_key_pem = order.finalize().await?;
         let cert_chain_pem = order.poll_certificate(&RetryPolicy::default()).await?;
 
-        // 保存证书到文件
         let cert_path = format!("{}/cert.pem", self.cert_dir);
         let key_path = format!("{}/key.pem", self.cert_dir);
         Self::write_file_atomically(&cert_path, &cert_chain_pem, false)?;
@@ -327,14 +319,11 @@ impl AcmeManager {
     /// 检查证书是否应该续期（基于证书实际过期时间）
     fn should_renew(cert_path: &str) -> bool {
         if let Ok(cert_pem) = std::fs::read_to_string(cert_path) {
-            // 解析证书获取过期时间
             if let Ok(certs) =
                 CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()
             {
                 if let Some(cert) = certs.first() {
-                    // 使用ASN1解析证书的not_after字段
-                    // CertificateDer内部是DER编码的X.509证书
-                    // 我们需要解析ASN1结构来获取过期时间
+                    // CertificateDer 是 DER 编码的 X.509 证书，解析 ASN.1 取 not_after
                     return Self::parse_cert_expiry(cert).is_some_and(|expiry| {
                         let now = std::time::SystemTime::now();
                         let thirty_days = Duration::from_secs(30 * 24 * 3600);
@@ -363,10 +352,8 @@ impl AcmeManager {
 
     /// 解析证书的过期时间
     fn parse_cert_expiry(cert: &CertificateDer<'_>) -> Option<std::time::SystemTime> {
-        // 使用x509-parser解析证书
         match X509Certificate::from_der(cert.as_ref()) {
             Ok((_, parsed_cert)) => {
-                // 获取validity字段的not_after
                 let validity = parsed_cert.validity();
                 let not_after = validity.not_after;
 

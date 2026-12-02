@@ -30,6 +30,7 @@ message SayHelloReq {
   oneof choice {
     string nickname = 7;
     Address home = 8;
+    google.protobuf.BytesValue att = 15;
   }
   google.protobuf.Timestamp ts = 9;
   google.protobuf.DoubleValue ratio = 10;
@@ -86,9 +87,10 @@ fn parse_and_generate_smoke() {
     ));
     // 路径常量
     assert!(code.contains("\"/.demo.v1.Greeter/SayHello\""));
-    // oneof 枚举（变体消息 Box）
+    // oneof 枚举（变体消息 Box；XxxValue 包装成员变体载荷裸 prim）
     assert!(code.contains("pub enum Choice"));
     assert!(code.contains("Home(::std::boxed::Box<Address>)"));
+    assert!(code.contains("Att(::std::vec::Vec<u8>)"));
     // 递归消息 Box
     assert!(code.contains("pub left: ::std::option::Option<::std::boxed::Box<Tree>>"));
     assert!(code.contains("pub children: ::std::vec::Vec<Tree>"));
@@ -102,8 +104,8 @@ fn parse_and_generate_smoke() {
     assert!(code.contains("impl Greeter for GreeterClient"));
     // server-streaming
     assert!(code.contains("::potato::grpc::Streaming<HelloResp>"));
-    // WK 响应映射
-    assert!(code.contains("fn now(&self) -> impl ::std::future::Future<Output = ::std::result::Result<::std::time::SystemTime, ::potato::grpc::Status>> + Send"));
+    // WK 响应映射（Result 为 potato::grpc::Result 别名，0.5.0 起不再展开 Status）
+    assert!(code.contains("fn now(&self) -> impl ::std::future::Future<Output = ::potato::grpc::Result<::std::time::SystemTime>> + Send"));
     // 打散适配器
     assert!(code.contains("fn __grpc_decode_say_hello"));
     assert!(code.contains("fn __grpc_finish_say_hello"));
