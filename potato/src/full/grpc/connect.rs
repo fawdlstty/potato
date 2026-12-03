@@ -26,7 +26,8 @@ use super::compress::gzip_decompress;
 use super::context::{GrpcContext, Transport};
 use super::registry::{grpc_enabled, lookup_dispatch, GrpcDispatchRef, GrpcResponse, MessageCodec};
 use super::server_common::{run_dispatch, snapshot_headers};
-use super::status::Status;
+use super::status::{Result, Status};
+use super::streaming::Streaming;
 use super::wire;
 use crate::{HttpMethod, HttpRequest, HttpResponse, HttpResponseBody};
 use bytes::Bytes;
@@ -104,6 +105,47 @@ fn connect_code_name(code: u32) -> &'static str {
         Status::DATA_LOSS => "data_loss",
         Status::UNAUTHENTICATED => "unauthenticated",
         _ => "unknown",
+    }
+}
+
+/// Connect snake_case 错误码名 → gRPC 状态码（客户端错误映射，
+/// [`connect_code_name`] 的逆表；未知码名回落 UNKNOWN）。
+fn connect_code_from_name(name: &str) -> u32 {
+    match name {
+        "canceled" => Status::CANCELLED,
+        "invalid_argument" => Status::INVALID_ARGUMENT,
+        "deadline_exceeded" => Status::DEADLINE_EXCEEDED,
+        "not_found" => Status::NOT_FOUND,
+        "already_exists" => Status::ALREADY_EXISTS,
+        "permission_denied" => Status::PERMISSION_DENIED,
+        "resource_exhausted" => Status::RESOURCE_EXHAUSTED,
+        "failed_precondition" => Status::FAILED_PRECONDITION,
+        "aborted" => Status::ABORTED,
+        "out_of_range" => Status::OUT_OF_RANGE,
+        "unimplemented" => Status::UNIMPLEMENTED,
+        "internal" => Status::INTERNAL,
+        "unavailable" => Status::UNAVAILABLE,
+        "data_loss" => Status::DATA_LOSS,
+        "unauthenticated" => Status::UNAUTHENTICATED,
+        // "ok" 不应出现在错误体里；其余未知名一律 UNKNOWN
+        _ => Status::UNKNOWN,
+    }
+}
+
+/// Connect HTTP 状态码 → gRPC 状态码回落表（错误体畸形/缺失 code 时按
+/// [`connect_http_status`] 的映射关系反推；未知状态码回落 INTERNAL）。
+fn connect_grpc_code_from_http_status(http_status: u16) -> u32 {
+    match http_status {
+        400 => Status::INVALID_ARGUMENT,
+        401 => Status::UNAUTHENTICATED,
+        403 => Status::PERMISSION_DENIED,
+        404 => Status::NOT_FOUND,
+        409 => Status::ALREADY_EXISTS,
+        412 => Status::FAILED_PRECONDITION,
+        429 => Status::RESOURCE_EXHAUSTED,
+        501 => Status::UNIMPLEMENTED,
+        503 => Status::UNAVAILABLE,
+        _ => Status::INTERNAL,
     }
 }
 
@@ -274,7 +316,7 @@ fn end_stream_frame(status: Option<&Status>) -> Vec<u8> {
 
 /// 提取 streaming 请求的恰好一条消息载荷（flags bit0 = gzip 先解压）。
 /// envelope 残缺 / 多条 / 缺失即协议层错误（调用方以 HTTP 状态码回答）。
-fn extract_stream_request(body: &[u8]) -> Result<Vec<u8>, Status> {
+fn extract_stream_request(body: &[u8]) -> std::result::Result<Vec<u8>, Status> {
     let frames = wire::parse_frames(body)
         .map_err(|e| Status::invalid_argument(format!("malformed connect envelope: {e}")))?;
     let mut payload: Option<Vec<u8>> = None;
@@ -410,6 +452,250 @@ async fn write_h2_response(
             Ok(())
         }
     }
+}
+
+// ===== 客户端 =====
+
+/// Connect RPC 客户端：unary 与 server-streaming 调用（proto/json 双编码）。
+///
+/// 复用 [`GrpcChannel`](crate::grpc::GrpcChannel) 的 h2 连接、metadata 与
+/// 断线重连；载荷为消息的编码字节——proto 二进制或 canonical JSON 文本
+/// （由调用方按生成代码的 `encode`/`to_json` 产出、`decode`/`from_json`
+/// 消费）。错误按 Connect 规范映射回 [`Status`](super::status::Status)：
+/// unary 走 HTTP 状态码 + error JSON，streaming 走 EndStreamResponse。
+///
+/// 简化边界与服务端一致：connect-text（base64 帧形态）不发，请求压缩恒
+/// 关（identity），只支持 POST。
+#[derive(Clone, Debug)]
+pub struct ConnectClient {
+    chan: crate::grpc::GrpcChannel,
+}
+
+impl ConnectClient {
+    /// 连接 `http://host:port`（h2c）或 `https://host:port`（TLS）；惰性
+    /// 建连，本调用只校验 URL。
+    pub fn connect(url: &str) -> Result<Self> {
+        Ok(Self {
+            chan: crate::grpc::GrpcChannel::connect(url)?,
+        })
+    }
+
+    /// 调用级附加 metadata（覆盖同名默认值；返回轻量句柄，共享底层连接）。
+    pub fn with_metadata(&self, kv: &[(&str, &str)]) -> Self {
+        Self {
+            chan: self.chan.with_metadata(kv),
+        }
+    }
+
+    fn unary_content_type(codec: MessageCodec) -> &'static str {
+        match codec {
+            MessageCodec::Proto => "application/proto",
+            MessageCodec::Json => "application/json",
+        }
+    }
+
+    fn streaming_content_type(codec: MessageCodec) -> &'static str {
+        match codec {
+            MessageCodec::Proto => "application/connect+proto",
+            MessageCodec::Json => "application/connect+json",
+        }
+    }
+
+    /// unary 调用：payload 即请求消息编码字节（无 envelope），成功返回
+    /// 响应消息编码字节（HTTP 200 body）。
+    pub async fn unary(
+        &self,
+        path: &str,
+        payload: Vec<u8>,
+        codec: MessageCodec,
+    ) -> Result<Vec<u8>> {
+        let response = self
+            .chan
+            .send_custom(
+                path,
+                Self::unary_content_type(codec),
+                &[("connect-protocol-version", "1")],
+                Bytes::from(payload),
+            )
+            .await?;
+        read_connect_unary_response(response).await
+    }
+
+    /// server-streaming 调用：请求消息以单 envelope 封装发送，响应
+    /// envelope 序列泵为逐消息字节流；EndStreamResponse 携带错误时该
+    /// Status 作为流内末项产出（与服务端流式语义对齐）。
+    pub async fn server_streaming(
+        &self,
+        path: &str,
+        payload: Vec<u8>,
+        codec: MessageCodec,
+    ) -> Result<Streaming<Vec<u8>>> {
+        let mut body = Vec::with_capacity(wire::frame_len(payload.len()));
+        wire::write_frame(&mut body, wire::FLAG_DATA, &payload);
+        let response = self
+            .chan
+            .send_custom(
+                path,
+                Self::streaming_content_type(codec),
+                &[
+                    ("connect-protocol-version", "1"),
+                    ("connect-accept-encoding", "identity"),
+                ],
+                Bytes::from(body),
+            )
+            .await?;
+        spawn_connect_response_stream(response).await
+    }
+}
+
+/// unary 响应收口：HTTP 状态码判定 + 全量 body 读取；非 2xx 按错误体
+/// JSON 映射回 Status。
+async fn read_connect_unary_response(response: http::Response<h2::RecvStream>) -> Result<Vec<u8>> {
+    let http_status = response.status().as_u16();
+    let mut body = response.into_body();
+    let mut buf = Vec::new();
+    let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|e| Status::unavailable(format!("connect body read failed: {e}")))?;
+        let _ = body.flow_control().release_capacity(chunk.len());
+        buf.extend_from_slice(&chunk);
+        if buf.len() > max_body_bytes {
+            return Err(Status::resource_exhausted("connect response body too large"));
+        }
+    }
+    if !response_status_is_success(http_status) {
+        return Err(connect_error_from_body(&buf, http_status));
+    }
+    Ok(buf)
+}
+
+fn response_status_is_success(http_status: u16) -> bool {
+    (200..300).contains(&http_status)
+}
+
+/// 错误体 → Status：解析 Connect error JSON（`{"code","message"}`）；
+/// code 缺失/畸形按 HTTP 状态码回落表映射。
+fn connect_error_from_body(body: &[u8], http_status: u16) -> Status {
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(|c| c.as_str())
+        .map(connect_code_from_name)
+        .unwrap_or_else(|| connect_grpc_code_from_http_status(http_status));
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(|m| m.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Status::new(code, message)
+}
+
+/// EndStreamResponse 载荷解析：`{}` = 正常收尾（None）；`{"error":..}` =
+/// 流内 Status；非法 JSON = 协议错误。
+fn parse_end_stream(payload: &[u8]) -> std::result::Result<Option<Status>, String> {
+    let value: serde_json::Value = serde_json::from_slice(payload)
+        .map_err(|e| format!("invalid EndStreamResponse JSON: {e}"))?;
+    match value.get("error") {
+        Some(err) => {
+            let code = err
+                .get("code")
+                .and_then(|c| c.as_str())
+                .map(connect_code_from_name)
+                .unwrap_or(Status::UNKNOWN);
+            let message = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default()
+                .to_string();
+            Ok(Some(Status::new(code, message)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// server-streaming 响应泵：envelope 序列解析（bit1 = EndStreamResponse
+/// 收尾），逐消息字节入通道。
+async fn spawn_connect_response_stream(
+    response: http::Response<h2::RecvStream>,
+) -> Result<Streaming<Vec<u8>>> {
+    let http_status = response.status().as_u16();
+    if !response_status_is_success(http_status) {
+        let mut body = response.into_body();
+        let mut buf = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk =
+                chunk.map_err(|e| Status::unavailable(format!("connect body read failed: {e}")))?;
+            let _ = body.flow_control().release_capacity(chunk.len());
+            buf.extend_from_slice(&chunk);
+            if buf.len() > crate::global_config::ServerConfig::get_max_body_bytes() {
+                return Err(Status::resource_exhausted("connect response body too large"));
+            }
+        }
+        return Err(connect_error_from_body(&buf, http_status));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(16);
+    let mut body = response.into_body();
+    tokio::spawn(async move {
+        let mut buf: Vec<u8> = Vec::new();
+        let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
+        let mut failed: Option<Status> = None;
+        loop {
+            // 先取走缓冲内已完整的 envelope
+            while let Some((flag, total)) = wire::peek_frame_header(&buf) {
+                if buf.len() < total {
+                    break;
+                }
+                let payload = buf[wire::FRAME_HEADER_LEN..total].to_vec();
+                buf.drain(..total);
+                if flag & FLAG_END_STREAM != 0 {
+                    match parse_end_stream(&payload) {
+                        Ok(None) => {}
+                        Ok(Some(status)) => {
+                            let _ = tx.send(Err(status)).await;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(Status::internal(e))).await;
+                        }
+                    }
+                    return;
+                }
+                let message = if flag & wire::FLAG_COMPRESSED != 0 {
+                    match gzip_decompress(&payload) {
+                        Ok(p) => p,
+                        Err(status) => {
+                            let _ = tx.send(Err(status)).await;
+                            return;
+                        }
+                    }
+                } else {
+                    payload
+                };
+                if tx.send(Ok(message)).await.is_err() {
+                    return;
+                }
+            }
+            let chunk = match body.data().await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(e)) => {
+                    failed = Some(Status::unavailable(format!("connect stream read failed: {e}")));
+                    break;
+                }
+                None => break,
+            };
+            let _ = body.flow_control().release_capacity(chunk.len());
+            buf.extend_from_slice(&chunk);
+            if buf.len() > max_body_bytes {
+                failed = Some(Status::resource_exhausted("connect response stream too large"));
+                break;
+            }
+        }
+        if let Some(status) = failed {
+            let _ = tx.send(Err(status)).await;
+        }
+    });
+    Ok(rx)
 }
 
 #[cfg(test)]

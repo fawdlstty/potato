@@ -2,6 +2,8 @@
 #![cfg(feature = "http3")]
 
 use super::SERVER_STR;
+use super::{build_response, decompress_data_response, spawn_gunzip_pump, ClientTlsConfig};
+use super::{content_type_is_event_stream, define_client_method, http_method_of};
 use crate::utils::refstr::Headers;
 use crate::{HttpMethod, HttpRequest, HttpResponse, HttpResponseBody};
 use anyhow::anyhow;
@@ -10,56 +12,6 @@ use h3_quinn::quinn;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tokio_rustls::rustls;
-
-/// 不验证证书的验证器 (用于开发/测试环境)
-#[derive(Debug)]
-struct NoCertificateVerification;
-
-impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-        ]
-    }
-}
 
 /// 由 TLS 配置创建 QUIC endpoint 并绑定默认客户端配置
 fn make_h3_endpoint(tls_config: tokio_rustls::rustls::ClientConfig) -> anyhow::Result<quinn::Endpoint> {
@@ -115,16 +67,49 @@ pub struct H3SessionImpl {
 
 impl H3SessionImpl {
     pub async fn new(host: String, port: u16) -> anyhow::Result<Self> {
-        // 创建 TLS 配置，ALPN 协议设置为 h3
-        let tls_config = super::client_tls_config(vec![b"h3".to_vec()]);
-        let endpoint = make_h3_endpoint(tls_config)?;
+        Self::connect_opts(host, port, true, None, None).await
+    }
 
-        // 连接到服务器（域名先做 DNS 解析，quinn 需要 SocketAddr）
-        let socket_addr = tokio::net::lookup_host((host.as_str(), port))
-            .await?
-            .next()
-            .ok_or_else(|| anyhow!("DNS resolution returned no address for {host}"))?;
-        let quic_conn = quic_connect(&endpoint, socket_addr, &host).await?;
+    /// 完整建连入口：加密模式 / TLS 配置 / 建连超时全量可选
+    /// （QUIC 无法经 HTTP 正向代理转发，代理场景请用 h1/h2 会话）
+    pub(crate) async fn connect_opts(
+        host: String,
+        port: u16,
+        use_encrypt: bool,
+        tls_cfg: Option<&ClientTlsConfig>,
+        connect_timeout: Option<std::time::Duration>,
+    ) -> anyhow::Result<Self> {
+        let endpoint = if use_encrypt {
+            let default_cfg =
+                ClientTlsConfig::new().with_alpn(vec![b"h3".to_vec()]);
+            let config = match tls_cfg {
+                Some(cfg) => cfg.build_client_config(vec![b"h3".to_vec()])?,
+                None => default_cfg.build_client_config(vec![b"h3".to_vec()])?,
+            };
+            make_h3_endpoint(config)?
+        } else {
+            // 无加密形态 = 跳过证书校验（自签名回环开发场景）
+            let config = ClientTlsConfig::new()
+                .with_dangerous_skip_verification()
+                .with_alpn(vec![b"h3".to_vec()])
+                .build_client_config(vec![b"h3".to_vec()])?;
+            make_h3_endpoint(config)?
+        };
+
+        let quic_connecting = || async {
+            // 连接到服务器（域名先做 DNS 解析，quinn 需要 SocketAddr）
+            let socket_addr = tokio::net::lookup_host((host.as_str(), port))
+                .await?
+                .next()
+                .ok_or_else(|| anyhow!("DNS resolution returned no address for {host}"))?;
+            quic_connect(&endpoint, socket_addr, &host).await
+        };
+        let quic_conn = match connect_timeout {
+            Some(d) => tokio::time::timeout(d, quic_connecting())
+                .await
+                .map_err(|_| anyhow!("connect timeout after {d:?}"))??,
+            None => quic_connecting().await?,
+        };
         let (send_request, driver_handle) = init_h3_client(quic_conn).await?;
 
         Ok(H3SessionImpl {
@@ -132,44 +117,26 @@ impl H3SessionImpl {
             endpoint,
             send_request,
             driver_handle,
-            use_encrypt: true,
+            use_encrypt,
         })
     }
 
+    /// 无加密形态（自签名/测试环境；http:// URL 客户端入口自动选此形态，
+    /// 仅限 loopback 目标）
     pub async fn new_without_encrypt(host: String, port: u16) -> anyhow::Result<Self> {
-        // 创建 TLS 配置，但不验证证书 (类似无加密效果)
-        let mut tls_config = tokio_rustls::rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-            .with_no_client_auth();
-        tls_config.alpn_protocols = vec![b"h3".to_vec()];
-        let endpoint = make_h3_endpoint(tls_config)?;
-
-        // 直接构造地址，避免DNS解析延迟
-        // 注意：需要先将localhost解析为127.0.0.1，因为SocketAddr不支持主机名
-        let host_addr = if host == "localhost" { "127.0.0.1" } else { host.as_str() };
-        let socket_addr: std::net::SocketAddr = format!("{host_addr}:{port}")
-            .parse()
-            .map_err(|e| anyhow!("Invalid address {host_addr}:{port}: {e}"))?;
-        let quic_conn = quic_connect(&endpoint, socket_addr, &host).await?;
-        let (send_request, driver_handle) = init_h3_client(quic_conn).await?;
-
-        Ok(H3SessionImpl {
-            unique_host: (host, port),
-            endpoint,
-            send_request,
-            driver_handle,
-            use_encrypt: false,
-        })
+        Self::connect_opts(host, port, false, None, None).await
     }
 }
 
 pub struct H3Session {
     pub sess_impl: Option<H3SessionImpl>,
+    pub(crate) tls: Option<ClientTlsConfig>,
+    pub(crate) connect_timeout: Option<std::time::Duration>,
+    pub(crate) request_timeout: Option<std::time::Duration>,
+    pub(crate) auto_decompress: bool,
 }
 
 use super::define_session_method;
-use super::{build_response, content_type_is_event_stream, define_client_method, http_method_of};
 
 impl Default for H3Session {
     fn default() -> Self {
@@ -179,7 +146,37 @@ impl Default for H3Session {
 
 impl H3Session {
     pub fn new() -> Self {
-        Self { sess_impl: None }
+        Self {
+            sess_impl: None,
+            tls: None,
+            connect_timeout: None,
+            request_timeout: None,
+            auto_decompress: true,
+        }
+    }
+
+    /// 配置客户端 TLS（自定义根 CA / mTLS；加密会话生效）
+    pub fn with_tls_config(mut self, config: ClientTlsConfig) -> Self {
+        self.tls = Some(config);
+        self
+    }
+
+    /// 配置建连超时（含 QUIC 握手）
+    pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// 配置请求级超时
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// 关闭自动解压（默认开启）
+    pub fn without_auto_decompress(mut self) -> Self {
+        self.auto_decompress = false;
+        self
     }
 
     /// 从URL判断是否使用加密 (https=加密, http=无加密)
@@ -243,14 +240,26 @@ impl H3Session {
                 old_impl.driver_handle.abort();
                 old_impl.endpoint.wait_idle().await;
             }
-            if use_encrypt {
-                self.sess_impl = Some(H3SessionImpl::new(host, port).await?);
-            } else {
-                self.sess_impl = Some(H3SessionImpl::new_without_encrypt(host, port).await?);
-            }
+            self.sess_impl = Some(
+                H3SessionImpl::connect_opts(
+                    host,
+                    port,
+                    use_encrypt,
+                    self.tls.as_ref(),
+                    self.connect_timeout,
+                )
+                .await?,
+            );
         }
 
         req.apply_header(Headers::User_Agent(SERVER_STR.clone()));
+        // 自动解压：缺省携带 Accept-Encoding: gzip（用户已显式设置则不覆盖）
+        if self.auto_decompress && req.get_header("Accept-Encoding").is_none() {
+            req.apply_header(Headers::Custom((
+                "Accept-Encoding".to_string(),
+                "gzip".to_string(),
+            )));
+        }
         req.version = 30; // HTTP/3 version
 
         let sess_impl = self
@@ -262,6 +271,19 @@ impl H3Session {
     }
 
     async fn do_request(&mut self, req: HttpRequest) -> anyhow::Result<HttpResponse> {
+        let timeout = self.request_timeout;
+        let fut = self.do_request_impl(req);
+        match timeout {
+            Some(d) => tokio::time::timeout(d, fut)
+                .await
+                .map_err(|_| anyhow!("request timeout after {d:?}"))?,
+            None => fut.await,
+        }
+    }
+
+    async fn do_request_impl(&mut self, req: HttpRequest) -> anyhow::Result<HttpResponse> {
+        let request_method = req.method;
+        let auto_decompress = self.auto_decompress;
         let sess_impl = self
             .sess_impl
             .as_mut()
@@ -281,7 +303,7 @@ impl H3Session {
             uri_str.parse()?
         };
 
-        let method_str = http_method_of(&req.method);
+        let method_str = http_method_of(&request_method);
 
         let mut builder = http::Request::builder().method(method_str).uri(uri);
 
@@ -336,6 +358,11 @@ impl H3Session {
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| content_type_is_event_stream(value))
             .unwrap_or(false);
+        let gunzip = auto_decompress
+            && response_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+                .is_some_and(|(_, value)| value.eq_ignore_ascii_case("gzip"));
 
         if is_sse {
             let (tx, rx) = mpsc::channel(64);
@@ -355,11 +382,16 @@ impl H3Session {
                 }
             });
 
-            Ok(build_response(
-                status,
-                &response_headers,
-                HttpResponseBody::Stream(rx),
-            ))
+            let mut res = build_response(status, &response_headers, HttpResponseBody::Stream(rx));
+            if gunzip {
+                let HttpResponseBody::Stream(rx) = res.body else {
+                    unreachable!("body just set to stream");
+                };
+                res.body = HttpResponseBody::Stream(spawn_gunzip_pump(rx));
+                res.headers
+                    .retain(|k, _| !k.as_ref().eq_ignore_ascii_case("content-encoding"));
+            }
+            Ok(res)
         } else {
             let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
             let mut body_data = Vec::new();
@@ -377,12 +409,21 @@ impl H3Session {
                     Err(e) => return Err(anyhow!("Failed to read response body: {e}")),
                 }
             }
-
-            Ok(build_response(
-                status,
-                &response_headers,
-                HttpResponseBody::Data(body_data),
-            ))
+            // trailers（h3 响应尾帧，与 h1/h2 对齐入库）
+            let mut res =
+                build_response(status, &response_headers, HttpResponseBody::Data(body_data));
+            if let Ok(Some(trailers)) = stream.recv_trailers().await {
+                for (name, value) in trailers.iter() {
+                    if let Ok(v) = value.to_str() {
+                        res.trailers
+                            .insert(name.to_string().into(), v.to_string().into());
+                    }
+                }
+            }
+            if gunzip {
+                decompress_data_response(&mut res, true)?;
+            }
+            Ok(res)
         }
     }
 
@@ -406,6 +447,229 @@ define_client_method!(H3Session, options);
 define_client_method!(H3Session, patch);
 define_client_method!(H3Session, connect);
 define_client_method!(H3Session, trace);
+
+/// h3 并发调用句柄：clone 共享同一底层 QUIC 连接（SendRequest 克隆后每
+/// 请求独立流，天然多路复用）；`H3Session::share` 从现有会话导出，
+/// sender 失效自动重连重建。
+#[derive(Clone)]
+pub struct SharedH3Client {
+    inner: std::sync::Arc<
+        tokio::sync::Mutex<Option<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>>>,
+    >,
+    host: String,
+    port: u16,
+    use_encrypt: bool,
+    tls_cfg: Option<ClientTlsConfig>,
+    connect_timeout: Option<std::time::Duration>,
+    request_timeout: Option<std::time::Duration>,
+    auto_decompress: bool,
+}
+
+impl H3Session {
+    /// 导出可克隆并发句柄
+    pub fn share(&self) -> anyhow::Result<SharedH3Client> {
+        let sess_impl = self
+            .sess_impl
+            .as_ref()
+            .ok_or_else(|| anyhow!("session implementation not initialized"))?;
+        Ok(SharedH3Client {
+            inner: std::sync::Arc::new(tokio::sync::Mutex::new(Some(
+                sess_impl.send_request.clone(),
+            ))),
+            host: sess_impl.unique_host.0.clone(),
+            port: sess_impl.unique_host.1,
+            use_encrypt: sess_impl.use_encrypt,
+            tls_cfg: self.tls.clone(),
+            connect_timeout: self.connect_timeout,
+            request_timeout: self.request_timeout,
+            auto_decompress: self.auto_decompress,
+        })
+    }
+}
+
+impl SharedH3Client {
+    /// 直连目标构造（惰性建连）。http:// 目标仅限 loopback（无加密形态
+    /// 与会话同规则），https:// 为常规加密会话。
+    pub fn connect(url: &str) -> anyhow::Result<Self> {
+        let uri: http::Uri = url.parse().map_err(|e| anyhow!("invalid h3 url: {e}"))?;
+        let use_encrypt = uri.scheme_str() == Some("https");
+        let host = uri
+            .host()
+            .ok_or_else(|| anyhow!("h3 url missing host"))?
+            .to_string();
+        let port = uri.port_u16().unwrap_or(if use_encrypt { 443 } else { 80 });
+        if !use_encrypt {
+            H3Session::ensure_insecure_target_allowed(&host)?;
+        }
+        Ok(Self {
+            inner: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            host,
+            port,
+            use_encrypt,
+            tls_cfg: None,
+            connect_timeout: None,
+            request_timeout: None,
+            auto_decompress: true,
+        })
+    }
+
+    /// 配置客户端 TLS
+    pub fn with_tls_config(mut self, config: ClientTlsConfig) -> Self {
+        self.tls_cfg = Some(config);
+        self
+    }
+
+    /// 配置请求级超时
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// 关闭自动解压（默认开启）
+    pub fn without_auto_decompress(mut self) -> Self {
+        self.auto_decompress = false;
+        self
+    }
+
+    /// 取可用 sender：存量直接用（h3 SendRequest 无 ready 探活，失效由
+    /// request_impl 发送失败触发重建）；无存量才建连
+    async fn ensure_sender(
+        &self,
+    ) -> anyhow::Result<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>> {
+        let mut guard = self.inner.lock().await;
+        if let Some(sender) = guard.as_ref() {
+            return Ok(sender.clone());
+        }
+        let fresh = H3SessionImpl::connect_opts(
+            self.host.clone(),
+            self.port,
+            self.use_encrypt,
+            self.tls_cfg.as_ref(),
+            self.connect_timeout,
+        )
+        .await?;
+        let sender = fresh.send_request.clone();
+        *guard = Some(fresh.send_request);
+        Ok(sender)
+    }
+
+    /// 并发单请求：方法 + 路径（相对 authority，可含 query）+ 头 + 体
+    pub async fn request(
+        &self,
+        method: HttpMethod,
+        url_path: &str,
+        headers: Vec<Headers>,
+        body: Vec<u8>,
+    ) -> anyhow::Result<HttpResponse> {
+        let timeout = self.request_timeout;
+        let fut = self.request_impl(method, url_path, headers, body);
+        match timeout {
+            Some(d) => tokio::time::timeout(d, fut)
+                .await
+                .map_err(|_| anyhow!("request timeout after {d:?}"))?,
+            None => fut.await,
+        }
+    }
+
+    async fn request_impl(
+        &self,
+        method: HttpMethod,
+        url_path: &str,
+        headers: Vec<Headers>,
+        body: Vec<u8>,
+    ) -> anyhow::Result<HttpResponse> {
+        let sender = self.ensure_sender().await?;
+        let (mut req, _, _) = HttpRequest::from_url(
+            &format!("https://{}:{}{url_path}", self.host, self.port),
+            method,
+        )?;
+        for arg in headers {
+            req.apply_header(arg);
+        }
+        req.body = body.into();
+
+        let mut header_pairs = Vec::new();
+        for (key, value) in req.headers.iter() {
+            if let (Ok(name), Ok(val)) = (
+                http::header::HeaderName::from_str(key.to_str()),
+                http::HeaderValue::from_str(value.as_ref()),
+            ) {
+                header_pairs.push((name, val));
+            }
+        }
+        let method = http_method_of(&req.method);
+        let uri = req.get_uri(true)?;
+        let has_body = !req.body.is_empty();
+        let body_bytes = req.body.to_vec();
+        let send = |mut sender: h3::client::SendRequest<
+            h3_quinn::OpenStreams,
+            bytes::Bytes,
+        >| {
+            let method = method.clone();
+            let uri = uri.clone();
+            let header_pairs = &header_pairs;
+            let body_bytes = &body_bytes;
+            async move {
+                let mut builder = http::Request::builder().method(method).uri(uri);
+                for (name, val) in header_pairs.iter() {
+                    builder = builder.header(name.as_str(), val);
+                }
+                let request = builder.body(())?;
+                let mut stream = sender.send_request(request).await?;
+                if has_body {
+                    stream
+                        .send_data(bytes::Bytes::copy_from_slice(body_bytes))
+                        .await?;
+                }
+                stream.finish().await?;
+                let response = stream.recv_response().await?;
+                Ok::<_, anyhow::Error>((stream, response))
+            }
+        };
+        let (mut stream, response) = match send(sender.clone()).await {
+            Ok(ok) => ok,
+            // 存量 sender 可能已死：重建一次后重试
+            Err(_) => {
+                let fresh = self.ensure_sender().await?;
+                send(fresh).await?
+            }
+        };
+        let status = response.status().as_u16();
+        let response_headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                let v = value.to_str().ok()?.to_string();
+                Some((name.to_string(), v))
+            })
+            .collect();
+        let max_body_bytes = crate::global_config::ServerConfig::get_max_body_bytes();
+        let mut body_data = Vec::new();
+        loop {
+            match stream.recv_data().await {
+                Ok(Some(mut chunk)) => {
+                    body_data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+                    if body_data.len() > max_body_bytes {
+                        anyhow::bail!("response body too large: exceeds {max_body_bytes} bytes");
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(anyhow!("Failed to read response body: {e}")),
+            }
+        }
+        let mut res = build_response(status, &response_headers, HttpResponseBody::Data(body_data));
+        if let Ok(Some(trailers)) = stream.recv_trailers().await {
+            for (name, value) in trailers.iter() {
+                if let Ok(v) = value.to_str() {
+                    res.trailers
+                        .insert(name.to_string().into(), v.to_string().into());
+                }
+            }
+        }
+        decompress_data_response(&mut res, self.auto_decompress)?;
+        Ok(res)
+    }
+}
 
 /// 实验性 WebTransport 客户端；会话协议尚未完整实现。
 #[cfg(feature = "webtransport")]

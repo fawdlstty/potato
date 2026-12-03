@@ -18,6 +18,12 @@ pub use full::*;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 
+#[cfg(feature = "jsonrpc")]
+pub mod jsonrpc;
+
+#[cfg(feature = "webfinger")]
+pub mod webfinger;
+
 #[cfg(feature = "mcp")]
 pub mod mcp;
 
@@ -32,6 +38,9 @@ pub mod tus;
 
 #[cfg(feature = "signatures")]
 pub mod signatures;
+
+#[cfg(feature = "media")]
+pub mod media;
 
 // lite 在 std 下也参与编译：其 websocket 子模块（泛型 WebsocketIo 客户端）
 // 与 block_on 执行器对单线程泵模型同样有用；lite 顶层的 HttpMethod/HttpRequest

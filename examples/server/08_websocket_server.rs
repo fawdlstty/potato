@@ -30,6 +30,7 @@ async fn websocket(req: &mut potato::HttpRequest) -> anyhow::Result<()> {
         match ws.recv().await? {
             potato::WsFrame::Text(text) => ws.send_text(&text).await?,
             potato::WsFrame::Binary(bin) => ws.send_binary(bin).await?,
+            potato::WsFrame::Close(_) => break,
         }
     }
 }

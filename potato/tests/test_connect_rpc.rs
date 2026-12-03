@@ -314,8 +314,11 @@ async fn h2c_post(port: u16, path: &str, body: Vec<u8>, content_type: &str) -> p
         &url,
         body,
         vec![
-            // h2 客户端 :authority 不带端口，Host 需覆盖为同形避免 400
-            potato::Headers::Custom(("Host".into(), "127.0.0.1".into())),
+            // h2 客户端 :authority 带端口，Host 覆盖为同形避免 400
+            potato::Headers::Custom((
+                "Host".into(),
+                format!("127.0.0.1:{port}"),
+            )),
             potato::Headers::Content_Type(content_type.to_string()),
         ],
     )
@@ -353,7 +356,10 @@ async fn connect_rpc_h2() {
     let res = sess
         .get(
             "https://127.0.0.1:22710/api/connect_plain",
-            vec![potato::Headers::Custom(("Host".into(), "127.0.0.1".into()))],
+            vec![potato::Headers::Custom((
+                "Host".into(),
+                format!("127.0.0.1:{port}"),
+            ))],
         )
         .await
         .expect("plain get");

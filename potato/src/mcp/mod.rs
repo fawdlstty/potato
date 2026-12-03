@@ -3,13 +3,18 @@
 //! 实现 2025-06-18 规范的 Streamable HTTP 服务端传输：单端点 POST（JSON 响应
 //! 或 SSE 流）、GET SSE 服务端推送流、DELETE 会话终止、`Mcp-Session-Id`
 //! 会话管理；工具/资源/提示词注册与 JSON-RPC 2.0 封装。
+//!
+//! 客户端侧由 [`McpClient`] 提供对等消费面：initialize 协商与会话维持、
+//! tools/resources/prompts 封装、SSE 响应与 GET 事件流消费。
 
-mod jsonrpc;
+mod client;
 mod types;
 
+pub use client::{result_text, McpClient, DEFAULT_PROTOCOL_VERSION};
 pub use types::{tool_handler_sync, ToolHandler};
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -17,9 +22,13 @@ use dashmap::DashMap;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use crate::jsonrpc::{
+    error_response, parse_body, success_response, INVALID_PARAMS, METHOD_NOT_FOUND, RpcError,
+    RpcRequest,
+};
+use crate::utils::path::normalize_mount;
 use crate::{HttpMethod, HttpRequest, HttpResponse};
 
-use jsonrpc::{error_response, parse_request, success_response, RpcRequest};
 use types::{McpSession, PromptDef, ResourceDef, ToolDef};
 
 /// 服务端支持的协议版本；initialize 响应 echo 客户端请求版本（在集合内），
@@ -36,7 +45,9 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// 请求路径不等于挂载路径时返回 None，回落普通路由；匹配则完整处理并
 /// 返回 Some(response)。
 pub struct McpServer {
-    mount_path: String,
+    /// 挂载路径（RwLock 内部可变：挂载处 `use_mcp(path, ..)` 可覆盖构造
+    /// 默认值）
+    mount_path: RwLock<String>,
     server_name: String,
     server_version: String,
     instructions: Option<String>,
@@ -53,15 +64,8 @@ impl McpServer {
     /// 创建挂载在 `mount_path`（如 "/mcp"）的服务端，serverInfo 使用
     /// `name`/`version`。
     pub fn new(mount_path: impl Into<String>, name: impl Into<String>, version: impl Into<String>) -> Self {
-        let mut mount_path = mount_path.into();
-        if !mount_path.starts_with('/') {
-            mount_path.insert(0, '/');
-        }
-        while mount_path.len() > 1 && mount_path.ends_with('/') {
-            mount_path.pop();
-        }
         Self {
-            mount_path,
+            mount_path: RwLock::new(normalize_mount(&mount_path.into())),
             server_name: name.into(),
             server_version: version.into(),
             instructions: None,
@@ -71,6 +75,21 @@ impl McpServer {
             sessions: DashMap::new(),
             next_session_seq: AtomicU64::new(1),
         }
+    }
+
+    /// 覆盖挂载路径（挂载处 `ctx.use_mcp(path, server)` 注册时调用，后写
+    /// 覆盖先写）。路径自动归一化（补前导 '/'、去多余尾随 '/'）。
+    pub fn set_mount_path(&self, path: impl Into<String>) {
+        *self.mount_path.write().unwrap_or_else(|p| p.into_inner()) =
+            normalize_mount(&path.into());
+    }
+
+    /// 读当前挂载路径（锁毒化时取回内部数据继续工作）。
+    fn mount(&self) -> String {
+        self.mount_path
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// 设置 initialize 响应中可选的 instructions 字段。
@@ -151,7 +170,7 @@ impl McpServer {
     /// 管线入口：路径不匹配挂载路径返回 None（回落普通路由），匹配则
     /// 完整处理并返回 Some(response)。
     pub async fn handle_request(&self, req: &mut HttpRequest) -> Option<HttpResponse> {
-        if req.url_path.as_str() != self.mount_path {
+        if req.url_path != self.mount() {
             return None;
         }
         match req.method {
@@ -165,32 +184,13 @@ impl McpServer {
     // ---------- HTTP 方法处理 ----------
 
     async fn handle_post(&self, req: &HttpRequest) -> HttpResponse {
-        // 1) 载荷解析：非法 UTF-8 或非法 JSON → -32700
-        let payload = std::str::from_utf8(&req.body)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let Some(payload) = payload else {
-            return self.respond(req, &error_response(None, jsonrpc::PARSE_ERROR, "Parse error"), None).await;
+        // 1) 信封解析：非法 UTF-8/JSON → -32700，batch/形态不符 → -32600
+        //    （泛化信封 crate::jsonrpc::parse_body 统一处理）
+        let rpc = match parse_body(&req.body) {
+            Ok(rpc) => rpc,
+            Err(err) => return self.respond(req, &error_response(None, &err), None).await,
         };
-        // 2) batch 数组不支持 → -32600
-        if payload.is_array() {
-            return self.respond(
-                req,
-                &error_response(None, jsonrpc::INVALID_REQUEST, "batch requests are not supported"),
-                None,
-            )
-            .await;
-        }
-        // 3) 请求对象形态校验 → -32600
-        let Some(rpc) = parse_request(&payload) else {
-            return self.respond(
-                req,
-                &error_response(None, jsonrpc::INVALID_REQUEST, "Invalid Request"),
-                None,
-            )
-            .await;
-        };
-        // 4) 会话校验：initialize 且无 Mcp-Session-Id 头是唯一免会话入口，
+        // 2) 会话校验：initialize 且无 Mcp-Session-Id 头是唯一免会话入口，
         //    其余情况缺失或未知会话一律 404
         let header_sid = req.get_header("Mcp-Session-Id").map(str::to_owned);
         let new_session = header_sid.is_none() && rpc.method == "initialize";
@@ -202,11 +202,11 @@ impl McpServer {
             None if new_session => None,
             None => return session_not_found(),
         };
-        // 5) 通知（无 id）→ 202 Accepted 空 body
+        // 3) 通知（无 id）→ 202 Accepted 空 body
         if rpc.id.is_none() {
             return HttpResponse::empty().with_status(202);
         }
-        // 6) 方法分发；initialize 成功时落库会话并在响应头携带 id
+        // 4) 方法分发；initialize 成功时落库会话并在响应头携带 id
         match self.dispatch(&rpc, session_version.as_deref()).await {
             Ok(result) => {
                 let sid = if new_session {
@@ -219,8 +219,8 @@ impl McpServer {
                 };
                 self.respond(req, &success_response(rpc.id.as_ref(), result), sid.as_deref()).await
             }
-            Err((code, message)) => {
-                self.respond(req, &error_response(rpc.id.as_ref(), code, &message), header_sid.as_deref()).await
+            Err(err) => {
+                self.respond(req, &error_response(rpc.id.as_ref(), &err), header_sid.as_deref()).await
             }
         }
     }
@@ -247,7 +247,7 @@ impl McpServer {
 
     // ---------- 方法分发 ----------
 
-    async fn dispatch(&self, rpc: &RpcRequest, session_version: Option<&str>) -> Result<Value, (i64, String)> {
+    async fn dispatch(&self, rpc: &RpcRequest, session_version: Option<&str>) -> Result<Value, RpcError> {
         match rpc.method.as_str() {
             "initialize" => Ok(self.handle_initialize(rpc, session_version)),
             "ping" => Ok(json!({})),
@@ -257,7 +257,7 @@ impl McpServer {
             "resources/read" => self.handle_resources_read(&rpc.params),
             "prompts/list" => Ok(self.handle_prompts_list()),
             "prompts/get" => self.handle_prompts_get(&rpc.params),
-            _ => Err((jsonrpc::METHOD_NOT_FOUND, format!("Method not found: {}", rpc.method))),
+            _ => Err(RpcError::new(METHOD_NOT_FOUND, format!("Method not found: {}", rpc.method))),
         }
     }
 
@@ -306,9 +306,9 @@ impl McpServer {
         json!({"tools": tools})
     }
 
-    async fn handle_tools_call(&self, params: &Value) -> Result<Value, (i64, String)> {
+    async fn handle_tools_call(&self, params: &Value) -> Result<Value, RpcError> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return Err((jsonrpc::INVALID_PARAMS, "tools/call requires params.name".to_owned()));
+            return Err(RpcError::new(INVALID_PARAMS, "tools/call requires params.name"));
         };
         let Some(handler) = self
             .tools
@@ -316,7 +316,7 @@ impl McpServer {
             .find(|t| t.name == name)
             .map(|t| t.handler.clone())
         else {
-            return Err((jsonrpc::INVALID_PARAMS, format!("tool not found: {name}")));
+            return Err(RpcError::new(INVALID_PARAMS, format!("tool not found: {name}")));
         };
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
         // 业务错误走 result.isError，协议错误走 JSON-RPC error
@@ -348,9 +348,9 @@ impl McpServer {
         json!({"resources": resources})
     }
 
-    fn handle_resources_read(&self, params: &Value) -> Result<Value, (i64, String)> {
+    fn handle_resources_read(&self, params: &Value) -> Result<Value, RpcError> {
         let Some(uri) = params.get("uri").and_then(Value::as_str) else {
-            return Err((jsonrpc::INVALID_PARAMS, "resources/read requires params.uri".to_owned()));
+            return Err(RpcError::new(INVALID_PARAMS, "resources/read requires params.uri"));
         };
         match self.resources.iter().find(|r| r.uri == uri) {
             Some(r) => Ok(json!({
@@ -360,7 +360,7 @@ impl McpServer {
                     "text": r.text,
                 }],
             })),
-            None => Err((jsonrpc::INVALID_PARAMS, format!("resource not found: {uri}"))),
+            None => Err(RpcError::new(INVALID_PARAMS, format!("resource not found: {uri}"))),
         }
     }
 
@@ -373,13 +373,13 @@ impl McpServer {
         json!({"prompts": prompts})
     }
 
-    fn handle_prompts_get(&self, params: &Value) -> Result<Value, (i64, String)> {
+    fn handle_prompts_get(&self, params: &Value) -> Result<Value, RpcError> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return Err((jsonrpc::INVALID_PARAMS, "prompts/get requires params.name".to_owned()));
+            return Err(RpcError::new(INVALID_PARAMS, "prompts/get requires params.name"));
         };
         match self.prompts.iter().find(|p| p.name == name) {
             Some(p) => Ok(json!({"description": p.description, "messages": p.messages})),
-            None => Err((jsonrpc::INVALID_PARAMS, format!("prompt not found: {name}"))),
+            None => Err(RpcError::new(INVALID_PARAMS, format!("prompt not found: {name}"))),
         }
     }
 

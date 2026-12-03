@@ -34,10 +34,13 @@ pub trait WebsocketIo {
 pub enum WsFrame {
     Text(String),
     Binary(Vec<u8>),
+    /// Close 帧已收到（附对端状态码；RFC 6455 §5.5.1，None = 空载荷）
+    Close(Option<u16>),
 }
 
 enum WsFrameImpl {
-    Close,
+    /// Close 帧：None = 空载荷；Some((状态码, reason 字节)) = 带码关闭
+    Close(Option<(u16, Vec<u8>)>),
     Ping,
     Pong,
     Binary(Vec<u8>),
@@ -135,7 +138,7 @@ impl<S: WebsocketIo, R: FnMut(&mut [u8])> Websocket<S, R> {
 
     /// Sends a close frame.
     pub async fn send_close(&mut self) -> anyhow::Result<()> {
-        send_client_frame(&mut self.socket, WsFrameImpl::Close, &mut self.rng).await
+        send_client_frame(&mut self.socket, WsFrameImpl::Close(None), &mut self.rng).await
     }
 }
 
@@ -218,7 +221,7 @@ where
                 .map_err(|_| anyhow::anyhow!("invalid UTF-8 in handshake response"))?;
             let expected_accept = compute_ws_accept(&key);
             if find_header_value(response, "Sec-WebSocket-Accept") != Some(&expected_accept) {
-                send_client_frame(socket, WsFrameImpl::Close, rng).await?;
+                send_client_frame(socket, WsFrameImpl::Close(None), rng).await?;
                 return Err(anyhow::anyhow!("invalid Sec-WebSocket-Accept in handshake"));
             }
             return Ok(());
@@ -530,7 +533,7 @@ async fn recv_frame<S: WebsocketIo>(
         0x0 => (WsFrameImpl::PartData(payload), rsv1),
         0x1 => (WsFrameImpl::Text(payload), rsv1),
         0x2 => (WsFrameImpl::Binary(payload), rsv1),
-        0x8 => (WsFrameImpl::Close, rsv1),
+        0x8 => (WsFrameImpl::Close(None), rsv1),
         0x9 => (WsFrameImpl::Ping, rsv1),
         0xA => (WsFrameImpl::Pong, rsv1),
         _ => return Err(anyhow::anyhow!("unsupported WebSocket opcode: {opcode:#04x}")),
@@ -557,7 +560,7 @@ async fn assemble_message<S: WebsocketIo, R: FnMut(&mut [u8])>(
         // RSV1 语义校验与解压钩子仅在 std 构建参与（flate2 随 std 启用）
         #[cfg(feature = "std")]
         match msg {
-            WsFrameImpl::Close | WsFrameImpl::Ping | WsFrameImpl::Pong => {
+            WsFrameImpl::Close(_) | WsFrameImpl::Ping | WsFrameImpl::Pong => {
                 if rsv1 {
                     return Err(anyhow::anyhow!(
                         "WebSocket protocol error: RSV1 set on control frame"
@@ -577,7 +580,7 @@ async fn assemble_message<S: WebsocketIo, R: FnMut(&mut [u8])>(
         #[cfg(not(feature = "std"))]
         let _ = rsv1;
         match msg {
-            WsFrameImpl::Close => return Err(anyhow::anyhow!("WebSocket close frame received")),
+            WsFrameImpl::Close(_) => return Err(anyhow::anyhow!("WebSocket close frame received")),
             WsFrameImpl::Ping => {
                 if client_role {
                     send_client_frame(socket, WsFrameImpl::Pong, rng).await?;
@@ -670,7 +673,18 @@ async fn send_frame<S: WebsocketIo, R: FnMut(&mut [u8])>(
     rng: &mut R,
 ) -> anyhow::Result<()> {
     let (fin, opcode, payload) = match frame {
-        WsFrameImpl::Close => (true, 0x8u8, Vec::new()),
+        WsFrameImpl::Close(code_reason) => {
+            // RFC 6455 §5.5.1：载荷 = 2 字节 BE 状态码 + reason（空载荷合法）
+            let payload = match code_reason {
+                None => Vec::new(),
+                Some((code, reason)) => {
+                    let mut p = (code).to_be_bytes().to_vec();
+                    p.extend_from_slice(&reason);
+                    p
+                }
+            };
+            (true, 0x8u8, payload)
+        }
         WsFrameImpl::Ping => (true, 0x9, Vec::new()),
         WsFrameImpl::Pong => (true, 0xA, Vec::new()),
         WsFrameImpl::Binary(data) => (true, 0x2, data),
@@ -731,7 +745,7 @@ pub async fn ws_send_ping<S: WebsocketIo>(socket: &mut S) -> anyhow::Result<()> 
 }
 
 pub async fn ws_send_close<S: WebsocketIo>(socket: &mut S) -> anyhow::Result<()> {
-    send_server_frame(socket, WsFrameImpl::Close).await
+    send_server_frame(socket, WsFrameImpl::Close(None)).await
 }
 
 async fn ws_write_all<S: WebsocketIo>(socket: &mut S, data: &[u8]) -> anyhow::Result<()> {

@@ -1,3 +1,23 @@
+/// 归一化挂载路径（挂载点即路径真源）：trim 首尾空白，空串归 "/"，
+/// 补前导 '/'，去除多余尾随 '/'（根 "/" 保持不变）。
+///
+/// webrtc WS 信令 / whip_whep / jsonrpc / mcp / a2a / mercure / tus 七处
+/// 挂载统一引用本函数（历史上各有本地实现，trim 与尾斜杠处理细节不一），
+/// 语义以 webrtc/whip_whep 版为准。
+pub(crate) fn normalize_mount(mount: &str) -> String {
+    let mut path = mount.trim().to_string();
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    path
+}
+
 pub(crate) fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() || prefix == "/" {
         return Some(path);
@@ -17,7 +37,19 @@ pub(crate) fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a s
 
 #[cfg(test)]
 mod tests {
-    use super::strip_path_prefix;
+    use super::{normalize_mount, strip_path_prefix};
+
+    #[test]
+    fn normalize_mount_leading_trailing_slashes() {
+        assert_eq!(normalize_mount("/rpc"), "/rpc");
+        assert_eq!(normalize_mount("rpc"), "/rpc");
+        assert_eq!(normalize_mount("/rpc/"), "/rpc");
+        assert_eq!(normalize_mount("/rpc///"), "/rpc");
+        assert_eq!(normalize_mount(" /rpc "), "/rpc");
+        assert_eq!(normalize_mount(""), "/");
+        assert_eq!(normalize_mount("  "), "/");
+        assert_eq!(normalize_mount("/"), "/");
+    }
 
     #[test]
     fn strips_only_complete_path_segments() {

@@ -6,14 +6,14 @@
 //! content-type（application/grpc）在 h1 上不是合法 gRPC 请求，回落
 //! 普通 HTTP 管线。
 
-use super::compress::{accepts_gzip, parse_request_encoding};
+use super::compress::{accepts_gzip, parse_request_encoding, RequestCompression};
 use super::context::GrpcContext;
 use super::registry::GrpcResponse;
 use super::server_common::{
-    dispatch_request, encode_frame_raw, encode_message_frame, route_request, snapshot_headers,
-    status_fields, GrpcRequestInfo,
+    decode_stream_frame, dispatch_request, encode_frame_raw, encode_message_frame, route_request,
+    run_dispatch_streaming, snapshot_headers, status_fields, GrpcRequestInfo,
 };
-use super::status::Status;
+use super::status::{Result, Status};
 use super::wire;
 use crate::{HttpRequest, HttpResponse, HttpResponseBody};
 
@@ -56,6 +56,53 @@ pub(crate) async fn try_handle_h1(
     } else {
         req.body.as_slice()
     };
+
+    // client-streaming 方法（h1 请求体已全量缓冲）：全部请求帧一次性
+    // 馈送通道，dispatch_streaming 与馈送任务并发；响应写出共用 build_response；
+    // 判定按 dotted 规范形态（dispatch 实现统一口径，与 run_dispatch 归一一致）
+    if dispatch.is_client_streaming(&super::registry::normalize_dispatch_path(&req.url_path)) {
+        if let RequestCompression::Unsupported(name) = request_encoding {
+            return Some(build_response(
+                &info,
+                GrpcResponse::Error(Status::internal(format!(
+                    "unsupported grpc-encoding: {name}"
+                ))),
+                false,
+            ));
+        }
+        let header_gzip = matches!(request_encoding, RequestCompression::Gzip);
+        let payloads: Vec<Result<Vec<u8>>> = match wire::parse_frames(frames_body) {
+            Ok(frames) => frames
+                .iter()
+                .filter(|f| f.flag & wire::FLAG_TRAILERS == 0)
+                .map(|f| decode_stream_frame(f.flag, f.payload, header_gzip))
+                .collect(),
+            Err(e) => {
+                return Some(build_response(
+                    &info,
+                    GrpcResponse::Error(Status::internal(format!(
+                        "malformed grpc frames: {e}"
+                    ))),
+                    false,
+                ));
+            }
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            for item in payloads {
+                if tx.send(item).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let response =
+            run_dispatch_streaming(dispatch, &req.url_path, ctx, info.codec, rx).await;
+        let compress = accepts_gzip(req.get_header("grpc-accept-encoding"));
+        let mut res = build_response(&info, response, compress);
+        pipe_ctx.apply_cors_headers(&mut res, req);
+        return Some(res);
+    }
+
     let response =
         dispatch_request(dispatch, &req.url_path, &info, frames_body, request_encoding, ctx, |_| None)
             .await;
@@ -80,7 +127,8 @@ fn trailer_frame(status: &Status, text: bool) -> Vec<u8> {
     }
 }
 
-fn trailer_frame_raw(status: &Status) -> Vec<u8> {
+/// h1 状态尾帧原始字节（gRPC-Web 客户端请求侧复用同一构造规则）
+pub(crate) fn trailer_frame_raw(status: &Status) -> Vec<u8> {
     let (code, message) = status_fields(status);
     let mut payload = format!("grpc-status: {code}\r\n").into_bytes();
     if let Some(message) = message {

@@ -13,12 +13,6 @@
 
 ## 二、RPC / 数据交换类
 
-### 4. JSON-RPC 2.0 over HTTP（泛化模块）
-- 是什么：通用 RPC 信封（id/method/params/result），Ethereum、LSP-over-HTTP、大量 AI/链上 API 的事实标准。MCP 与 A2A 内部已各有一份私有实现。
-- 实现：手写。从 `mcp/jsonrpc.rs`、`a2a/jsonrpc.rs` 提取公共泛化模块（新 `jsonrpc` feature），MCP/A2A 改为复用。参考/备选：`jsonrpsee`（0.26.2，Parity 维护，server+client，2026-11 活跃），但其自带 transport 抽象偏重，potato 场景自建更轻。
-- 依托：serde_json、路由分发。
-- 规模：小。建议：高——顺带消除两份重复实现。
-
 ### 5. GraphQL over HTTP
 - 是什么：单一端点查询语言，POST/GET + `application/json`，服务端主流为 async-graphql。
 - 实现：依赖 `async-graphql`（7.2.1，8.0 在 rc，2026-12 核实极活跃）——核心层框架无关，`async_graphql::http` 模块自带 `receive_body`/查询串解析/graphql-transport-ws 帧协议助手，axum/poem 集成只是薄适配，嵌入 potato 顺理成章；客户端 `graphql-client`（0.16.1，成熟，codegen 模式无传输绑定）。
@@ -58,11 +52,6 @@
 - 实现：DNS wire 编解码依赖 `hickory-proto`（hickory-server 0.26.4 家族，2026-11 活跃）；注意 hickory-server 的 DoH 是其自建 h2/TLS 监听形态（hickory-net）非 handler trait，不可嵌入——正确做法是拿 hickory-proto 做报文编解码、RFC 8484 的 HTTP 包装手写（一个 POST/GET handler + content-type 判别，极薄）。DoH JSON API 无现成嵌入库（doh-proxy 同样自带 TLS 只能参考），手写极简。
 - 依托：普通路由、TLS。
 - 规模：小-中。建议：高——隐私 DNS 需求大，实现面窄。
-
-### 12. WebFinger（RFC 7033）
-- 是什么：`/.well-known/webfinger?resource=acct:...` 身份发现（JRD JSON），ActivityPub/Mastodon/OIDC 的前置。
-- 实现：手写，极简。
-- 规模：小。建议：高——社交协议族的钥匙。
 
 ### 13. WebPush（RFC 8030 + RFC 8291 加密 + RFC 8292 VAPID）
 - 是什么：浏览器推送三角色中的应用服务器→推送服务发送端（也有推送服务端点实现面）。
@@ -149,7 +138,7 @@
 
 ### 27. ActivityPub（W3C）
 - 是什么：联邦宇宙（Mastodon/PeerTube 等）核心协议——C2S 与 S2S 双 API，inbox/outbox 收发件箱模型。
-- 实现：依赖 `activitypub-federation`（0.6.6 stable，LemmyNet 维护，核心框架无关——对象解析/HTTP 签名/收发队列，官方 axum/actix 集成是薄适配可参考）+ WebFinger（前置第 12 项）。**许可证警示：AGPL-3.0，对 MIT 的 potato 有传染性，只能以可选 feature 分离或征得主人许可后再引入**。另注意：联邦宇宙现行的是 Cavage 草案版 HTTP Signatures，与 potato 已有的 RFC 9421 不同源，需补旧草案签名（手写不难）。老 `activitypub` crate 2020 年已死勿用。
+- 实现：依赖 `activitypub-federation`（0.6.6 stable，LemmyNet 维护，核心框架无关——对象解析/HTTP 签名/收发队列，官方 axum/actix 集成是薄适配可参考）+ WebFinger（已落实，potato `webfinger` feature）。**许可证警示：AGPL-3.0，对 MIT 的 potato 有传染性，只能以可选 feature 分离或征得主人许可后再引入**。另注意：联邦宇宙现行的是 Cavage 草案版 HTTP Signatures，与 potato 已有的 RFC 9421 不同源，需补旧草案签名（手写不难）。老 `activitypub` crate 2020 年已死勿用。
 - 规模：中-大。建议：中（联邦宇宙活跃，但许可证问题需主人先定夺）。
 
 ### 28. Matrix AppService（桥接器）
@@ -229,12 +218,6 @@
 
 ## 七、媒体类
 
-### 41. HLS / DASH 服务端（含 LL-HLS）
-- 是什么：HTTP 自适应流媒体（m3u8/mpd 播放列表 + 分段文件），LL-HLS 需阻塞播放列表 + 分段_partial。
-- 实现：手写（路由 + Range + 编解码转封装属媒体域，可用 ffmpeg 管道或 Rust 转封装 crate 另议；纯"播放列表+分段静态服务"很薄）。
-- 依托：Range（地基）、静态服务、MJPEG/WebRTC 的流媒体经验。
-- 规模：中。建议：中-高——与 WHIP/WHEP 组成完整直播链路（推流→源站→播放）。
-
 ### 42. Icecast Source 协议
 - 是什么：网络电台源站推流协议（HTTP/1.x 特殊方法 SOURCE/PUT + ice-* 头 + 元数据更新）。
 - 实现：手写，简单（分帧层加方法识别）。
@@ -258,6 +241,6 @@
 
 | 优先级 | 协议 |
 |---|---|
-| 高 | JSON-RPC 泛化（4）、WebFinger（12）、DoH（11）、OpenAI 兼容 API（31）、OTLP（32）、OIDC Provider（38）、CalDAV/CardDAV（18/19，dav-server 已内置支持） |
-| 中 | GraphQL（5）、WebPush（13）、WebSub（14）、Socket.IO（21）、STOMP（22）、Nostr（25）、AT Protocol（26）、ActivityPub（27，AGPL 许可证需先定夺）、CloudEvents（30）、Prometheus Remote Write（33）、OCI Distribution（34）、SCIM（37）、WebAuthn（39）、HLS（41）、gRPC-JSON transcoding（8） |
+| 高 | DoH（11）、OpenAI 兼容 API（31）、OTLP（32）、OIDC Provider（38）、CalDAV/CardDAV（18/19，dav-server 已内置支持） |
+| 中 | GraphQL（5）、WebPush（13）、WebSub（14）、Socket.IO（21）、STOMP（22）、Nostr（25）、AT Protocol（26）、ActivityPub（27，AGPL 许可证需先定夺）、CloudEvents（30）、Prometheus Remote Write（33）、OCI Distribution（34）、SCIM（37）、WebAuthn（39）、gRPC-JSON transcoding（8） |
 | 低 | XML-RPC（6）、SOAP（7）、OData（9）、xDS（10）、OHTTP（15）、OCSP（16）、EST（17）、JMAP（20）、MQTT over WS（23）、SignalR（24）、Matrix AppService（28）、Micropub（29）、IPP（36）、WOPI（40）、Icecast（42）、RFC 9220（2，待上游） |

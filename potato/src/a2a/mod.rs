@@ -10,27 +10,36 @@
 //! 多轮流式产出等子特性未实现。
 //!
 //! 挂载范式与 mcp 模块同款：[`A2aServer::handle_request`] 路径不匹配返回
-//! None 回落普通管线，经 `ctx.use_a2a(server)` 挂入。
+//! None 回落普通管线，经 `ctx.use_a2a(path, server)` 挂入（`path` 覆盖
+//! 构造时的默认挂载路径）。
+//!
+//! 客户端侧由 [`A2aClient`] 提供对等消费面：Agent Card 发现、message/send、
+//! message/stream SSE 两帧消费、tasks/get 与 tasks/cancel。
 
-mod jsonrpc;
+mod client;
+
+pub use client::A2aClient;
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use crate::jsonrpc::{
+    error_response, parse_body, success_response, INVALID_PARAMS, METHOD_NOT_FOUND, RpcError,
+    RpcRequest,
+};
+use crate::utils::path::normalize_mount;
 use crate::{HttpMethod, HttpRequest, HttpResponse};
 
-use jsonrpc::{error_response, parse_request, success_response, RpcRequest};
-
 /// A2A 扩展错误码：任务处于终态不可取消。
-const TASK_NOT_CANCELABLE: i64 = -32000;
+pub const TASK_NOT_CANCELABLE: i64 = -32000;
 /// A2A 扩展错误码：任务不存在。
-const TASK_NOT_FOUND: i64 = -32001;
+pub const TASK_NOT_FOUND: i64 = -32001;
 
 /// 任务终态集合（终态任务不可取消）。
 const TERMINAL_STATES: [&str; 3] = ["completed", "failed", "canceled"];
@@ -61,12 +70,15 @@ struct SkillDef {
 }
 
 /// A2A 服务端：注册技能与消息 handler，经 [`A2aServer::handle_request`]
-/// 挂入 potato 管线（如 `ctx.use_a2a(server)`）。
+/// 挂入 potato 管线（如 `ctx.use_a2a(path, server)`，`path` 覆盖构造时的
+/// 默认挂载路径）。
 ///
 /// 请求路径不等于挂载路径（含 `.well-known` 发现子路径不匹配）时返回 None
 /// 回落普通路由；匹配则完整处理并返回 Some(response)。
 pub struct A2aServer {
-    mount_path: String,
+    /// 挂载路径（RwLock 内部可变：挂载处 `use_a2a(path, ..)` 可覆盖构造
+    /// 默认值，`.well-known` 发现路径前缀同源）
+    mount_path: RwLock<String>,
     name: String,
     description: String,
     version: String,
@@ -88,15 +100,8 @@ impl A2aServer {
         description: impl Into<String>,
         version: impl Into<String>,
     ) -> Self {
-        let mut mount_path = mount_path.into();
-        if !mount_path.starts_with('/') {
-            mount_path.insert(0, '/');
-        }
-        while mount_path.len() > 1 && mount_path.ends_with('/') {
-            mount_path.pop();
-        }
         Self {
-            mount_path,
+            mount_path: RwLock::new(normalize_mount(&mount_path.into())),
             name: name.into(),
             description: description.into(),
             version: version.into(),
@@ -105,6 +110,22 @@ impl A2aServer {
             tasks: Mutex::new(HashMap::new()),
             next_id_seq: AtomicU64::new(1),
         }
+    }
+
+    /// 覆盖挂载路径（挂载处 `ctx.use_a2a(path, server)` 注册时调用，后写
+    /// 覆盖先写）：路径匹配与 `{mount}/.well-known/agent-card.json` 发现
+    /// 路径一并生效。路径自动归一化（补前导 '/'、去多余尾随 '/'）。
+    pub fn set_mount_path(&self, path: impl Into<String>) {
+        *self.mount_path.write().unwrap_or_else(|p| p.into_inner()) =
+            normalize_mount(&path.into());
+    }
+
+    /// 读当前挂载路径（锁毒化时取回内部数据继续工作）。
+    fn mount(&self) -> String {
+        self.mount_path
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// 注册技能（id 重复时后者覆盖前者，保持原位置）。
@@ -152,7 +173,8 @@ impl A2aServer {
     /// 管线入口：路径不匹配挂载路径与其 `.well-known` 发现路径返回 None
     /// （回落普通路由），匹配则完整处理并返回 Some(response)。
     pub async fn handle_request(&self, req: &mut HttpRequest) -> Option<HttpResponse> {
-        let well_known_prefix = format!("{}/.well-known/", self.mount_path);
+        let mount = self.mount();
+        let well_known_prefix = format!("{mount}/.well-known/");
         if let Some(tail) = req.url_path.as_str().strip_prefix(&well_known_prefix) {
             // 发现路径：仅 agent-card.json（新）与 agent.json（旧）命中，
             // 其余 well-known 子路径回落普通管线
@@ -163,7 +185,7 @@ impl A2aServer {
                 _ => None,
             };
         }
-        if req.url_path.as_str() != self.mount_path {
+        if req.url_path != mount {
             return None;
         }
         match req.method {
@@ -175,56 +197,43 @@ impl A2aServer {
     // ---------- HTTP 方法处理 ----------
 
     async fn handle_post(&self, req: &HttpRequest) -> HttpResponse {
-        // 1) 载荷解析：非法 UTF-8 或非法 JSON → -32700
-        let payload = std::str::from_utf8(&req.body)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let Some(payload) = payload else {
-            return json_response(&error_response(None, jsonrpc::PARSE_ERROR, "Parse error"));
+        // 1) 信封解析：非法 UTF-8/JSON → -32700，batch/形态不符 → -32600
+        //    （泛化信封 crate::jsonrpc::parse_body 统一处理）
+        let rpc = match parse_body(&req.body) {
+            Ok(rpc) => rpc,
+            Err(err) => return json_response(&error_response(None, &err)),
         };
-        // 2) batch 数组不支持 → -32600
-        if payload.is_array() {
-            return json_response(&error_response(
-                None,
-                jsonrpc::INVALID_REQUEST,
-                "batch requests are not supported",
-            ));
-        }
-        // 3) 请求对象形态校验 → -32600
-        let Some(rpc) = parse_request(&payload) else {
-            return json_response(&error_response(None, jsonrpc::INVALID_REQUEST, "Invalid Request"));
-        };
-        // 4) 通知（无 id）→ 202 Accepted 空 body
+        // 2) 通知（无 id）→ 202 Accepted 空 body
         if rpc.id.is_none() {
             return HttpResponse::empty().with_status(202);
         }
-        // 5) 方法分发；message/stream 固定 SSE 形态，其余回 JSON
+        // 3) 方法分发；message/stream 固定 SSE 形态，其余回 JSON
         if rpc.method == "message/stream" {
             return self.handle_message_stream(&rpc).await;
         }
         match self.dispatch(&rpc).await {
             Ok(result) => json_response(&success_response(rpc.id.as_ref(), result)),
-            Err((code, message)) => json_response(&error_response(rpc.id.as_ref(), code, &message)),
+            Err(err) => json_response(&error_response(rpc.id.as_ref(), &err)),
         }
     }
 
     // ---------- 方法分发 ----------
 
-    async fn dispatch(&self, rpc: &RpcRequest) -> Result<Value, (i64, String)> {
+    async fn dispatch(&self, rpc: &RpcRequest) -> Result<Value, RpcError> {
         match rpc.method.as_str() {
             "message/send" => self.handle_message_send(&rpc.params).await,
             "tasks/get" => self.handle_tasks_get(&rpc.params),
             "tasks/cancel" => self.handle_tasks_cancel(&rpc.params),
-            _ => Err((jsonrpc::METHOD_NOT_FOUND, format!("Method not found: {}", rpc.method))),
+            _ => Err(RpcError::new(METHOD_NOT_FOUND, format!("Method not found: {}", rpc.method))),
         }
     }
 
     /// message/send：即刻调 handler 得到终态 Task（completed/failed）。
-    async fn handle_message_send(&self, params: &Value) -> Result<Value, (i64, String)> {
+    async fn handle_message_send(&self, params: &Value) -> Result<Value, RpcError> {
         let Some((user_message, input)) = extract_message(params) else {
-            return Err((
-                jsonrpc::INVALID_PARAMS,
-                "message/send requires params.message with parts".to_owned(),
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "message/send requires params.message with parts",
             ));
         };
         let context_id = self.resolve_context_id(&user_message);
@@ -238,8 +247,10 @@ impl A2aServer {
         let Some((user_message, input)) = extract_message(&rpc.params) else {
             return json_response(&error_response(
                 rpc.id.as_ref(),
-                jsonrpc::INVALID_PARAMS,
-                "message/stream requires params.message with parts",
+                &RpcError::new(
+                    INVALID_PARAMS,
+                    "message/stream requires params.message with parts",
+                ),
             ));
         };
         let context_id = self.resolve_context_id(&user_message);
@@ -297,32 +308,29 @@ impl A2aServer {
     }
 
     /// tasks/get：内存任务表回放；未命中 → -32001。
-    fn handle_tasks_get(&self, params: &Value) -> Result<Value, (i64, String)> {
+    fn handle_tasks_get(&self, params: &Value) -> Result<Value, RpcError> {
         let Some(task_id) = params.get("taskId").and_then(Value::as_str) else {
-            return Err((jsonrpc::INVALID_PARAMS, "tasks/get requires params.taskId".to_owned()));
+            return Err(RpcError::new(INVALID_PARAMS, "tasks/get requires params.taskId"));
         };
         match self.tasks.lock().unwrap().get(task_id) {
             Some(task) => Ok(task.clone()),
-            None => Err((TASK_NOT_FOUND, "Task not found".to_owned())),
+            None => Err(RpcError::new(TASK_NOT_FOUND, "Task not found")),
         }
     }
 
     /// tasks/cancel：终态任务 → -32000；未终态 → 置 canceled 返回
     /// （同步实现里任务即刻终态，此路径为语义正确的最小实现）。
-    fn handle_tasks_cancel(&self, params: &Value) -> Result<Value, (i64, String)> {
+    fn handle_tasks_cancel(&self, params: &Value) -> Result<Value, RpcError> {
         let Some(task_id) = params.get("taskId").and_then(Value::as_str) else {
-            return Err((
-                jsonrpc::INVALID_PARAMS,
-                "tasks/cancel requires params.taskId".to_owned(),
-            ));
+            return Err(RpcError::new(INVALID_PARAMS, "tasks/cancel requires params.taskId"));
         };
         let mut tasks = self.tasks.lock().unwrap();
         let Some(task) = tasks.get_mut(task_id) else {
-            return Err((TASK_NOT_FOUND, "Task not found".to_owned()));
+            return Err(RpcError::new(TASK_NOT_FOUND, "Task not found"));
         };
         let state = task["status"]["state"].as_str().unwrap_or_default();
         if TERMINAL_STATES.contains(&state) {
-            return Err((TASK_NOT_CANCELABLE, "Task not cancelable".to_owned()));
+            return Err(RpcError::new(TASK_NOT_CANCELABLE, "Task not cancelable"));
         }
         task["status"]["state"] = json!("canceled");
         Ok(task.clone())

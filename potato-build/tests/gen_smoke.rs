@@ -203,3 +203,35 @@ fn unknown_import_wkt_ok() {
         .unwrap();
     assert!(code.contains("::std::time::Duration"));
 }
+
+#[test]
+fn len_templates_no_double_count() {
+    // 2026-12-03 rrs→ds 实测回归（对端 prost 报 buffer underflow）：
+    // wire::ld_len(x) 语义是「长度前缀 varint + 载荷」两段合一，encoded_len
+    // 模板不得再叠加一次载荷——旧模板 packed 标量 `ld_len(payload) + payload`、
+    // map 条目 `ld_len(entry) + entry` 均双计，令子消息长度前缀虚大
+    // （Int32Values 声明 14 实写 8，对端按声明长度切片即越界）。
+    let code = Builder::new()
+        .add_proto_str("demo.proto", GREETER)
+        .generate_to_string()
+        .unwrap();
+    // packed 标量：payload 只能在 ld_len 参数里出现一次
+    assert!(!code.contains("+ payload;"), "packed 标量 encoded_len 双计 payload");
+    assert!(
+        code.lines().any(|l| l.contains("wire::ld_len(payload);")),
+        "packed 标量 encoded_len 应为 tag_len + ld_len(payload)"
+    );
+    // map 条目：ld_len(入口内 tag_len(1)+k+tag_len(2)+val) 之后不得重复拼接同段
+    let map_lines: Vec<&str> = code
+        .lines()
+        .filter(|l| l.contains("tag_len(6)") && l.contains("ld_len("))
+        .collect();
+    assert!(!map_lines.is_empty(), "GREETER addrs map 的 encoded_len 行缺失");
+    for line in map_lines {
+        assert_eq!(
+            line.matches("wire::tag_len(1) +").count(),
+            1,
+            "map 条目 encoded_len 双计 entry 载荷: {line}"
+        );
+    }
+}

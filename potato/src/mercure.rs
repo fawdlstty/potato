@@ -10,18 +10,20 @@
 //!   直接推送（不走 HTTP 鉴权）。
 //!
 //! 事件 id 全 hub 单调递增；历史环缓冲容量经 [`MercureHub::set_history_size`]
-//! 调整，超限丢弃最老。挂载经 `ctx.use_custom` 接入管线：
-//! `handle_request` 路径不匹配返回 `None`，匹配则完整处理并返回 `Some(res)`。
+//! 调整，超限丢弃最老。挂载经 `ctx.use_mercure(path, hub)` 接入管线
+//! （`path` 覆盖构造时的默认挂载路径）：`handle_request` 路径不匹配返回
+//! `None`，匹配则完整处理并返回 `Some(res)`。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::fmt::Write as _;
 
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use crate::utils::path::normalize_mount;
 use crate::utils::string::StringExt;
 use crate::{HttpMethod, HttpRequest, HttpResponse};
 
@@ -84,7 +86,9 @@ enum AuthCheck {
 
 /// Mercure hub 实例：挂载到管线后处理订阅与发布，也可服务端直接推送。
 pub struct MercureHub {
-    mount_path: String,
+    /// 挂载路径（RwLock 内部可变：挂载处 `use_mercure(path, ..)` 可覆盖
+    /// 构造默认值，路径匹配与发现 Link 头都读该值）
+    mount_path: RwLock<String>,
     jwt_secret: String,
     anonymous_subscribe: bool,
     anonymous_publish: bool,
@@ -144,23 +148,12 @@ fn format_event(id: u64, event_type: Option<&str>, retry: Option<u64>, data: &st
     out.into_bytes()
 }
 
-/// 挂载路径规范化：补前导 `/`、去尾随 `/`。
-fn normalize_mount(mut path: String) -> String {
-    if path.len() > 1 && path.ends_with('/') {
-        path.pop();
-    }
-    if !path.starts_with('/') {
-        path.insert(0, '/');
-    }
-    path
-}
-
 impl MercureHub {
     /// 创建 hub：`mount_path` 为挂载路径（如 `/hub`），`jwt_secret` 为 HS256
     /// 密钥。默认不允许 anonymous 订阅/发布，历史缓冲 1024 条。
     pub fn new(mount_path: impl Into<String>, jwt_secret: impl Into<String>) -> Self {
         Self {
-            mount_path: normalize_mount(mount_path.into()),
+            mount_path: RwLock::new(normalize_mount(&mount_path.into())),
             jwt_secret: jwt_secret.into(),
             anonymous_subscribe: false,
             anonymous_publish: false,
@@ -168,6 +161,22 @@ impl MercureHub {
             state: Mutex::new(HubState::default()),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// 覆盖挂载路径（挂载处 `ctx.use_mercure(path, hub)` 注册时调用，后写
+    /// 覆盖先写）：路径匹配与订阅响应的 `mercure-hub` 发现 Link 头一并
+    /// 生效。路径自动归一化（补前导 '/'、去多余尾随 '/'）。
+    pub fn set_mount_path(&self, path: impl Into<String>) {
+        *self.mount_path.write().unwrap_or_else(|p| p.into_inner()) =
+            normalize_mount(&path.into());
+    }
+
+    /// 读当前挂载路径（锁毒化时取回内部数据继续工作）。
+    fn mount(&self) -> String {
+        self.mount_path
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// 开关 anonymous 订阅/发布（默认双 false：无 JWT 一律 401）。
@@ -203,7 +212,7 @@ impl MercureHub {
 
     /// 管线挂载入口：路径不匹配本挂载 → `None`；匹配 → 完整处理返回响应。
     pub async fn handle_request(&self, req: &mut HttpRequest) -> Option<HttpResponse> {
-        if &req.url_path[..] != self.mount_path.as_str() {
+        if req.url_path != self.mount() {
             return None;
         }
         match req.method {
@@ -341,7 +350,7 @@ impl MercureHub {
         let mut res = HttpResponse::sse(rx);
         res.add_header(
             "Link".into(),
-            format!("<{}>; rel=\"mercure-hub\"", self.mount_path).into(),
+            format!("<{}>; rel=\"mercure-hub\"", self.mount()).into(),
         );
         res
     }

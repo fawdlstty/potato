@@ -2,8 +2,9 @@
 //!
 //! [`GrpcChannel`] 管理到目标的 h2 连接（断线重连一次）与默认 metadata；
 //! 生成的 `XxxClient` 把打散参数重组进消息 struct、帧封装后经本通道
-//! 收发，trailers 里的 `grpc-status` 判定成败。unary 与 server-streaming
-//! 两形态；client-streaming/bidi 尚未实现。
+//! 收发，trailers 里的 `grpc-status` 判定成败。unary、server-streaming、
+//! client-streaming 与 bidi 四形态；Connect RPC 客户端（connect.rs）与
+//! gRPC-Web 客户端（web_client.rs）复用本模块的连接与会话管理。
 
 use super::compress::gzip_decompress;
 use super::status::{status_from_http_code, Result, Status};
@@ -123,20 +124,46 @@ impl GrpcChannel {
     fn framed_request(&self, path: &str, payload: &[u8]) -> (http::Request<()>, Bytes) {
         let mut body = Vec::with_capacity(wire::frame_len(payload.len()));
         wire::write_frame(&mut body, wire::FLAG_DATA, payload);
+        (self.request_head(path, "application/grpc+proto", &[]), Bytes::from(body))
+    }
 
+    /// 请求头构建（POST + content-type + te + 内置/用户 metadata + 附加头）。
+    /// Connect 客户端经 content_type / extra_headers 走同一条会话。
+    pub(crate) fn request_head(
+        &self,
+        path: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> http::Request<()> {
         let scheme = if self.inner.tls { "https" } else { "http" };
         let uri = format!("{}://{}:{}{}", scheme, self.inner.host, self.inner.port, path);
         let mut builder = http::Request::builder()
             .method(http::Method::POST)
             .uri(uri)
-            .header("content-type", "application/grpc+proto")
+            .header("content-type", content_type)
             .header("te", "trailers")
             .header("grpc-accept-encoding", "gzip, identity");
         for (k, v) in &self.metadata {
             builder = builder.header(k.as_str(), v.as_str());
         }
-        let request = builder.body(()).expect("valid grpc request");
-        (request, Bytes::from(body))
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        builder.body(()).expect("valid grpc request")
+    }
+
+    /// 打开一条不带请求体的流（client-streaming / bidi：请求消息由
+    /// 后台泵逐帧发送）。
+    async fn open_stream(
+        &self,
+        path: &str,
+    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>)> {
+        let mut sender = self.ready_sender().await?;
+        let request = self.request_head(path, "application/grpc+proto", &[]);
+        let (response_future, stream) = sender
+            .send_request(request, false)
+            .map_err(|e| Status::unavailable(format!("grpc send failed: {e}")))?;
+        Ok((response_future, stream))
     }
 
     /// 发送请求（含一次断线重连重试），返回响应 future。
@@ -174,6 +201,38 @@ impl GrpcChannel {
         finish_unary_response(response).await
     }
 
+    /// 自定义 content-type 的单发请求（Connect RPC 客户端复用本通道的
+    /// 连接管理与重试语义；body 原样为请求体，无 gRPC 帧）。
+    pub(crate) async fn send_custom(
+        &self,
+        path: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> Result<http::Response<h2::RecvStream>> {
+        let mut attempt = 0;
+        loop {
+            let mut sender = self.ready_sender().await?;
+            let request = self.request_head(path, content_type, extra_headers);
+            match sender.send_request(request, false) {
+                Ok((response_future, mut stream)) => {
+                    if stream.send_data(body.clone(), true).is_err() {
+                        return Err(Status::unavailable("stream closed before send"));
+                    }
+                    return response_future
+                        .await
+                        .map_err(|e| Status::unavailable(format!("response failed: {e}")));
+                }
+                Err(_) if attempt == 0 => {
+                    // 会话僵死（ready 未感知）：丢弃重连一次
+                    self.lock_session().take();
+                    attempt += 1;
+                }
+                Err(e) => return Err(Status::unavailable(format!("send failed: {e}"))),
+            }
+        }
+    }
+
     /// server-streaming 调用：返回逐消息字节流（生成客户端再解码）。
     pub async fn invoke_server_streaming(
         &self,
@@ -184,11 +243,57 @@ impl GrpcChannel {
         spawn_response_stream(response).await
     }
 
+    /// client-streaming 调用：请求消息流逐帧发送（每个消息一帧），请求侧
+    /// 以 END_STREAM 收尾后取首个响应消息帧。请求流中的 `Err` 项语义为
+    /// 「以该 Status 中止本 RPC」：请求侧干净半关闭后直接返回该错误。
+    pub async fn invoke_client_streaming(
+        &self,
+        path: &str,
+        requests: Streaming<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let (response_future, stream) = self.open_stream(path).await?;
+        let abort_status = spawn_request_pump(stream, requests).await
+            .map_err(|e| Status::unavailable(format!("grpc request pump failed: {e}")))?;
+        if let Some(status) = abort_status {
+            return Err(status);
+        }
+        let response = response_future
+            .await
+            .map_err(|e| Status::unavailable(format!("grpc response failed: {e}")))?;
+        finish_unary_response(response).await
+    }
+
+    /// bidi-streaming 调用：请求流后台逐帧发送，响应逐消息字节流并发返回。
+    /// 请求流中的 `Err` 项 = 请求侧干净半关闭（响应侧交由服务端收尾裁决）。
+    pub async fn invoke_bidi_streaming(
+        &self,
+        path: &str,
+        requests: Streaming<Vec<u8>>,
+    ) -> Result<Streaming<Vec<u8>>> {
+        let (response_future, stream) = self.open_stream(path).await?;
+        tokio::spawn(async move {
+            spawn_request_pump_inner(stream, requests).await;
+        });
+        let response = response_future
+            .await
+            .map_err(|e| Status::unavailable(format!("grpc response failed: {e}")))?;
+        spawn_response_stream(response).await
+    }
+
     /// 调用级附加 metadata（覆盖同名默认值）；返回携带覆盖头的轻量
     /// 客户端句柄（共享底层连接）。
     pub fn with_metadata(&self, kv: &[(&str, &str)]) -> GrpcChannel {
         let mut cloned = self.clone();
         cloned.append_metadata(kv);
+        cloned
+    }
+
+    /// 调用级 `grpc-timeout`（gRPC 规范头；服务端超时回
+    /// DEADLINE_EXCEEDED）。
+    pub fn with_grpc_timeout(&self, timeout: std::time::Duration) -> GrpcChannel {
+        let mut cloned = self.clone();
+        let header = grpc_timeout_header(timeout);
+        cloned.append_metadata(&[("grpc-timeout", header.as_str())]);
         cloned
     }
 
@@ -343,6 +448,68 @@ fn take_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
     Some((flag, payload))
 }
 
+/// 请求侧后台泵：请求流逐消息加帧发送（h2 流控感知），流结束后以空
+/// DATA + END_STREAM 半关闭。请求流中的 `Err` 项 = 以该 Status 中止：
+/// 停止发送、半关闭并把状态带回调用方。返回 `Some(Status)` = 中止状态。
+fn spawn_request_pump(
+    stream: h2::SendStream<Bytes>,
+    requests: Streaming<Vec<u8>>,
+) -> tokio::task::JoinHandle<Option<Status>> {
+    tokio::spawn(spawn_request_pump_inner(stream, requests))
+}
+
+async fn spawn_request_pump_inner(mut stream: h2::SendStream<Bytes>, mut requests: Streaming<Vec<u8>>) -> Option<Status> {
+    let mut abort: Option<Status> = None;
+    while let Some(item) = requests.recv().await {
+        match item {
+            Ok(payload) => {
+                let mut frame = Vec::with_capacity(wire::frame_len(payload.len()));
+                wire::write_frame(&mut frame, wire::FLAG_DATA, &payload);
+                if super::server_h2::send_data_all(&mut stream, Bytes::from(frame))
+                    .await
+                    .is_err()
+                {
+                    // 对端已收尾/连接失效：静默结束（响应侧裁决最终状态）
+                    return abort;
+                }
+            }
+            Err(status) => {
+                abort = Some(status);
+                break;
+            }
+        }
+    }
+    // 半关闭请求侧（gRPC 客户端不发请求 trailers；空 DATA + END_STREAM
+    // 即规范允许的请求结束形态）
+    let _ = stream.send_data(Bytes::new(), true);
+    abort
+}
+
+/// Duration -> `grpc-timeout` 头值（≤8 位数字 + 单位 H/M/S/m/u/n，规范
+/// 上限 8 位数；按能容纳的最大单位取整，超长钳到 99999999H）。
+pub(crate) fn grpc_timeout_header(d: std::time::Duration) -> String {
+    const MAX: u128 = 99_999_999;
+    if d.is_zero() {
+        return "0n".to_string();
+    }
+    let nanos = d.as_nanos();
+    const UNITS: [(&str, u128); 6] = [
+        ("H", 3_600_000_000_000),
+        ("M", 60_000_000_000),
+        ("S", 1_000_000_000),
+        ("m", 1_000_000),
+        ("u", 1_000),
+        ("n", 1),
+    ];
+    for (suffix, unit_nanos) in UNITS {
+        let value = nanos / unit_nanos;
+        if (1..=MAX).contains(&value) {
+            return format!("{value}{suffix}");
+        }
+    }
+    "99999999H".to_string()
+}
+
 fn status_from_headers(headers: &http::HeaderMap) -> Option<Status> {
     let code = headers
         .get("grpc-status")
@@ -357,7 +524,7 @@ fn status_from_headers(headers: &http::HeaderMap) -> Option<Status> {
 }
 
 /// grpc-message 的最小 percent-decode（与编码侧对应）
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

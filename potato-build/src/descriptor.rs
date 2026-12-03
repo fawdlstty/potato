@@ -337,7 +337,7 @@ fn service_descriptor(
             input_type: Some(resolve_type(syms, pkg, &r.input)?),
             output_type: Some(resolve_type(syms, pkg, &r.output)?),
             server_streaming: r.server_stream.then_some(true),
-            // client-streaming rpc 在 resolve 阶段已拒绝，描述符无需表达
+            client_streaming: r.client_stream.then_some(true),
             ..Default::default()
         });
     }

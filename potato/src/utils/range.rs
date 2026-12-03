@@ -177,6 +177,147 @@ fn parse_range_spec_part(part: &str, size: u64) -> RangePart {
     })
 }
 
+// ---------------------------------------------------------------------------
+// 响应侧解析（客户端消费 206 响应用）
+// ---------------------------------------------------------------------------
+
+/// `Content-Range` 响应头解析结果（206 单区间形态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentRange {
+    /// 起始偏移（含）。
+    pub start: u64,
+    /// 结束偏移（含）。
+    pub end: u64,
+    /// 资源总字节数；`bytes x-y/*` 形态（总长未知）为 None。
+    pub total: Option<u64>,
+}
+
+/// 解析 `Content-Range` 响应头值：`bytes {start}-{end}/{total}`。
+/// `*` 形态（`bytes */1234` 或 `bytes */*`）按非法返回错误（响应侧单区间
+/// 消费只认完整区间形态）；非 `bytes` 单位同样拒绝。
+pub fn parse_content_range(header: &str) -> anyhow::Result<ContentRange> {
+    let header = header.trim();
+    let spec = header
+        .strip_prefix("bytes")
+        .ok_or_else(|| anyhow::anyhow!("unsupported content-range unit"))?
+        .trim_start();
+    let (range_part, total_part) = spec
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("content-range missing '/'"))?;
+    let (start, end) = range_part
+        .split_once('-')
+        .ok_or_else(|| anyhow::anyhow!("content-range missing '-'"))?;
+    let start: u64 = start
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid content-range start"))?;
+    let end: u64 = end
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid content-range end"))?;
+    if end < start {
+        anyhow::bail!("content-range end < start");
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        s => Some(
+            s.parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("invalid content-range total"))?,
+        ),
+    };
+    if let Some(t) = total {
+        if end >= t {
+            anyhow::bail!("content-range end out of total bounds");
+        }
+    }
+    Ok(ContentRange { start, end, total })
+}
+
+/// multipart/byteranges 响应的单一分段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByterangePart {
+    /// 段区间起始偏移（含，取自段头 `Content-Range`）。
+    pub start: u64,
+    /// 段区间结束偏移（含）。
+    pub end: u64,
+    /// 段体字节。
+    pub data: Vec<u8>,
+}
+
+/// 拆解 multipart/byteranges 响应体（206 多区间）：boundary 取自响应
+/// Content-Type 参数段，逐段解析头区 `Content-Range` 并提取段体。
+/// 单区间响应（非 multipart）返回错误——调用方按响应 Content-Type 分流。
+pub fn parse_multipart_byteranges(content_type: &str, body: &[u8]) -> anyhow::Result<Vec<ByterangePart>> {
+    let boundary = content_type
+        .split(';')
+        .skip(1)
+        .find_map(|param| {
+            let param = param.trim();
+            param
+                .strip_prefix("boundary=")
+                .map(|b| b.trim_matches('"').to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("content-type missing boundary parameter"))?;
+    let dash_boundary = format!("--{boundary}");
+    let mut parts = Vec::new();
+    // 逐段扫描：定位 --boundary 行 → 跳过到头区 → 解析 Content-Range →
+    // 空行后取体至下一个 --boundary 行
+    let mut cursor = 0usize;
+    while let Some(pos) = find_subsequence(&body[cursor..], dash_boundary.as_bytes()) {
+        let seg_start = cursor + pos + dash_boundary.len();
+        // 终结 boundary（--boundary--）即扫描结束
+        if body.get(seg_start..seg_start + 2) == Some(b"--") {
+            break;
+        }
+        // 跳过 boundary 行的 CRLF
+        let after_boundary = seg_start + 2;
+        let head_start = after_boundary;
+        // 找段体起点：头区与体以 CRLFCRLF 分隔
+        let Some(body_off) = find_subsequence(&body[head_start..], b"\r\n\r\n") else {
+            anyhow::bail!("byteranges part header not terminated");
+        };
+        let head = String::from_utf8_lossy(&body[head_start..head_start + body_off]).into_owned();
+        let content_range = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-range")
+                    .then(|| v.trim().to_string())
+            })
+            .ok_or_else(|| anyhow::anyhow!("byteranges part missing Content-Range"))?;
+        let range = parse_content_range(&content_range)?;
+        let data_start = head_start + body_off + 4;
+        // 段体至下一个 boundary 行前（去掉尾部 CRLF）
+        let rest = &body[data_start..];
+        let Some(next) = find_subsequence(rest, dash_boundary.as_bytes()) else {
+            anyhow::bail!("byteranges part body not terminated");
+        };
+        let mut data_end = next;
+        if rest[..next].ends_with(b"\r\n") {
+            data_end -= 2;
+        }
+        parts.push(ByterangePart {
+            start: range.start,
+            end: range.end,
+            data: rest[..data_end].to_vec(),
+        });
+        cursor = data_start + next;
+    }
+    if parts.is_empty() {
+        anyhow::bail!("no byteranges parts found");
+    }
+    Ok(parts)
+}
+
+/// 子序列查找（朴素实现；byteranges 段数有 MAX_RANGES 上限，规模有限）
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

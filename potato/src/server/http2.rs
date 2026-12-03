@@ -522,7 +522,9 @@ async fn handle_websocket_over_h2(
                     break;
                 }
             }
-            // close 帧或链路断开：会话结束
+            // close 帧：recv 已自动回握手，会话结束
+            Ok(crate::WsFrame::Close(_)) => break,
+            // 链路断开：会话结束
             Err(_) => break,
         }
     }

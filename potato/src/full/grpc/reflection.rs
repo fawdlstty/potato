@@ -45,6 +45,13 @@ static REFLECTION_PATHS: [&str; 2] = [
     "/.grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
 ];
 
+/// 客户端发射路径（标准 gRPC wire 形态，无前导点）：与 tonic 等标准服务端
+/// 路由互通；对 potato 服务端经 lookup 的标准→dotted 回落命中。
+static REFLECTION_CLIENT_PATHS: [&str; 2] = [
+    "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
+    "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+];
+
 /// 文件名 -> FileDescriptorProto 序列化字节。
 static FILE_DESCRIPTORS: LazyLock<HashMap<&'static str, &'static [u8]>> =
     LazyLock::new(|| pb::POTATO_FILE_DESCRIPTORS.iter().map(|(n, b)| (*n, *b)).collect());
@@ -292,6 +299,99 @@ fn visit_deps(name: &str, order: &mut Vec<String>, visited: &mut HashSet<String>
     }
     order.push(name.to_string());
     true
+}
+
+// ---------- 客户端 ----------
+
+/// Server Reflection 查询客户端：`list_services` / `file_by_filename` /
+/// `file_containing_symbol` 三个查询的便捷封装（单请求消息 -> 单响应
+/// 消息，经 [`GrpcChannel`](crate::grpc::GrpcChannel) unary invoke 收发；
+/// 默认请求 v1alpha 路径，v1 服务器 wire 形态一致、同形应答）。查询未
+/// 命中回 NOT_FOUND Status（服务端 ErrorResponse 的映射）。
+pub struct ReflectionClient {
+    channel: crate::grpc::GrpcChannel,
+}
+
+impl ReflectionClient {
+    /// 基于既有通道构造（共享连接与默认 metadata）。
+    pub fn new(channel: crate::grpc::GrpcChannel) -> Self {
+        Self { channel }
+    }
+
+    /// 从 URL 构造（`http://host:port` h2c / `https://host:port` TLS）。
+    pub fn connect(url: &str) -> Result<Self> {
+        Ok(Self {
+            channel: crate::grpc::GrpcChannel::connect(url)?,
+        })
+    }
+
+    /// 列出服务器全部 gRPC 服务名（服务端已排序去重）。
+    pub async fn list_services(&self) -> Result<Vec<String>> {
+        let resp = self
+            .call(MessageRequest::ListServices(String::new()))
+            .await?;
+        match resp.message_response {
+            Some(MessageResponse::ListServicesResponse(services)) => Ok(services
+                .service
+                .into_iter()
+                .filter_map(|s| s.name)
+                .collect()),
+            Some(MessageResponse::ErrorResponse(err)) => Err(error_response_status(&err)),
+            _ => Err(Status::internal("reflection: missing message_response")),
+        }
+    }
+
+    /// 按文件名查询描述符：返回目标文件 + 全部传递依赖的
+    /// FileDescriptorProto 字节（依赖序）。
+    pub async fn file_by_filename(&self, filename: &str) -> Result<Vec<Vec<u8>>> {
+        let resp = self
+            .call(MessageRequest::FileByFilename(filename.to_string()))
+            .await?;
+        match resp.message_response {
+            Some(MessageResponse::FileDescriptorResponse(fdr)) => {
+                Ok(fdr.file_descriptor_proto.into_iter().collect())
+            }
+            Some(MessageResponse::ErrorResponse(err)) => Err(error_response_status(&err)),
+            _ => Err(Status::internal("reflection: missing message_response")),
+        }
+    }
+
+    /// 按符号全名（message/enum/service）查询所属文件描述符闭包。
+    pub async fn file_containing_symbol(&self, symbol: &str) -> Result<Vec<Vec<u8>>> {
+        let resp = self
+            .call(MessageRequest::FileContainingSymbol(symbol.to_string()))
+            .await?;
+        match resp.message_response {
+            Some(MessageResponse::FileDescriptorResponse(fdr)) => {
+                Ok(fdr.file_descriptor_proto.into_iter().collect())
+            }
+            Some(MessageResponse::ErrorResponse(err)) => Err(error_response_status(&err)),
+            _ => Err(Status::internal("reflection: missing message_response")),
+        }
+    }
+
+    async fn call(&self, message_request: MessageRequest) -> Result<ServerReflectionResponse> {
+        let request = ServerReflectionRequest {
+            host: Some(String::new()),
+            message_request: Some(message_request),
+        };
+        let mut buf = Vec::with_capacity(request.encoded_len());
+        request.encode(&mut buf);
+        let payload = self
+            .channel
+            .invoke_unary(REFLECTION_CLIENT_PATHS[0], buf)
+            .await?;
+        ServerReflectionResponse::decode(&payload)
+            .map_err(|e| Status::internal(format!("decode reflection response failed: {e}")))
+    }
+}
+
+/// ErrorResponse -> Status（error_code 缺失按 UNKNOWN）。
+fn error_response_status(err: &ErrorResponse) -> Status {
+    Status::new(
+        err.error_code.unwrap_or(Status::UNKNOWN as i32) as u32,
+        err.error_message.clone().unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

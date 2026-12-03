@@ -200,7 +200,8 @@ pub(crate) fn encode_message_frame(text: bool, payload: Vec<u8>, compress: bool)
     }
 }
 
-/// 执行分发：注入 GrpcContext（task-local）、按 grpc-timeout 限时。
+/// 执行分发：注入 GrpcContext（task-local）、按 grpc-timeout 限时；
+/// path 先归一为 dotted 注册键规范形态（分发实现统一口径）。
 pub(crate) async fn run_dispatch(
     dispatch: GrpcDispatchRef,
     path: &str,
@@ -209,7 +210,8 @@ pub(crate) async fn run_dispatch(
     payload: Vec<u8>,
 ) -> GrpcResponse {
     let timeout = ctx.grpc_timeout();
-    let future = dispatch.dispatch(path, ctx.clone(), codec, payload);
+    let path = super::registry::normalize_dispatch_path(path);
+    let future = dispatch.dispatch(&path, ctx.clone(), codec, payload);
     let scoped = super::context::run_with_context(ctx, future);
     match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, scoped).await {
@@ -219,6 +221,44 @@ pub(crate) async fn run_dispatch(
             )),
         },
         None => scoped.await,
+    }
+}
+
+/// client-streaming 分发：与 run_dispatch 同一套上下文注入与限时语义，
+/// 入参换成原始帧载荷的逐消息通道；path 同样归一为 dotted 规范形态。
+pub(crate) async fn run_dispatch_streaming(
+    dispatch: GrpcDispatchRef,
+    path: &str,
+    ctx: GrpcContext,
+    codec: MessageCodec,
+    requests: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+) -> GrpcResponse {
+    let timeout = ctx.grpc_timeout();
+    let path = super::registry::normalize_dispatch_path(path);
+    let future = dispatch.dispatch_streaming(&path, ctx.clone(), codec, requests);
+    let scoped = super::context::run_with_context(ctx, future);
+    match timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, scoped).await {
+            Ok(response) => response,
+            Err(_elapsed) => GrpcResponse::Error(Status::deadline_exceeded(
+                "grpc-timeout exceeded before response completed",
+            )),
+        },
+        None => scoped.await,
+    }
+}
+
+/// client-streaming 单帧载荷解码：压缩以帧标志位优先，请求头
+/// grpc-encoding: gzip 声明作双保险（与 unary extract 行为一致）。
+pub(crate) fn decode_stream_frame(
+    flag: u8,
+    payload: &[u8],
+    header_gzip: bool,
+) -> Result<Vec<u8>> {
+    if flag & wire::FLAG_COMPRESSED != 0 || header_gzip {
+        gzip_decompress(payload)
+    } else {
+        Ok(payload.to_vec())
     }
 }
 

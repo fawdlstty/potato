@@ -1191,8 +1191,29 @@ pub struct Websocket {
 
 impl Websocket {
     pub async fn connect(url: &str, args: Vec<Headers>) -> anyhow::Result<Self> {
+        Self::connect_with_options(url, args, WebsocketOptions::default()).await
+    }
+
+    /// 带连接选项的客户端拨号：wss/ws scheme、TLS 配置、代理、子协议
+    /// 校验、连接级压缩协商
+    pub async fn connect_with_options(
+        url: &str,
+        args: Vec<Headers>,
+        opts: WebsocketOptions,
+    ) -> anyhow::Result<Self> {
         let mut sess = Session::new();
-        let mut req = sess.new_request(HttpMethod::GET, url).await?;
+        if let Some(cfg) = &opts.tls {
+            sess.set_tls_config(cfg.clone());
+        }
+        if let Some(proxy) = &opts.proxy {
+            sess.set_proxy_config(proxy.clone());
+        }
+        if let Some(d) = opts.connect_timeout {
+            sess.set_connect_timeout(d);
+        }
+        // wss/ws scheme 归一化（wss → TLS 443；此前静默按明文处理属正确性缺陷）
+        let normalized = normalize_ws_url_scheme(url);
+        let mut req = sess.new_request(HttpMethod::GET, &normalized).await?;
         for arg in args.into_iter() {
             req.apply_header(arg);
         }
@@ -1203,9 +1224,18 @@ impl Websocket {
         let random_bytes: [u8; 16] = rand::random();
         let key = base64::engine::general_purpose::STANDARD.encode(random_bytes);
         req.apply_header(Headers::Sec_WebSocket_Key(key));
+        // 子协议候选：随握手携带，响应必须命中其一
+        if !opts.protocols.is_empty() {
+            req.apply_header(Headers::Custom((
+                "Sec-WebSocket-Protocol".to_string(),
+                opts.protocols.join(", "),
+            )));
+        }
         // RFC 7692：开关开启时随握手携带 permessage-deflate offer；是否启
         // 用以响应头确认（服务端可拒绝扩展，拒绝则按普通 WS 连接走）。
-        let want_deflate = ServerConfig::get_ws_permessage_deflate();
+        let want_deflate = opts
+            .permessage_deflate
+            .unwrap_or_else(ServerConfig::get_ws_permessage_deflate);
         if want_deflate {
             req.apply_header(Headers::Custom((
                 "Sec-WebSocket-Extensions".to_string(),
@@ -1220,19 +1250,42 @@ impl Websocket {
             };
             Err(anyhow!("Server return code[{}]: {body_str}", res.http_code))?;
         }
+        // 子协议响应校验：请求有候选时，响应未选或选了候选之外的都是
+        // 协商失败（RFC 6455 §4.1：响应值必须为请求候选之一）
+        if !opts.protocols.is_empty() {
+            match res.get_header("Sec-WebSocket-Protocol") {
+                Some(chosen) => {
+                    let chosen = chosen.trim();
+                    if !opts
+                        .protocols
+                        .iter()
+                        .any(|candidate| candidate.trim() == chosen)
+                    {
+                        Err(anyhow!(
+                            "server selected unexpected subprotocol: {chosen}"
+                        ))?;
+                    }
+                }
+                None => Err(anyhow!(
+                    "server did not select any requested subprotocol"
+                ))?,
+            }
+        }
         let deflate = want_deflate
             && res
                 .get_header("Sec-WebSocket-Extensions")
                 .map(accepts_permessage_deflate)
                 .unwrap_or(false);
-        let stream = sess
+        let mut sess_impl = sess
             .sess_impl
-            .ok_or_else(|| anyhow!("session impl is null"))?
-            .stream;
-        let stream = Arc::new(Mutex::new(stream));
+            .ok_or_else(|| anyhow!("session impl is null"))?;
+        let stream = Arc::new(Mutex::new(sess_impl.stream));
+        // 101 响应同 TCP 段捎带的 WS 帧字节回填帧读缓冲（客户端侧根治：
+        // 这些字节此前随会话丢弃，服务端快发首帧时客户端帧解析整体错位）
+        let rbuf = std::mem::take(&mut sess_impl.upgraded_residual);
         Ok(Self {
             stream,
-            rbuf: Vec::new(),
+            rbuf,
             is_client: true,
             deflate,
         })
@@ -1354,7 +1407,7 @@ impl Websocket {
             0x8..=0xA if rsv1 => Err(anyhow::Error::msg(
                 "WebSocket protocol error: RSV1 set on control frame",
             )),
-            0x8 => Ok((WsFrameImpl::Close, false)),
+            0x8 => Ok((WsFrameImpl::Close(parse_close_payload(&payload)), false)),
             0x9 => Ok((WsFrameImpl::Ping, false)),
             0xA => Ok((WsFrameImpl::Pong, false)),
             _ => Err(anyhow::Error::msg("unsupported opcode")),
@@ -1439,7 +1492,18 @@ impl Websocket {
                 }
             }
             match frame {
-                WsFrameImpl::Close => return Err(anyhow::Error::msg("close frame")),
+                WsFrameImpl::Close(code_reason) => {
+                    // RFC 6455 §5.5.1：收到 Close 回握手（原样码或 1000，best-effort），
+                    // 以 Ok(Close) 通知调用方（连接此后即关闭）
+                    let _ = self
+                        .send_impl(WsFrameImpl::Close(
+                            code_reason
+                                .clone()
+                                .map(|(c, _)| (if c == 0 { 1000 } else { c }, Vec::new())),
+                        ))
+                        .await;
+                    return Ok(WsFrame::Close(code_reason.map(|(c, _)| c)));
+                }
                 WsFrameImpl::Ping => self.send_impl(WsFrameImpl::Pong).await?,
                 WsFrameImpl::Pong => {
                     ping_failures = 0;
@@ -1478,7 +1542,17 @@ impl Websocket {
 
     async fn send_impl(&mut self, frame: WsFrameImpl) -> anyhow::Result<()> {
         let (fin, opcode, mut payload) = match frame {
-            WsFrameImpl::Close => (true, 0x8, vec![]),
+            WsFrameImpl::Close(code_reason) => {
+                let payload = match code_reason {
+                    None => vec![],
+                    Some((code, reason)) => {
+                        let mut p = code.to_be_bytes().to_vec();
+                        p.extend_from_slice(&reason);
+                        p
+                    }
+                };
+                (true, 0x8, payload)
+            }
             WsFrameImpl::Ping => (true, 0x9, vec![]),
             WsFrameImpl::Pong => (true, 0xA, vec![]),
             WsFrameImpl::Binary(data) => (true, 0x2, data),
@@ -1533,6 +1607,10 @@ impl Websocket {
     pub async fn send(&mut self, frame: WsFrame) -> anyhow::Result<()> {
         match frame {
             WsFrame::Binary(data) => self.send_impl(WsFrameImpl::Binary(data)).await,
+            WsFrame::Close(code) => {
+                self.send_impl(WsFrameImpl::Close(code.map(|c| (c, Vec::new()))))
+                    .await
+            }
             WsFrame::Text(text) => {
                 self.send_impl(WsFrameImpl::Text(text.as_bytes().to_vec()))
                     .await
@@ -1550,7 +1628,16 @@ impl Websocket {
     }
 
     pub async fn send_close(&mut self) -> anyhow::Result<()> {
-        self.send_impl(WsFrameImpl::Close).await
+        self.send_impl(WsFrameImpl::Close(None)).await
+    }
+
+    /// 带状态码的 close 握手（RFC 6455 §5.5.1 载荷 = 2 字节 BE 码 + reason）
+    pub async fn send_close_with_code(&mut self, code: u16, reason: &str) -> anyhow::Result<()> {
+        self.send_impl(WsFrameImpl::Close(Some((
+            code,
+            reason.as_bytes().to_vec(),
+        ))))
+        .await
     }
 }
 
@@ -1564,6 +1651,44 @@ pub(crate) fn accepts_permessage_deflate(value: &str) -> bool {
             .next()
             .is_some_and(|name| name.trim().eq_ignore_ascii_case("permessage-deflate"))
     })
+}
+
+/// Close 帧载荷解析：前 2 字节 BE 状态码 + reason；载荷不足 2 字节按无码
+/// 处理（RFC 6455 §5.5.1 要求 2 字节码或空载荷，畸形宽松降级）
+fn parse_close_payload(payload: &[u8]) -> Option<(u16, Vec<u8>)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let code = u16::from_be_bytes([payload[0], payload[1]]);
+    Some((code, payload[2..].to_vec()))
+}
+
+/// ws/wss scheme 归一化为 http/https（`from_url` 只识别 http/https，wss
+/// 默认 443 端口语义与 https 一致）
+fn normalize_ws_url_scheme(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = url.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+/// WebSocket 客户端连接选项
+#[derive(Default)]
+pub struct WebsocketOptions {
+    /// RFC 7692 permessage-deflate：None = 读全局开关；Some 强制开/关
+    /// （客户端连外部服务器时全局开关语义错位，连接级参数覆盖）
+    pub permessage_deflate: Option<bool>,
+    /// 请求子协议候选（按序）；响应未命中任一即报错
+    pub protocols: Vec<String>,
+    /// TLS 配置（wss 生效；缺省 webpki-roots）
+    pub tls: Option<crate::client::ClientTlsConfig>,
+    /// HTTP 正向代理（wss 走 CONNECT 隧道叠加 TLS，ws 走明文代理）
+    pub proxy: Option<crate::client::ProxyConfig>,
+    /// 建连超时
+    pub connect_timeout: Option<std::time::Duration>,
 }
 
 /// permessage-deflate 压缩级别（0-9）：固定 4（中低档，CPU 成本与压缩率
@@ -1635,10 +1760,14 @@ fn ws_inflate_message(input: &[u8], max_size: usize) -> anyhow::Result<Vec<u8>> 
 pub enum WsFrame {
     Binary(Vec<u8>),
     Text(String),
+    /// Close 帧已收到（附对端状态码；RFC 6455 §5.5.1，None = 空载荷）。
+    /// 客户端 `recv` 收到 Close 时已自动完成回握
+    Close(Option<u16>),
 }
 
 pub enum WsFrameImpl {
-    Close,
+    /// Close 帧：None = 空载荷；Some((状态码, reason 字节)) = 带码关闭
+    Close(Option<(u16, Vec<u8>)>),
     Ping,
     Pong,
     Binary(Vec<u8>),
@@ -3103,6 +3232,25 @@ impl HttpRequest {
         PreflightResult::Proceed
     }
 
+    /// 仅渲染请求头区（请求行 + 头部 + 空行分隔；无 body、无
+    /// Content-Length、无 chunked 终结符）：流式上传先写头再逐块写 body 用
+    pub fn head_bytes(&self) -> Vec<u8> {
+        let mut req_str = format!(
+            "{} {} {}\r\n",
+            self.method,
+            self.request_target(),
+            self.request_version_line()
+        );
+        for (k, v) in self.headers.iter() {
+            if let HeaderOrHipStr::HeaderItem(HeaderItem::Content_Length) = k {
+                continue;
+            }
+            req_str.push_str(&format!("{}: {v}\r\n", k.to_str()));
+        }
+        req_str.push_str("\r\n");
+        req_str.into_bytes()
+    }
+
     pub fn as_bytes(&self) -> Vec<u8> {
         let use_chunked = self
             .get_header_key(HeaderItem::Transfer_Encoding)
@@ -3432,6 +3580,9 @@ pub struct HttpResponse {
     /// later occurrence is appended here and serialized after the map values.
     pub multi_headers: Vec<(Cow<'static, str>, Cow<'static, str>)>,
     pub trailers: ResponseHeaders,
+    /// 客户端侧：响应前收到的 103 Early Hints 的 Link 头值集合（非客户端
+    /// 路径恒为空）
+    pub early_hints: Vec<String>,
     pub body: HttpResponseBody,
 }
 impl Clone for HttpResponse {
@@ -3442,6 +3593,7 @@ impl Clone for HttpResponse {
             headers: self.headers.clone(),
             multi_headers: self.multi_headers.clone(),
             trailers: self.trailers.clone(),
+            early_hints: self.early_hints.clone(),
             body: match &self.body {
                 HttpResponseBody::Data(data) => HttpResponseBody::Data(data.clone()),
                 HttpResponseBody::Stream(_) => HttpResponseBody::Data(vec![]), // Clone stream as empty data
@@ -3546,6 +3698,7 @@ macro_rules! make_resp_by_text {
                 headers: Self::default_headers($cnt_type),
                 multi_headers: Vec::new(),
                 trailers: ResponseHeaders::new(),
+                early_hints: Vec::new(),
                 body: HttpResponseBody::Data(body.into_bytes()),
             }
         }
@@ -3561,6 +3714,7 @@ macro_rules! make_resp_by_binary {
                 headers: Self::default_headers($cnt_type),
                 multi_headers: Vec::new(),
                 trailers: ResponseHeaders::new(),
+                early_hints: Vec::new(),
                 body: HttpResponseBody::Data(take_pooled_body_vec(body)),
             }
         }
@@ -3631,6 +3785,7 @@ impl HttpResponse {
             headers: take_pooled_headers(),
             multi_headers: Vec::new(),
             trailers: ResponseHeaders::new(),
+            early_hints: Vec::new(),
             body: HttpResponseBody::Data(vec![]),
         }
     }
@@ -3746,6 +3901,7 @@ impl HttpResponse {
             .collect(),
             multi_headers: Vec::new(),
             trailers: ResponseHeaders::new(),
+            early_hints: Vec::new(),
             body: HttpResponseBody::Stream(rx),
         }
     }
@@ -3894,6 +4050,7 @@ impl HttpResponse {
             .collect(),
             multi_headers: Vec::new(),
             trailers: ResponseHeaders::new(),
+            early_hints: Vec::new(),
             body: HttpResponseBody::Data(vec![]),
         }
     }
@@ -4528,6 +4685,7 @@ mod tests {
             headers,
             multi_headers: Vec::new(),
             trailers: ResponseHeaders::new(),
+            early_hints: Vec::new(),
             body: HttpResponseBody::Data(b"Hello, World!".to_vec()),
         };
         let out = res.as_bytes(CompressMode::None, None);
@@ -4560,6 +4718,7 @@ mod tests {
             headers,
             multi_headers: Vec::new(),
             trailers: ResponseHeaders::new(),
+            early_hints: Vec::new(),
             body: HttpResponseBody::Data(b"payload".to_vec()),
         };
         let out = res.as_bytes(CompressMode::None, None);
@@ -4589,6 +4748,7 @@ mod tests {
                 headers,
                 multi_headers: Vec::new(),
                 trailers: ResponseHeaders::new(),
+                early_hints: Vec::new(),
                 body: HttpResponseBody::Data(data),
             }
         };

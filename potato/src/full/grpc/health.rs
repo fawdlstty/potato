@@ -20,7 +20,57 @@ mod pb {
 }
 
 pub use pb::grpc::health::v1::health_check_response::ServingStatus;
-use pb::grpc::health::v1::{Health, HealthCheckResponse};
+use pb::grpc::health::v1::{Health, HealthCheckRequest, HealthCheckResponse};
+
+/// 健康检查客户端便捷入口：对任意 potato gRPC 服务器（或任何
+/// grpc.health.v1 兼容服务）发起 Check / Watch，基于
+/// [`GrpcChannel`](crate::grpc::GrpcChannel) 的 invoke 收发。生成类型
+/// 留在本模块内部，调用方只拿 [`ServingStatus`] 与流。
+pub mod client {
+    use super::pb;
+    use super::{HealthCheckRequest, HealthCheckResponse, ServingStatus};
+    use crate::grpc::{map_decode, GrpcChannel, Result, Streaming, Status};
+
+    /// 路径常量挂在生成客户端上（Client 侧 PATH_* 为标准 gRPC wire 发射
+    /// 形态，与 tonic 等标准服务端路由互通；trait 同名常量为 dotted 注册键）
+    use pb::grpc::health::v1::HealthClient;
+
+    fn encode_request(service: &str) -> Vec<u8> {
+        let request = HealthCheckRequest {
+            service: Some(service.to_string()),
+        };
+        let mut buf = Vec::with_capacity(request.encoded_len());
+        request.encode(&mut buf);
+        buf
+    }
+
+    fn decode_status(payload: Vec<u8>) -> Result<ServingStatus> {
+        let response = HealthCheckResponse::decode(&payload)
+            .map_err(|e| Status::internal(format!("decode health response failed: {e}")))?;
+        Ok(response.status.unwrap_or(ServingStatus::UNKNOWN))
+    }
+
+    /// 健康检查：返回服务当前状态。未登记服务按规范回 NOT_FOUND Status
+    /// （与服务端 `Check` 语义一致，可区分「未登记」与「NOT_SERVING」）。
+    pub async fn check(channel: &GrpcChannel, service: &str) -> Result<ServingStatus> {
+        let payload = channel
+            .invoke_unary(HealthClient::PATH_CHECK, encode_request(service))
+            .await?;
+        decode_status(payload)
+    }
+
+    /// 健康状态监听：持续推送状态变化（未登记服务按规范持续推
+    /// SERVICE_UNKNOWN，流不结束）。返回 `Streaming<ServingStatus>`。
+    pub async fn watch(
+        channel: &GrpcChannel,
+        service: &str,
+    ) -> Result<Streaming<ServingStatus>> {
+        let stream = channel
+            .invoke_server_streaming(HealthClient::PATH_WATCH, encode_request(service))
+            .await?;
+        Ok(map_decode(stream, decode_status))
+    }
+}
 
 /// 服务名 → 状态总表（含整体 `""`）。RwLock 走 tokio 异步锁：Watch 在
 /// 持锁写路径上与异步任务交互，避免 std 锁跨 await。

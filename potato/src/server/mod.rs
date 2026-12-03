@@ -7,7 +7,10 @@ mod masque;
 
 use crate::utils::enums::HttpConnection;
 use crate::utils::path::strip_path_prefix;
-use crate::utils::refstr::{HeaderItem, HeaderOrHipStr};
+use crate::utils::refstr::HeaderItem;
+// HeaderOrHipStr 仅 h2/h3 桥接助手使用，随 http2/http3 feature 编译
+#[cfg(any(feature = "http2", feature = "http3"))]
+use crate::utils::refstr::HeaderOrHipStr;
 use crate::utils::tcp_stream::HttpStream;
 use crate::CompressMode;
 use crate::{
@@ -336,7 +339,10 @@ impl PipeContext {
         }
         let configured = config.origin.as_deref()?.trim();
         if configured == "*" {
-            return (!config.credentials).then_some("*");
+            // 允许任意 Origin：无凭证时直接回 `*`；带凭证时按 CORS 规范
+            // 不能用 `*`，镜像请求 Origin（与 tower-http allow_origin(Any)
+            // + allow_credentials(true) 语义一致）
+            return Some(if config.credentials { origin } else { "*" });
         }
         list_contains(configured, origin).then_some(origin)
     }
@@ -363,9 +369,43 @@ impl PipeContext {
         }
     }
 
-    /// CORS 响应头公共写出（正常响应与 preflight 共用；Allow-Methods/
-    /// Allow-Headers 的值来源两侧不同——正常响应取配置原值、preflight
-    /// 回显请求值——由调用方注入）
+    /// CORS 响应头对公共产出（正常响应、preflight 与 h2 gRPC-Web 注入共用；
+    /// Allow-Methods/Allow-Headers 的值来源两侧不同——正常响应取配置原值、
+    /// preflight 回显请求值——由调用方注入）
+    fn cors_header_pairs(
+        config: &CorsConfig,
+        origin: &str,
+        methods: Option<&str>,
+        headers: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut pairs = vec![(
+            "Access-Control-Allow-Origin".to_string(),
+            origin.to_owned(),
+        )];
+        if let Some(methods) = methods {
+            pairs.push(("Access-Control-Allow-Methods".to_string(), methods.to_owned()));
+        }
+        if let Some(headers) = headers {
+            pairs.push(("Access-Control-Allow-Headers".to_string(), headers.to_owned()));
+        }
+        if let Some(max_age) = config.max_age.as_deref() {
+            pairs.push(("Access-Control-Max-Age".to_string(), max_age.to_owned()));
+        }
+        if config.credentials {
+            pairs.push((
+                "Access-Control-Allow-Credentials".to_string(),
+                "true".to_string(),
+            ));
+        }
+        if let Some(expose_headers) = config.expose_headers.as_deref() {
+            pairs.push((
+                "Access-Control-Expose-Headers".to_string(),
+                expose_headers.to_owned(),
+            ));
+        }
+        pairs
+    }
+
     fn add_cors_headers(
         res: &mut HttpResponse,
         config: &CorsConfig,
@@ -373,28 +413,28 @@ impl PipeContext {
         methods: Option<&str>,
         headers: Option<&str>,
     ) {
-        res.add_header(
-            "Access-Control-Allow-Origin".into(),
-            origin.to_owned().into(),
-        );
-        if let Some(methods) = methods {
-            res.add_header(
-                "Access-Control-Allow-Methods".into(),
-                methods.to_owned().into(),
-            );
+        for (name, value) in Self::cors_header_pairs(config, origin, methods, headers) {
+            res.add_header(name.into(), value.into());
         }
-        if let Some(headers) = headers {
-            res.add_header(
-                "Access-Control-Allow-Headers".into(),
-                headers.to_owned().into(),
-            );
-        }
-        if let Some(max_age) = config.max_age.as_deref() {
-            res.add_header("Access-Control-Max-Age".into(), max_age.to_owned().into());
-        }
-        if config.credentials {
-            res.add_header("Access-Control-Allow-Credentials".into(), "true".into());
-        }
+    }
+
+    /// gRPC-Web over h2 响应的 CORS 头对：h1 侧复用 `apply_cors_headers`
+    /// 直接写 HttpResponse，h2 侧响应是 `http::Response` 形态，由 gRPC 拦截
+    /// 层取本头对注入响应头。无 CORS 配置 / 请求无 Origin / Origin 不在
+    /// 允许列表时返回空（不注入任何头）。
+    pub(crate) fn grpc_web_cors_header_pairs(&self, req: &HttpRequest) -> Vec<(String, String)> {
+        let Some(config) = self.cors_config() else {
+            return Vec::new();
+        };
+        let Some(origin) = self.allowed_cors_origin(config, req.get_header("Origin")) else {
+            return Vec::new();
+        };
+        Self::cors_header_pairs(
+            config,
+            origin,
+            config.methods.as_deref(),
+            config.headers.as_deref(),
+        )
     }
 
     fn cors_preflight(&self, req: &HttpRequest) -> Option<HttpResponse> {
@@ -504,6 +544,7 @@ fn list_contains(value: &str, expected: &str) -> bool {
 // ===================== h2/h3 共用件（http2.rs / http3.rs 共用） =====================
 
 /// h2/h3 请求方法名 → HttpMethod（与 h1 解析侧同一方法集合）
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn h2_method_to_http_method(method: &http::Method) -> anyhow::Result<HttpMethod> {
     Ok(match method.as_str() {
         "GET" => HttpMethod::GET,
@@ -526,6 +567,7 @@ fn h2_method_to_http_method(method: &http::Method) -> anyhow::Result<HttpMethod>
 }
 
 /// h2/h3 响应禁头（连接管理类，HTTP/1.1 专属语义不适用于多路复用协议）
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn is_h2_h3_forbidden_response_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("keep-alive")
@@ -538,12 +580,14 @@ fn is_h2_h3_forbidden_response_header(name: &str) -> bool {
 
 /// h2/h3 trailer 禁头判定：full 侧 is_forbidden_trailer_field 名单
 /// （大小写不敏感）+ h2/h3 额外的 www-authenticate
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn is_forbidden_trailer_for_h2_h3(name: &str) -> bool {
     crate::full::is_forbidden_trailer_field(&name.to_ascii_lowercase())
         || name.eq_ignore_ascii_case("www-authenticate")
 }
 
 /// h2/h3 body 抑制：1xx（非 101 场景由调用方界定）/204/304 或 HEAD 请求
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn should_suppress_response_body(status: u16, request_method: HttpMethod) -> bool {
     (100..200).contains(&status)
         || status == 204
@@ -553,6 +597,7 @@ fn should_suppress_response_body(status: u16, request_method: HttpMethod) -> boo
 
 /// h2/h3 共用：目标/查询串/头表/Host 权源构建 HttpRequest 主体。
 /// Host 头与 :authority 不一致时返回 Err(())（调用方按各自协议回 400）。
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn build_h2_like_request(
     method: HttpMethod,
     uri: &http::Uri,
@@ -603,6 +648,7 @@ fn build_h2_like_request(
 
 /// h2/h3 共用：框架响应头按禁头过滤 + 控制字符清洗后追加到
 /// `http::Response` builder（headers 与 multi_headers 两循环一并处理）。
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn push_h2_like_response_headers(
     builder: http::response::Builder,
     res: &HttpResponse,
@@ -627,6 +673,7 @@ fn push_h2_like_response_headers(
 }
 
 /// h2/h3 共用：框架 trailers 按禁头过滤后构建 http::HeaderMap
+#[cfg(any(feature = "http2", feature = "http3"))]
 fn build_h2_like_trailers(res: &HttpResponse) -> http::HeaderMap {
     let mut trailers = http::HeaderMap::new();
     for (key, value) in res.trailers.iter() {
@@ -1048,8 +1095,11 @@ pub enum PipeContextItem {
     /// （h1 capsule 隧道）按 URL 路径前缀匹配（RFC 9486 MASQUE）。
     #[cfg(feature = "masque")]
     ConnectIp((String, Arc<ConnectIpHandler>)),
+    /// WebRTC WebSocket 信令管线项：挂载路径 + 信令处理器。挂载路径来自
+    /// 构造时 [`crate::webrtc::WebRTCConfig::ws_path`]（默认 "/ws"），分发
+    /// 按本项存储的路径精确匹配（GET），路径真源在管线项上。
     #[cfg(feature = "webrtc")]
-    WebRTC(Arc<crate::webrtc::WebRtcSignalingHandler>),
+    WebRTC((String, Arc<crate::webrtc::WebRtcSignalingHandler>)),
 }
 
 // 手动实现 Clone，因为 WebTransportHandler 不能 Clone
@@ -1081,11 +1131,18 @@ impl Clone for PipeContextItem {
             #[cfg(feature = "masque")]
             PipeContextItem::ConnectIp(v) => PipeContextItem::ConnectIp(v.clone()),
             #[cfg(feature = "webrtc")]
-            PipeContextItem::WebRTC(v) => PipeContextItem::WebRTC(Arc::clone(v)),
+            PipeContextItem::WebRTC(v) => {
+                PipeContextItem::WebRTC((v.0.clone(), Arc::clone(&v.1)))
+            }
         }
     }
 }
 
+/// 请求处理管线：`configure` 回调里注册的管线项按注册序依次尝试接管，
+/// 命中即返回。同一路径注册多个管线项时**先注册者生效**（后续注册项
+/// 不接管）；`use_jsonrpc`/`use_mcp`/`use_a2a`/`use_mercure`/`use_tus`
+/// 的 `path` 参数会覆盖 server 构造时的默认挂载路径（同一 server 多次
+/// 注册时后写覆盖先写）。
 pub struct PipeContext {
     items: Vec<PipeContextItem>,
     disable_compress: bool,
@@ -1740,13 +1797,49 @@ impl PipeContext {
         });
     }
 
+    /// 挂载 JSON-RPC 2.0 通用服务端（feature `jsonrpc`）：请求路径精确
+    /// 命中挂载路径时交 [`potato::jsonrpc::JsonRpcServer::handle_request`]
+    /// 处理（None 回落普通管线）。`path` 为挂载路径，覆盖 server 构造时
+    /// 的默认挂载（后写覆盖先写），自动归一化。HRTB 形态同
+    /// [`Self::use_mcp`]。
+    #[cfg(feature = "jsonrpc")]
+    pub fn use_jsonrpc(
+        &mut self,
+        path: impl Into<String>,
+        server: std::sync::Arc<crate::jsonrpc::JsonRpcServer>,
+    ) {
+        server.set_mount_path(path);
+        self.use_custom_async(move |req| {
+            let server = std::sync::Arc::clone(&server);
+            Box::pin(async move { server.handle_request(req).await })
+        });
+    }
+
+    /// 挂载 WebFinger（RFC 7033）发现端点（feature `webfinger`）：请求
+    /// 路径精确命中 `/.well-known/webfinger` 时交
+    /// [`potato::webfinger::WebfingerServer::handle_request`] 处理（None
+    /// 回落普通管线）。HRTB 形态同 [`Self::use_mcp`]。
+    #[cfg(feature = "webfinger")]
+    pub fn use_webfinger(&mut self, server: std::sync::Arc<crate::webfinger::WebfingerServer>) {
+        self.use_custom_async(move |req| {
+            let server = std::sync::Arc::clone(&server);
+            Box::pin(async move { server.handle_request(req).await })
+        });
+    }
+
     /// 挂载 MCP Streamable HTTP 服务器（feature `mcp`）：请求路径精确命中
     /// 挂载路径时交 [`potato::mcp::McpServer::handle_request`] 处理（None
-    /// 回落普通管线）。worker 侧实测：`use_custom` 的 Future 带 'static
-    /// 约束与借用 req 的 async fn 不兼容，这里走 HRTB 形态的
-    /// [`Self::use_custom_async`]。
+    /// 回落普通管线）。`path` 为挂载路径，覆盖 server 构造时的默认挂载
+    /// （后写覆盖先写），自动归一化。worker 侧实测：`use_custom` 的
+    /// Future 带 'static 约束与借用 req 的 async fn 不兼容，这里走 HRTB
+    /// 形态的 [`Self::use_custom_async`]。
     #[cfg(feature = "mcp")]
-    pub fn use_mcp(&mut self, server: std::sync::Arc<crate::mcp::McpServer>) {
+    pub fn use_mcp(
+        &mut self,
+        path: impl Into<String>,
+        server: std::sync::Arc<crate::mcp::McpServer>,
+    ) {
+        server.set_mount_path(path);
         self.use_custom_async(move |req| {
             let server = std::sync::Arc::clone(&server);
             Box::pin(async move { server.handle_request(req).await })
@@ -1756,10 +1849,16 @@ impl PipeContext {
     /// 挂载 A2A（Agent-to-Agent）服务器（feature `a2a`）：请求路径命中
     /// 挂载路径或其 `.well-known/agent-card.json` 发现路径时交
     /// [`potato::a2a::A2aServer::handle_request`] 处理（None 回落普通
-    /// 管线）。与 [`Self::use_mcp`] 同款 HRTB 形态（Future 借用 req，
-    /// 不能走带 'static 约束的 [`Self::use_custom`]）。
+    /// 管线）。`path` 为挂载路径，覆盖 server 构造时的默认挂载（后写覆盖
+    /// 先写），自动归一化。与 [`Self::use_mcp`] 同款 HRTB 形态（Future
+    /// 借用 req，不能走带 'static 约束的 [`Self::use_custom`]）。
     #[cfg(feature = "a2a")]
-    pub fn use_a2a(&mut self, server: std::sync::Arc<crate::a2a::A2aServer>) {
+    pub fn use_a2a(
+        &mut self,
+        path: impl Into<String>,
+        server: std::sync::Arc<crate::a2a::A2aServer>,
+    ) {
+        server.set_mount_path(path);
         self.use_custom_async(move |req| {
             let server = std::sync::Arc::clone(&server);
             Box::pin(async move { server.handle_request(req).await })
@@ -1768,9 +1867,16 @@ impl PipeContext {
 
     /// 挂载 Mercure hub（feature `mercure`）：SSE 订阅/发布端点，路径
     /// 精确命中挂载路径时交 [`potato::mercure::MercureHub::handle_request`]
-    /// 处理（None 回落普通管线），HRTB 形态同 [`Self::use_mcp`]。
+    /// 处理（None 回落普通管线）。`path` 为挂载路径，覆盖 hub 构造时的
+    /// 默认挂载（后写覆盖先写），自动归一化。HRTB 形态同
+    /// [`Self::use_mcp`]。
     #[cfg(feature = "mercure")]
-    pub fn use_mercure(&mut self, hub: std::sync::Arc<crate::mercure::MercureHub>) {
+    pub fn use_mercure(
+        &mut self,
+        path: impl Into<String>,
+        hub: std::sync::Arc<crate::mercure::MercureHub>,
+    ) {
+        hub.set_mount_path(path);
         self.use_custom_async(move |req| {
             let hub = std::sync::Arc::clone(&hub);
             Box::pin(async move { hub.handle_request(req).await })
@@ -1779,12 +1885,16 @@ impl PipeContext {
 
     /// 挂载 tus 断点续传服务器（feature `tus`）：路径精确命中挂载路径时
     /// 交 [`potato::tus::TusServer::handle_request`] 处理（None 回落普通
-    /// 管线），HRTB 形态同 [`Self::use_mcp`]。
+    /// 管线）。`path` 为挂载路径，覆盖 server 构造时的默认挂载（后写覆盖
+    /// 先写），自动归一化（POST 响应的 `Location` 头一并生效）。HRTB
+    /// 形态同 [`Self::use_mcp`]。
     #[cfg(feature = "tus")]
     pub fn use_tus<S: crate::tus::TusStorage + Send + Sync + 'static>(
         &mut self,
+        path: impl Into<String>,
         server: std::sync::Arc<crate::tus::TusServer<S>>,
     ) {
+        server.set_mount_path(path);
         self.use_custom_async(move |req| {
             let server = std::sync::Arc::clone(&server);
             Box::pin(async move { server.handle_request(req).await })
@@ -2274,14 +2384,142 @@ impl PipeContext {
         )));
     }
 
+    /// 注册 WebRTC WebSocket 信令管线项（feature `webrtc`），返回
+    /// builder 链式配置。信令路径默认 "/ws"，可经
+    /// [`crate::webrtc::WebRTCBuilder::ws_path`] 覆盖；finish 时路径随
+    /// 管线项存储，分发按该路径精确匹配（GET）。
     #[cfg(feature = "webrtc")]
     pub fn use_webrtc(&mut self) -> crate::webrtc::WebRTCBuilder<'_> {
         crate::webrtc::WebRTCBuilder::new(self)
     }
 
     #[cfg(feature = "webrtc")]
-    pub(crate) fn add_webrtc(&mut self, handler: Arc<crate::webrtc::WebRtcSignalingHandler>) {
-        self.items.push(PipeContextItem::WebRTC(handler));
+    pub(crate) fn add_webrtc(
+        &mut self,
+        ws_path: String,
+        handler: Arc<crate::webrtc::WebRtcSignalingHandler>,
+    ) {
+        self.items.push(PipeContextItem::WebRTC((ws_path, handler)));
+    }
+
+    /// 注册流媒体管理 API 端点（feature `media`）：`GET {path}/list` 返回
+    /// 流列表 JSON（path/发布者/轨道/观看数/统计）、`POST {path}/kick` 踢流
+    /// （body JSON `{"path":"app/stream","scope":"publisher"|"viewers"}`）。
+    /// 挂载 path 在此处指定（红线二）；控制面鉴权不在本方法内置，复用全局
+    /// `use_preprocess` 钩子按需拦截。
+    #[cfg(feature = "media")]
+    pub fn use_media_api(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
+        let handler = crate::media::MediaApiHandler::new(hub, url_path.into());
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 HTTP-FLV 拉流端点（feature `flv`）：`GET {path}/{app}/{stream}.flv`
+    /// 返回无限 chunked FLV 流（Content-Type `video/x-flv` + CORS `*`，flv.js
+    /// 直连）。挂载 path 在此处指定（红线二）；鉴权走 hub 的 play_auth 钩子
+    /// （403/410 原样透出），URL query 参数透传给钩子。
+    #[cfg(feature = "flv")]
+    pub fn use_http_flv(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
+        let handler = crate::media::flv::HttpFlvHandler::new(hub, url_path.into());
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 WS-FLV 拉流端点（feature `flv`）：`WS {path}/{app}/{stream}` 升级
+    /// 后以 binary 帧推同一份 FLV 字节流（flv.js 原生支持）。挂载 path 在此处
+    /// 指定；鉴权与 query 透传语义同 [`Self::use_http_flv`]。
+    #[cfg(feature = "flv")]
+    pub fn use_ws_flv(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
+        let handler = crate::media::flv::WsFlvHandler::new(hub, url_path.into());
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 WHIP 推流端点（feature `media` + `webrtc`，hub 形态）：
+    /// `POST {path}/{app}/{stream}` 携 SDP offer 建 WebRTC 上行，RTP 解包
+    /// 注入 hub（鉴权走 publish_auth 钩子，AuthReject 原样透出 403/410）；
+    /// `DELETE {path}/{app}/{stream}/{session_id}` 结束会话。挂载 path 在
+    /// 此处指定（红线二）；URL query 参数透传给钩子。
+    #[cfg(all(feature = "media", feature = "webrtc"))]
+    pub fn use_whip(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
+        let handler = crate::webrtc::WhipWhepHandler::with_hub(url_path, true, hub);
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 WHEP 拉流端点（feature `media` + `webrtc`，hub 形态）：
+    /// `POST {path}/{app}/{stream}` 携 SDP offer 建 WebRTC 下行（hub 包
+    /// 打包 RTP 推送；无可传编码时按产品口径回 415——AAC 不转码，提示
+    /// 走 HTTP-FLV/HLS）。其余鉴权与路径语义同 [`Self::use_whip`]。
+    #[cfg(all(feature = "media", feature = "webrtc"))]
+    pub fn use_whep(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
+        let handler = crate::webrtc::WhipWhepHandler::with_hub(url_path, false, hub);
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 HLS 拉流端点（feature `hls`）：`GET {path}/{app}/{stream}.m3u8`
+    /// 播放列表（fMP4 切片，LL-HLS 阻塞 reload 随
+    /// [`crate::media::hls::HlsConfig`] 开关）、`/{app}/{stream}/init.mp4`
+    /// 初始化段、`/seg{N}.m4s` 媒体段。鉴权走 hub 的 play_auth 钩子
+    /// （403/410 原样透出），URL query 参数透传给钩子；响应统一带
+    /// CORS `*`。
+    #[cfg(feature = "hls")]
+    pub fn use_hls(
+        &mut self,
+        url_path: impl Into<String>,
+        hub: crate::media::MediaHub,
+        config: crate::media::hls::HlsConfig,
+    ) {
+        let handler = crate::media::hls::HlsEndpointHandler::new(hub, url_path, config);
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 DVR 点播端点（feature `vod`）：`GET {path}/list?path&start&end`
+    /// 返回录像 timespans JSON、`GET {path}/get?path&start&duration` 输出
+    /// fMP4 直进 `<video>`、`GET {path}/hls?session=...` 返回已完成录像的
+    /// HLS-VOD playlist。录像本体由 [`crate::media::vod::Recorder`] 旁路
+    /// 落盘，本端点只读 [`crate::media::vod::VodSource`] 目录。
+    #[cfg(feature = "vod")]
+    pub fn use_vod(
+        &mut self,
+        url_path: impl Into<String>,
+        source: crate::media::vod::VodSource,
+    ) {
+        let handler = crate::media::vod::VodEndpointHandler::new(source, url_path);
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 MoQ 会话端点（feature `moq`，实验，拍板⑥不进生产路径）：
+    /// WebTransport 会话经自研最小子集（potato-to-potato 定位，draft
+    /// 兼容性局限见 [`crate::media::moq`]）衔接 hub（协议 Moq）。挂载
+    /// path 与 [`Self::use_webtransport`] 同语义；会话 URL query 不透出
+    /// （WebTransportSession 不携带请求头），hub 钩子收到的 url_params
+    /// 为空，鉴权按流路径裁决。
+    #[cfg(all(feature = "media", feature = "moq"))]
+    pub fn use_moq(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
+        self.use_webtransport(url_path, move |session| {
+            let hub = hub.clone();
+            async move {
+                let _ = crate::media::moq::MoqSession::serve(session, &hub).await;
+            }
+        });
     }
 
     pub async fn handle_request(
@@ -2913,9 +3151,32 @@ impl PipeContext {
                             }
                         };
                         for (k, v) in req.headers.iter() {
+                            // Destination 与请求 URI 同一命名空间（dav-server
+                            // 收到的路径已剥挂载前缀）：绝对 URL 先取 path
+                            // 段，再剥同一前缀，否则 COPY/MOVE 的目标父集合
+                            // 判定必失败（409 Conflict）
+                            let value = if k.to_str().eq_ignore_ascii_case("destination") {
+                                let raw: &str = v;
+                                let path_only = match raw.find("://") {
+                                    Some(pos) => raw[pos + 3..]
+                                        .find('/')
+                                        .map(|slash| &raw[pos + 3 + slash..])
+                                        .unwrap_or("/"),
+                                    None => raw,
+                                };
+                                match strip_path_prefix(path_only, path) {
+                                    Some(stripped) => format!(
+                                        "{}{stripped}",
+                                        &raw[..raw.len() - path_only.len()]
+                                    ),
+                                    None => v.to_string(),
+                                }
+                            } else {
+                                v.to_string()
+                            };
                             if let (Ok(name), Ok(value)) = (
                                 http::HeaderName::from_bytes(k.to_str().as_bytes()),
-                                http::HeaderValue::from_str(&v[..]),
+                                http::HeaderValue::from_str(&value),
                             ) {
                                 new_req.headers_mut().append(name, value);
                             }
@@ -2953,8 +3214,8 @@ impl PipeContext {
                     return res;
                 }
                 #[cfg(feature = "webrtc")]
-                PipeContextItem::WebRTC(handler) => {
-                    if req.method == HttpMethod::GET && req.url_path == handler.ws_path() {
+                PipeContextItem::WebRTC((ws_path, handler)) => {
+                    if req.method == HttpMethod::GET && req.url_path == ws_path.as_str() {
                         handler
                             .handle_websocket(req)
                             .await
@@ -3259,6 +3520,22 @@ impl HttpServer {
             Self::finish_serve(self.serve_http_impl(), shutdown_signal, grace, &pipe_ctx).await;
         self.serving = false;
         result
+    }
+
+    /// RTMP 独立 TCP 监听（feature `rtmp`）：端口即挂载点（非 HTTP path
+    /// 体系），`rtmp://host/{app}/{stream}` 的 app/stream 即 hub path；推流/
+    /// 拉流分别过 hub 的 publish_auth/play_auth 钩子（tcUrl/stream 的 query
+    /// 参数进 url_params）。RTMP 不依赖本 server 的任何 HTTP 配置；与
+    /// [`Self::serve_http`] 并存时用 `tokio::spawn` 分开驱动（或直接调
+    /// [`crate::media::rtmp::serve`] 自由函数），细粒度配置走
+    /// [`crate::media::rtmp::serve_with_config`]。
+    #[cfg(feature = "rtmp")]
+    pub async fn serve_rtmp(
+        &self,
+        addr: impl AsRef<str>,
+        hub: crate::media::MediaHub,
+    ) -> anyhow::Result<()> {
+        crate::media::rtmp::serve(addr.as_ref(), hub).await
     }
 
     #[cfg(feature = "tls")]

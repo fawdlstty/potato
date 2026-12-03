@@ -85,6 +85,8 @@ async fn dispatch(
         };
         match frame? {
             WsFrame::Binary(_) => continue,
+            // Close 帧：服务端关闭信令连接，结束消费循环
+            WsFrame::Close(_) => return Ok(()),
             WsFrame::Text(text) => {
                 let msg: SignalingMessage = serde_json::from_str(&text)?;
                 let Some(id) = msg.id else {

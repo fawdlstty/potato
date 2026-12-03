@@ -118,7 +118,10 @@ pub struct RpcGen {
     pub output: RespKind,
     /// server-streaming（响应为 Streaming<output>）。
     pub server_stream: bool,
-    /// 打散请求的原始消息 idx（ReqShape::Fields 时必填）。
+    /// client-streaming（请求为 Streaming<整消息>，不打散）。
+    pub client_stream: bool,
+    /// 打散请求的原始消息 idx（ReqShape::Fields 或 client-streaming 整消息
+    /// 入参为普通消息时必填，供流式元素类型定位）。
     pub req_msg_idx: Option<usize>,
 }
 
@@ -404,12 +407,6 @@ impl Resolver {
         let scope: Vec<String> = package.iter().map(|p| snake_mod(p)).collect();
         let mut rpcs = Vec::new();
         for rpc in &s.rpcs {
-            if rpc.client_stream {
-                return Err(format!(
-                    "service {full_name}.{}: client-streaming rpcs are not supported yet (planned for phase 3)",
-                    rpc.name
-                ));
-            }
             let input = match self.resolve_ref(package, &rpc.input)? {
                 Sym::Msg(i) => {
                     if self.messages[i].fields.is_empty() && self.messages[i].oneofs.is_empty() {
@@ -444,13 +441,11 @@ impl Resolver {
                     ));
                 }
             };
-            let req_msg_idx = if let ReqShape::Fields(_) = input {
-                match self.resolve_ref(package, &rpc.input)? {
-                    Sym::Msg(i) => Some(i),
-                    _ => None,
-                }
-            } else {
-                None
+            // 打散与 client-streaming 整消息两条路径都需要原始消息 idx：
+            // Fields 供 decode 适配器重组消息，流式供元素类型定位
+            let req_msg_idx = match self.resolve_ref(package, &rpc.input)? {
+                Sym::Msg(i) => Some(i),
+                _ => None,
             };
             rpcs.push(RpcGen {
                 name: snake_mod(&rpc.name),
@@ -458,6 +453,7 @@ impl Resolver {
                 input,
                 output,
                 server_stream: rpc.server_stream,
+                client_stream: rpc.client_stream,
                 req_msg_idx,
             });
         }

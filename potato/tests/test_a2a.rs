@@ -48,7 +48,7 @@ async fn start_server() -> anyhow::Result<(String, Arc<A2aServer>)> {
     let mounted = a2a.clone();
     let _ = server.configure(move |ctx| {
         let mounted = mounted.clone();
-        ctx.use_a2a(mounted);
+        ctx.use_a2a("/a2a", mounted);
     });
     tokio::spawn(async move {
         let _ = server.serve_http().await;

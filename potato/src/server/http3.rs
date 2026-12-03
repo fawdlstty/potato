@@ -112,24 +112,30 @@ impl WebTransportSession {
 pub struct WebTransportStream {
     send: SendStream,
     recv: RecvStream,
+    /// 已优雅 finish：Drop 不再 reset（quinn 对"已 finish 未被对端确认"
+    /// 的流仍会补发 RESET_STREAM 覆盖 FIN，对端读端会看到 reset 而非 EOF）
+    finished: bool,
 }
 
 #[cfg(feature = "webtransport")]
 impl Drop for WebTransportStream {
     fn drop(&mut self) {
-        // 当 WebTransportStream 被丢弃时，重置流以立即释放资源
-        // 使用 reset 而不是 finish，因为：
-        // 1. finish 会等待数据确认，在 Drop 中可能无法完成
-        // 2. reset 立即终止流，避免对端继续发送数据造成资源泄漏
-        // 3. 忽略错误，因为流可能已经被关闭
-        _ = self.send.reset(VarInt::from_u32(0));
+        // 未优雅收尾的流（半途丢弃/异常路径）reset 立即释放资源；
+        // 已 finish 的流 reset 会覆盖 FIN（见字段注释），必须跳过
+        if !self.finished {
+            let _ = self.send.reset(VarInt::from_u32(0));
+        }
     }
 }
 
 #[cfg(feature = "webtransport")]
 impl WebTransportStream {
     pub(crate) fn new(send: SendStream, recv: RecvStream) -> Self {
-        Self { send, recv }
+        Self {
+            send,
+            recv,
+            finished: false,
+        }
     }
 
     /// 发送数据
@@ -162,6 +168,7 @@ impl WebTransportStream {
     /// 完成发送，关闭发送端
     pub async fn finish(&mut self) -> Result<()> {
         self.send.finish()?;
+        self.finished = true;
         Ok(())
     }
 }
@@ -287,20 +294,57 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                     Err(_) => return,
                 };
 
+            // WebTransport 会话建立后，本连接的后续流全归 WT handler 的
+            // 裸 quinn 面（raw 直通形态），h3 层必须停止 accept——否则
+            // h3 driver 会把 WT 会话流当 HTTP 请求流解析（非 HEADERS
+            // 字节 → H3_FRAME_ERROR 连级关停）。watch 通道由 WT 分发
+            // 置位，本循环收到后退出（handler 走 untracked 存活不受影响）
+            #[cfg(feature = "webtransport")]
+            let (wt_active_tx, mut wt_active_rx) = tokio::sync::watch::channel(false);
+            #[cfg(feature = "webtransport")]
+            let mut wt_session_started = false;
+
             loop {
+                #[cfg(feature = "webtransport")]
+                let resolver = tokio::select! {
+                    changed = wt_active_rx.changed() => {
+                        match changed {
+                            // WT 会话已建立：本连接 h3 accept 立即退出
+                            Ok(()) if *wt_active_rx.borrow() => {
+                                wt_session_started = true;
+                                break;
+                            }
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    accepted = h3_conn.accept() => match accepted {
+                        Ok(Some(resolver)) => resolver,
+                        Ok(None) => break,
+                        Err(_) => break,
+                    },
+                };
+                #[cfg(not(feature = "webtransport"))]
                 let resolver = match h3_conn.accept().await {
                     Ok(Some(resolver)) => resolver,
                     Ok(None) => break,
                     Err(_) => break,
                 };
+                // 请求头内联解析后再 spawn：扩展 CONNECT（WT/MASQUE）的
+                // 分发决策必须同步完成——若解析走 spawn 与循环并发，h3
+                // accept 可能在 WT 置位前抢先接受 WT 会话流并按 HTTP 解析
+                // （非 HEADERS 字节 → 连级 H3_FRAME_ERROR / 流 reset）。
+                // 内联后响应发出与置位均先于循环重进 accept
+                let (req_head, mut stream) = match resolver.resolve_request().await {
+                    Ok(req_stream) => req_stream,
+                    Err(_) => continue,
+                };
                 let pipe_ctx3 = Arc::clone(&pipe_ctx2);
                 #[cfg(any(feature = "webtransport", feature = "masque"))]
                 let wt_conn = wt_conn.clone();
+                #[cfg(feature = "webtransport")]
+                let wt_active_tx = wt_active_tx.clone();
                 super::HttpServer::spawn_connection_untracked(&pipe_ctx2, async move {
-                    let (req_head, mut stream) = match resolver.resolve_request().await {
-                        Ok(req_stream) => req_stream,
-                        Err(_) => return,
-                    };
 
                     // RFC 9298 CONNECT-UDP / RFC 9486 CONNECT-IP 与未注册扩展
                     // 协议分发：在 webtransport 专属分支之前独立匹配，互不影响
@@ -505,43 +549,61 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                     // 检查是否是 WebTransport CONNECT 请求
                     #[cfg(feature = "webtransport")]
                     if req_head.method() == http::Method::CONNECT {
-                        if let Some(protocol) = req_head.headers().get(":protocol") {
-                            if protocol == "webtransport" {
-                                let path = req_head.uri().path();
-                                let mut wt_handler: Option<&WebTransportHandler> = None;
+                        // `:protocol` 双通道识别：headers 字面量（qpack 按字面
+                        // 编码的形态）与 h3 0.0.8 扩展对象（服务端解码把
+                        // Protocol 放 extensions 而非 headers，headers 恒无
+                        // 此伪头——仅查 headers 时标准 h3 客户端的 WT 会话
+                        // 全部落空，客户端侧即 H3_FRAME_UNEXPECTED）
+                        let wt_requested = req_head
+                            .headers()
+                            .get(":protocol")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|v| v == "webtransport")
+                            .unwrap_or_else(|| {
+                                req_head
+                                    .extensions()
+                                    .get::<h3::ext::Protocol>()
+                                    .is_some_and(|p| p.as_str() == "webtransport")
+                            });
+                        if wt_requested {
+                            let path = req_head.uri().path();
+                            let mut wt_handler: Option<&WebTransportHandler> = None;
 
-                                for item in pipe_ctx3.items.iter() {
-                                    if let super::PipeContextItem::WebTransport((
-                                        wt_path,
-                                        handler,
-                                    )) = item
+                            for item in pipe_ctx3.items.iter() {
+                                if let super::PipeContextItem::WebTransport((
+                                    wt_path,
+                                    handler,
+                                )) = item
+                                {
+                                    if path == wt_path
+                                        || path.starts_with(&format!("{wt_path}/"))
                                     {
-                                        if path == wt_path
-                                            || path.starts_with(&format!("{wt_path}/"))
-                                        {
-                                            wt_handler = Some(handler);
-                                            break;
-                                        }
+                                        wt_handler = Some(handler);
+                                        break;
                                     }
                                 }
+                            }
 
-                                if let Some(handler) = wt_handler {
-                                    // 发送 200 响应接受 WebTransport 会话
-                                    let response =
-                                        match http::Response::builder().status(200).body(()) {
-                                            Ok(resp) => resp,
-                                            Err(_) => return,
-                                        };
-                                    if stream.send_response(response).await.is_err() {
-                                        return;
-                                    }
-                                    // 注意：不要调用 stream.finish()，因为 WebTransport 会话需要保持开放
-                                    // HTTP/3 的 CONNECT 流在 WebTransport 会话期间应该保持开放
-
-                                    let wt_session = WebTransportSession::new(wt_conn);
-                                    handler(wt_session).await;
+                            if let Some(handler) = wt_handler {
+                                // 发送 200 响应接受 WebTransport 会话
+                                let response =
+                                    match http::Response::builder().status(200).body(()) {
+                                        Ok(resp) => resp,
+                                        Err(_) => return,
+                                    };
+                                if stream.send_response(response).await.is_err() {
                                     return;
                                 }
+                                // 注意：不要调用 stream.finish()，因为 WebTransport 会话需要保持开放
+                                // HTTP/3 的 CONNECT 流在 WebTransport 会话期间应该保持开放
+
+                                // 置位后本连接 h3 accept 循环退出（见上方
+                                // watch 通道说明）：后续流归 WT handler
+                                let _ = wt_active_tx.send(true);
+
+                                let wt_session = WebTransportSession::new(wt_conn);
+                                handler(wt_session).await;
+                                return;
                             }
                         }
                     }
@@ -665,6 +727,15 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
 
                     let _ = stream.finish().await;
                 });
+            }
+
+            // WT 裸直通连接：h3 层 Connection 的 Drop 会无条件以
+            // H3_NO_ERROR 关停底层 quinn 连接（h3 0.0.8 无 detach API），
+            // 会话存续期间不能触发——有意泄漏 h3 层对象，连接句柄由
+            // WT handler 持有的 wt_conn 维持（进程生命周期内随连接回收）
+            #[cfg(feature = "webtransport")]
+            if wt_session_started {
+                std::mem::forget(h3_conn);
             }
         });
     }

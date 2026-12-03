@@ -2482,6 +2482,7 @@ pub fn standard_header_derive(input: TokenStream) -> TokenStream {
             }
         }
 
+        #[derive(Clone)]
         pub enum Headers {
             #( #headers_items )*
             Custom((String, String)),

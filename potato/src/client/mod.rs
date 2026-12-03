@@ -89,46 +89,391 @@ fn forward_proto_is_https(req: &HttpRequest) -> bool {
 
 #[cfg(feature = "tls")]
 use tokio_rustls::client::TlsStream as ClientTlsStream;
-
-/// 构建校验 webpki-roots 的客户端 TLS 配置（alpn 可选：h1 空 / h2 / h3）
 #[cfg(feature = "tls")]
-fn client_tls_config(alpn_protocols: Vec<Vec<u8>>) -> tokio_rustls::rustls::ClientConfig {
-    let mut root_cert = tokio_rustls::rustls::RootCertStore::empty();
-    root_cert.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = tokio_rustls::rustls::ClientConfig::builder()
-        .with_root_certificates(root_cert)
-        .with_no_client_auth();
-    config.alpn_protocols = alpn_protocols;
-    config
+use tokio_rustls::rustls;
+
+/// 不验证服务端证书的验证器（自签名/内网测试环境用）：原 h3 侧私有实现
+/// 挪为 h1/h2/h3 客户端共享
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+pub(crate) struct NoCertificateVerification;
+
+#[cfg(feature = "tls")]
+impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA384,
+            rustls::SignatureScheme::RSA_PKCS1_SHA512,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA512,
+        ]
+    }
 }
 
-/// 建立带 ALPN 的客户端 TLS 连接（h1 复用与 h2 握手共用）
+/// 客户端 TLS 配置面（h1/h2/h3/WS 连接点共用）：默认信任 webpki-roots，
+/// 可追加自定义根证书（内网 PKI/自建 CA）、mTLS 客户端身份、跳过服务端
+/// 证书校验、覆盖 ALPN。
+#[cfg(feature = "tls")]
+#[derive(Clone, Default)]
+pub struct ClientTlsConfig {
+    /// 追加信任的自定义根证书（PEM 字节，可含多证书）
+    extra_root_certs_pem: Vec<Vec<u8>>,
+    /// mTLS 客户端身份（证书链 PEM + 私钥 PEM）
+    client_identity_pem: Option<(Vec<u8>, Vec<u8>)>,
+    /// 跳过服务端证书校验（自签名/测试环境；生产慎用）
+    skip_verification: bool,
+    /// ALPN 覆盖（缺省按协议填默认值：h1 空 / h2 [h2] / h3 [h3]）
+    alpn_override: Option<Vec<Vec<u8>>>,
+}
+
+#[cfg(feature = "tls")]
+impl ClientTlsConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 追加自定义根证书（PEM；可多次调用累积）
+    pub fn with_root_cert_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.extra_root_certs_pem.push(pem.into());
+        self
+    }
+
+    /// 配置 mTLS 客户端身份（证书链 PEM + 私钥 PEM）
+    pub fn with_client_identity_pem(
+        mut self,
+        cert_pem: impl Into<Vec<u8>>,
+        key_pem: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.client_identity_pem = Some((cert_pem.into(), key_pem.into()));
+        self
+    }
+
+    /// 跳过服务端证书校验（自签名/测试环境；生产环境慎用）
+    pub fn with_dangerous_skip_verification(mut self) -> Self {
+        self.skip_verification = true;
+        self
+    }
+
+    /// 覆盖 ALPN 协议列表（缺省由调用方按协议填默认值）
+    pub fn with_alpn(mut self, alpn: Vec<Vec<u8>>) -> Self {
+        self.alpn_override = Some(alpn);
+        self
+    }
+
+    /// mTLS 身份装配（校验与跳过校验两条构建路径共用）
+    fn apply_client_auth(
+        &self,
+        stage: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+    ) -> anyhow::Result<rustls::ClientConfig> {
+        use rustls_pki_types::pem::PemObject;
+        match &self.client_identity_pem {
+            Some((cert_pem, key_pem)) => {
+                let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+                    rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem)
+                        .collect::<Result<_, _>>()?;
+                let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem)?;
+                Ok(stage.with_client_auth_cert(certs, key)?)
+            }
+            None => Ok(stage.with_no_client_auth()),
+        }
+    }
+
+    /// 构建 rustls ClientConfig；`default_alpn` 为调用方协议的默认 ALPN，
+    /// 未显式覆盖时使用
+    pub(crate) fn build_client_config(
+        &self,
+        default_alpn: Vec<Vec<u8>>,
+    ) -> anyhow::Result<rustls::ClientConfig> {
+        use rustls_pki_types::pem::PemObject;
+        let alpn = self.alpn_override.clone().unwrap_or(default_alpn);
+        let builder = rustls::ClientConfig::builder();
+        let mut config = if self.skip_verification {
+            self.apply_client_auth(
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(std::sync::Arc::new(
+                        NoCertificateVerification,
+                    )),
+            )?
+        } else {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            for pem in &self.extra_root_certs_pem {
+                for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem) {
+                    let cert = cert.map_err(|e| anyhow!("invalid root cert PEM: {e}"))?;
+                    roots
+                        .add(cert)
+                        .map_err(|e| anyhow!("root cert rejected: {e}"))?;
+                }
+            }
+            self.apply_client_auth(builder.with_root_certificates(roots))?
+        };
+        config.alpn_protocols = alpn;
+        Ok(config)
+    }
+}
+
+/// 构建校验 webpki-roots 的默认客户端 TLS 配置（alpn 可选：h1 空 / h2 / h3）
+#[cfg(feature = "tls")]
+fn client_tls_config(alpn_protocols: Vec<Vec<u8>>) -> tokio_rustls::rustls::ClientConfig {
+    ClientTlsConfig::new()
+        .build_client_config(alpn_protocols)
+        .expect("default client TLS config cannot fail")
+}
+
+/// 客户端正向代理配置：http/https 目标统一经本代理转发（https 目标走
+/// CONNECT 隧道后叠加 TLS，http 目标走绝对 URL 请求目标形态）
+#[derive(Clone)]
+pub struct ProxyConfig {
+    pub host: String,
+    pub port: u16,
+    /// Basic 认证（用户名, 密码）；None = 匿名
+    pub auth: Option<(String, String)>,
+}
+
+impl ProxyConfig {
+    /// 解析代理 URL：`http://[user:pass@]host[:port]`（端口缺省 80）
+    pub fn from_url(url: &str) -> anyhow::Result<Self> {
+        let uri = url
+            .parse::<http::Uri>()
+            .map_err(|e| anyhow!("invalid proxy url: {e}"))?;
+        let host = uri
+            .host()
+            .ok_or_else(|| anyhow!("proxy url missing host"))?
+            .to_string();
+        let auth = {
+            let authority = uri.authority().map(|a| a.as_str()).unwrap_or("");
+            authority
+                .rsplit_once('@')
+                .map(|(userinfo, _)| userinfo)
+                .filter(|userinfo| !userinfo.is_empty())
+                .map(|userinfo| {
+                    let (user, pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+                    (user.to_string(), pass.to_string())
+                })
+        };
+        Ok(ProxyConfig {
+            host,
+            port: uri.port_u16().unwrap_or(80),
+            auth,
+        })
+    }
+
+    /// 从环境变量取代理配置：https 目标读 `https_proxy`/`HTTPS_PROXY`，
+    /// http 目标读 `http_proxy`/`HTTP_PROXY`；两者皆无时兜底
+    /// `all_proxy`/`ALL_PROXY`。无配置返回 None。
+    pub fn from_env(target_is_https: bool) -> Option<Self> {
+        let candidates: &[(&str, &str)] = if target_is_https {
+            &[("https_proxy", "HTTPS_PROXY"), ("all_proxy", "ALL_PROXY")]
+        } else {
+            &[("http_proxy", "HTTP_PROXY"), ("all_proxy", "ALL_PROXY")]
+        };
+        for (lower, upper) in candidates {
+            if let Ok(url) = std::env::var(lower)
+                .or_else(|_| std::env::var(upper))
+            {
+                let url = url.trim();
+                if url.is_empty() {
+                    continue;
+                }
+                // 环境变量惯例允许省略 scheme，补 http:// 便于统一解析
+                let url = if url.contains("://") {
+                    url.to_string()
+                } else {
+                    format!("http://{url}")
+                };
+                if let Ok(cfg) = ProxyConfig::from_url(&url) {
+                    return Some(cfg);
+                }
+            }
+        }
+        None
+    }
+
+    fn authorization_header(&self) -> Option<String> {
+        use base64::Engine as _;
+        self.auth.as_ref().map(|(user, pass)| {
+            let raw = format!("{user}:{pass}");
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+            )
+        })
+    }
+}
+
+/// 建连超时包装：None = 不限制
+async fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Option<std::time::Duration>,
+) -> anyhow::Result<TcpStream> {
+    let fut = TcpStream::connect((host, port));
+    match timeout {
+        Some(d) => Ok(tokio::time::timeout(d, fut)
+            .await
+            .map_err(|_| anyhow!("connect timeout after {d:?}"))??),
+        None => Ok(fut.await?),
+    }
+}
+
+/// 在既有 TCP 连接上做 TLS 握手（CONNECT 隧道叠加 TLS 与直连共用）
+#[cfg(feature = "tls")]
+async fn tls_handshake_over_tcp(
+    tcp_stream: TcpStream,
+    host: &str,
+    config: tokio_rustls::rustls::ClientConfig,
+) -> anyhow::Result<ClientTlsStream<TcpStream>> {
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let dnsname = rustls_pki_types::ServerName::try_from(host.to_string())?;
+    Ok(connector.connect(dnsname, tcp_stream).await?)
+}
+
+/// 建立带 ALPN 的客户端 TLS 连接（h1 复用与 h2 握手共用）；`tls_cfg`
+/// 为 None 时使用默认 webpki-roots 配置
 #[cfg(feature = "tls")]
 async fn connect_host_tls(
     host: &str,
     port: u16,
-    alpn: &[&[u8]],
+    alpn_default: &[&[u8]],
+    tls_cfg: Option<&ClientTlsConfig>,
+    connect_timeout: Option<std::time::Duration>,
 ) -> anyhow::Result<ClientTlsStream<TcpStream>> {
-    let config = client_tls_config(alpn.iter().map(|p| p.to_vec()).collect());
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-    let dnsname = rustls_pki_types::ServerName::try_from(host.to_string())?;
-    let tcp_stream = TcpStream::connect((host, port)).await?;
-    let stream = connector.connect(dnsname, tcp_stream).await?;
-    Ok(stream)
+    let config = match tls_cfg {
+        Some(cfg) => cfg.build_client_config(alpn_default.iter().map(|p| p.to_vec()).collect())?,
+        None => client_tls_config(alpn_default.iter().map(|p| p.to_vec()).collect()),
+    };
+    let tcp_stream = connect_tcp_with_timeout(host, port, connect_timeout).await?;
+    tls_handshake_over_tcp(tcp_stream, host, config).await
 }
 
 /// 建立到目标主机的客户端连接：TLS 或明文 TCP
-async fn connect_host(host: &str, port: u16, use_ssl: bool) -> anyhow::Result<HttpStream> {
+async fn connect_host(
+    host: &str,
+    port: u16,
+    use_ssl: bool,
+    tls_cfg: Option<&ClientTlsConfig>,
+    connect_timeout: Option<std::time::Duration>,
+) -> anyhow::Result<HttpStream> {
     match use_ssl {
         #[cfg(feature = "tls")]
         true => Ok(HttpStream::from_client_tls(
-            connect_host_tls(host, port, &[]).await?,
+            connect_host_tls(host, port, &[], tls_cfg, connect_timeout).await?,
         )),
         #[cfg(not(feature = "tls"))]
         true => Err(anyhow!("unsupported tls during non-tls build"))?,
         false => {
-            let tcp_stream = TcpStream::connect((host, port)).await?;
+            let tcp_stream = connect_tcp_with_timeout(host, port, connect_timeout).await?;
             Ok(HttpStream::from_tcp(tcp_stream))
+        }
+    }
+}
+
+/// 经代理向 https 目标建立 CONNECT 隧道并叠加 TLS：返回隧道化 TLS 流
+#[cfg(feature = "tls")]
+async fn connect_https_via_proxy(
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+    tls_cfg: Option<&ClientTlsConfig>,
+    connect_timeout: Option<std::time::Duration>,
+) -> anyhow::Result<ClientTlsStream<TcpStream>> {
+    let mut tcp = connect_tcp_with_timeout(&proxy.host, proxy.port, connect_timeout).await?;
+    let mut req = format!(
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if let Some(auth) = proxy.authorization_header() {
+        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tcp.write_all(req.as_bytes()).await?;
+    tcp.flush().await?;
+
+    // 读到响应头结束（恶意代理永不补全时按全局 header 上限截断）
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    loop {
+        if let Some((res, _)) = HttpResponse::from_headers_part(&buf[..])? {
+            if !(200..300).contains(&res.http_code) {
+                anyhow::bail!(
+                    "proxy CONNECT tunnel rejected with status {}",
+                    res.http_code
+                );
+            }
+            break;
+        }
+        if buf.len() > crate::global_config::ServerConfig::get_max_header_bytes() {
+            anyhow::bail!("proxy CONNECT response header section too large");
+        }
+        let n = tcp.read(&mut tmp).await?;
+        if n == 0 {
+            anyhow::bail!("proxy closed connection during CONNECT handshake");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let config = match tls_cfg {
+        Some(cfg) => cfg.build_client_config(Vec::new())?,
+        None => client_tls_config(Vec::new()),
+    };
+    tls_handshake_over_tcp(tcp, host, config).await
+}
+
+/// 经代理建立到目标主机的 h1 连接：https 目标走 CONNECT 隧道 + TLS；
+/// http 目标直接复用代理连接（请求侧需绝对 URL 目标形态 +
+/// Proxy-Authorization，由 SessionImpl.proxy_plain 标记）
+async fn connect_host_via_proxy(
+    proxy: &ProxyConfig,
+    host: &str,
+    port: u16,
+    use_ssl: bool,
+    tls_cfg: Option<&ClientTlsConfig>,
+    connect_timeout: Option<std::time::Duration>,
+) -> anyhow::Result<HttpStream> {
+    match use_ssl {
+        #[cfg(feature = "tls")]
+        true => Ok(HttpStream::from_client_tls(
+            connect_https_via_proxy(proxy, host, port, tls_cfg, connect_timeout).await?,
+        )),
+        #[cfg(not(feature = "tls"))]
+        true => Err(anyhow!("unsupported tls during non-tls build"))?,
+        false => {
+            let tcp = connect_tcp_with_timeout(&proxy.host, proxy.port, connect_timeout).await?;
+            Ok(HttpStream::from_tcp(tcp))
         }
     }
 }
@@ -169,33 +514,270 @@ async fn read_until_headers_complete(
     }
 }
 
-/// 读取响应头；若为 SSE 流式响应则把会话流替换为 duplex 并启动后台解码
-/// 任务，返回 `(响应, true)`。由 do_request / do_request_isolated 共用。
-async fn read_response_head_or_start_sse(
+/// 103 Early Hints：收集 Link 头（含重复值）
+fn collect_link_headers(res: &HttpResponse, out: &mut Vec<String>) {
+    if let Some(link) = res.get_header("Link") {
+        out.push(link.to_string());
+    }
+    for (key, value) in &res.multi_headers {
+        if key.as_ref().eq_ignore_ascii_case("link") {
+            out.push(value.to_string());
+        }
+    }
+}
+
+/// Content-Type 白名单匹配：忽略参数段（`multipart/x-mixed-replace;
+/// boundary=x` 命中 `multipart/x-mixed-replace`），大小写不敏感
+fn content_type_matches(value: &str, pattern: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .map(|v| v.trim().eq_ignore_ascii_case(pattern.trim()))
+        .unwrap_or(false)
+}
+
+/// 响应头读取（含 103 Early Hints 收集与流式化决策）。
+/// 返回 `(响应, 是否已流式接管)`：SSE 响应与强制流式/白名单命中响应把
+/// 会话流替换为 duplex 并启动后台解码任务。
+async fn read_response_head_policy(
     sess_impl: &mut SessionImpl,
     buf: &mut Vec<u8>,
+    policies: &SessionPolicies,
+    force_stream: bool,
     request_method: HttpMethod,
 ) -> anyhow::Result<(HttpResponse, bool)> {
-    let (mut res, hdr_len) = read_until_headers_complete(&mut sess_impl.stream, buf).await?;
-    if request_method != HttpMethod::HEAD
-        && !response_disallows_body(res.http_code)
-        && is_sse_response(&res)
-    {
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let body_buf = buf[hdr_len..].to_vec();
-        res.body = HttpResponseBody::Stream(rx);
+    let mut early_hints: Vec<String> = Vec::new();
+    let (mut res, hdr_len) = loop {
+        let (r, h) = read_until_headers_complete(&mut sess_impl.stream, buf).await?;
+        if r.http_code == 103 {
+            // 1xx 中间响应（103）：收集 hints 后继续读真正的响应头
+            collect_link_headers(&r, &mut early_hints);
+            buf.drain(..h.min(buf.len()));
+            continue;
+        }
+        break (r, h);
+    };
+    res.early_hints = early_hints;
 
+    let body_allowed =
+        request_method != HttpMethod::HEAD && !response_disallows_body(res.http_code);
+    let content_type = res.get_header("Content-Type").unwrap_or("").to_string();
+    let is_chunked = res
+        .get_header("Transfer-Encoding")
+        .map(transfer_encoding_has_chunked)
+        .unwrap_or(false);
+    let no_content_length = !res.headers.contains_key("Content-Length");
+    let whitelist_hit = policies
+        .streaming_content_types
+        .iter()
+        .any(|t| content_type_matches(&content_type, t));
+    let is_sse = is_sse_response(&res);
+    let force_uncapped = (force_stream || whitelist_hit) && (is_chunked || no_content_length);
+    let gunzip = policies.auto_decompress
+        && res
+            .get_header("Content-Encoding")
+            .is_some_and(|e| e.eq_ignore_ascii_case("gzip"));
+
+    if body_allowed && (is_sse || force_uncapped) {
+        let body_buf = buf[hdr_len..].to_vec();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
         let (duplex_stream, _) = tokio::io::duplex(1);
         let stream = std::mem::replace(
             &mut sess_impl.stream,
             HttpStream::from_duplex_stream(duplex_stream),
         );
-        tokio::spawn(async move {
-            _ = stream_chunked_body_to_channel(stream, body_buf, tx).await;
-        });
+        if is_sse && !force_uncapped {
+            // SSE：chunked 总量上限语义保留（bomb 防护）
+            tokio::spawn(async move {
+                _ = stream_chunked_body_to_channel(stream, body_buf, tx).await;
+            });
+        } else {
+            // 强制流式/白名单：无总量上限，chunked 与非 chunked 分支共用
+            tokio::spawn(async move {
+                _ = stream_body_to_channel(stream, body_buf, tx, is_chunked).await;
+            });
+        }
+        res.body = HttpResponseBody::Stream(rx);
+        if gunzip {
+            // 压缩流外包解压泵（bomb 上限随解压输出计数）
+            let HttpResponseBody::Stream(rx) = res.body else {
+                unreachable!("body just set to stream");
+            };
+            res.body = HttpResponseBody::Stream(spawn_gunzip_pump(rx));
+            res.headers
+                .retain(|k, _| !k.as_ref().eq_ignore_ascii_case("content-encoding"));
+        }
         return Ok((res, true));
     }
     Ok((res, false))
+}
+
+/// 数据路径收尾：读完整响应体并按策略自动解压
+async fn read_full_after_head(
+    sess_impl: &mut SessionImpl,
+    buf: &mut Vec<u8>,
+    auto_decompress: bool,
+    request_method: HttpMethod,
+    early_hints: Vec<String>,
+) -> anyhow::Result<HttpResponse> {
+    let (mut res, consumed) = HttpResponse::from_stream_with_request_method(
+        buf,
+        &mut sess_impl.stream,
+        Some(request_method),
+    )
+    .await?;
+    // 丢弃已消费的数据，避免影响后续请求解析
+    if consumed > 0 && consumed <= buf.len() {
+        buf.drain(..consumed);
+    }
+    // 头解析阶段收集的 103 hints 回填（重解析生成的新响应不含）
+    res.early_hints = early_hints;
+    decompress_data_response(&mut res, auto_decompress)?;
+    Ok(res)
+}
+
+/// 写请求 + 读响应头 + （非流式接管时）读完整响应体并自动解压
+async fn write_and_read_full(
+    req: &HttpRequest,
+    sess_impl: &mut SessionImpl,
+    buf: &mut Vec<u8>,
+    policies: &SessionPolicies,
+    force_stream: bool,
+    request_method: HttpMethod,
+) -> anyhow::Result<(HttpResponse, bool)> {
+    write_request_to_stream(&mut sess_impl.stream, req).await?;
+    let (mut res, took_over) = read_response_head_policy(
+        sess_impl,
+        buf,
+        policies,
+        force_stream,
+        request_method,
+    )
+    .await?;
+    if took_over {
+        return Ok((res, true));
+    }
+    let early_hints = std::mem::take(&mut res.early_hints);
+    let res_full = read_full_after_head(
+        sess_impl,
+        buf,
+        policies.auto_decompress,
+        request_method,
+        early_hints,
+    )
+    .await?;
+    Ok((res_full, false))
+}
+
+/// Data 体自动解压：Content-Encoding: gzip → 解压并消头（更新
+/// Content-Length）；空体（HEAD 等）不处理
+fn decompress_data_response(res: &mut HttpResponse, auto_decompress: bool) -> anyhow::Result<()> {
+    if !auto_decompress {
+        return Ok(());
+    }
+    let is_gzip = res
+        .get_header("Content-Encoding")
+        .is_some_and(|e| e.eq_ignore_ascii_case("gzip"));
+    if !is_gzip {
+        return Ok(());
+    }
+    if let HttpResponseBody::Data(data) = &res.body {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let decoded = data
+            .decompress()
+            .map_err(|e| anyhow!("gzip decompress failed: {e}"))?;
+        res.body = HttpResponseBody::Data(decoded);
+        res.headers
+            .retain(|k, _| !k.as_ref().eq_ignore_ascii_case("content-encoding"));
+        if let HttpResponseBody::Data(decoded) = &res.body {
+            res.headers.insert(
+                "Content-Length".to_string().into(),
+                decoded.len().to_string().into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// gzip 字节块读取器（std mpsc 桥接）：块大于读出缓冲时跨 read 调用缓存
+struct StdChunkReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for StdChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.pos < self.pending.len() {
+                let n = (self.pending.len() - self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos >= self.pending.len() {
+                    self.pending = Vec::new();
+                    self.pos = 0;
+                }
+                return Ok(n);
+            }
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.pending = chunk;
+                    self.pos = 0;
+                }
+                // 上游通道关闭 = 字节流自然结束
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+/// 压缩流解压泵：chunk 解码后的 gzip 字节流 → 解压后字节流。
+/// spawn_blocking + std mpsc 桥接 flate2 同步 GzDecoder；解压输出总量超
+/// MAX_DECOMPRESSED_BYTES（压缩炸弹防护）即断流（消费方读到流结束）。
+fn spawn_gunzip_pump(
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, new_rx) = tokio::sync::mpsc::channel(64);
+    let (std_tx, std_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // 上半程：异步块 → std 通道（无界 send，永不阻塞）
+    tokio::spawn(async move {
+        let mut rx = rx;
+        while let Some(chunk) = rx.recv().await {
+            if std_tx.send(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    // 下半程：阻塞线程内同步解压 → 异步通道
+    tokio::task::spawn_blocking(move || {
+        let reader = StdChunkReader {
+            rx: std_rx,
+            pending: Vec::new(),
+            pos: 0,
+        };
+        let mut decoder = flate2::read::GzDecoder::new(reader);
+        let mut out_buf = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            match std::io::Read::read(&mut decoder, &mut out_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if total > crate::utils::bytes::MAX_DECOMPRESSED_BYTES {
+                        break;
+                    }
+                    if tx.blocking_send(out_buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                // 流损坏：断流（消费方读到流结束）
+                Err(_) => break,
+            }
+        }
+    });
+    new_rx
 }
 
 async fn stream_chunked_body_to_channel(
@@ -249,7 +831,9 @@ async fn stream_chunked_body_to_channel(
 }
 
 /// 通用流式 body 读取函数，支持 chunked 和非 chunked 模式
-/// 将读取到的原始数据（chunked 会解码）发送到 channel
+/// 将读取到的原始数据（chunked 会解码）发送到 channel（chunked 路径保留
+/// 总量上限语义；强制流式的不设上限场景走本函数的非 chunked 分支或
+/// 上层直接分流）
 async fn stream_body_to_channel(
     stream: HttpStream,
     buf: Vec<u8>,
@@ -260,7 +844,8 @@ async fn stream_body_to_channel(
         // chunked 模式与 SSE 透传共用同一解码实现
         return stream_chunked_body_to_channel(stream, buf, tx).await;
     }
-    // 非 chunked 模式：直接转发已有数据和后续读取的数据
+    // 非 chunked 模式：直接转发已有数据和后续读取的数据（无总量上限：
+    // 该分支仅在强制流式/白名单命中路径使用）
     let mut stream = stream;
     if !buf.is_empty() && tx.send(buf).await.is_err() {
         return Ok(());
@@ -335,23 +920,136 @@ macro_rules! define_session_method {
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) use define_session_method;
 
+/// 客户端会话行为策略集（响应处理管线共用的小配置集）
+#[derive(Clone)]
+pub(crate) struct SessionPolicies {
+    pub connect_timeout: Option<std::time::Duration>,
+    pub request_timeout: Option<std::time::Duration>,
+    /// 跟随重定向的最大跳数（None = 不跟随）
+    pub follow_redirects_max: Option<usize>,
+    /// 命中即自动流式化（转 Stream、不设总量上限）的响应 Content-Type 白名单
+    pub streaming_content_types: Vec<String>,
+    /// 自动解压：默认开启（请求自动携带 Accept-Encoding: gzip，响应按
+    /// Content-Encoding 自动解压并消头）
+    pub auto_decompress: bool,
+}
+
+impl Default for SessionPolicies {
+    fn default() -> Self {
+        Self {
+            connect_timeout: None,
+            request_timeout: None,
+            follow_redirects_max: None,
+            streaming_content_types: Vec::new(),
+            auto_decompress: true,
+        }
+    }
+}
+
+/// h1 多主机连接池：换 host 会话不再丢弃旧连接，回池待同 host 复用。
+/// 陈旧连接（服务端已关）由 execute_once 的失败重建兜底：池内取出的连接
+/// 首次写/读失败即重拨一次。
+pub(crate) struct ConnPool {
+    max_idle: usize,
+    idle: HashMap<(String, bool, u16), SessionImpl>,
+}
+
+impl ConnPool {
+    fn new(max_idle: usize) -> Self {
+        Self {
+            max_idle: max_idle.max(1),
+            idle: HashMap::new(),
+        }
+    }
+
+    /// 旧连接回池（池满丢弃最旧条目——HashMap 无序，任意淘汰即可）
+    fn stash(&mut self, sess_impl: SessionImpl) {
+        if self.idle.len() >= self.max_idle {
+            // 任意淘汰一个（连接池语义不敏感于具体条目）
+            if let Some(key) = self.idle.keys().next().cloned() {
+                self.idle.remove(&key);
+            }
+        }
+        let mut sess_impl = sess_impl;
+        sess_impl.from_pool = false;
+        self.idle.insert(sess_impl.unique_host.clone(), sess_impl);
+    }
+
+    /// 取同 host 连接（标记 from_pool，首用失败重建）
+    fn take(&mut self, key: &(String, bool, u16)) -> Option<SessionImpl> {
+        let mut sess_impl = self.idle.remove(key)?;
+        sess_impl.from_pool = true;
+        Some(sess_impl)
+    }
+}
+
 pub struct SessionImpl {
     pub unique_host: (String, bool, u16),
     pub stream: HttpStream,
+    /// http 目标经明文代理：Some(Proxy-Authorization 可选头值)，请求目标
+    /// 需改写为绝对 URL 形态并注入代理认证头
+    pub(crate) proxy_plain: Option<Option<String>>,
+    /// 连接取自连接池：首次写/读失败视为陈旧连接，重建后重试一次
+    pub(crate) from_pool: bool,
+    /// 101 升级响应同 TCP 段捎带的应用字节：响应头解析只消费到头结束，
+    /// 同段到达的 WS 帧字节滞留于此；升级方（Websocket::connect）接管
+    /// 连接时必须取走回填帧读缓冲，否则帧流整体错位（此前这些字节随
+    /// 局部 buf 直接丢弃）
+    pub(crate) upgraded_residual: Vec<u8>,
 }
 
 impl SessionImpl {
     pub async fn new(host: String, use_ssl: bool, port: u16) -> anyhow::Result<Self> {
-        let stream = connect_host(&host, port, use_ssl).await?;
+        Self::connect_opts(host, use_ssl, port, None, None, None).await
+    }
+
+    /// 完整建连入口：TLS 配置 / 代理 / 建连超时全量可选
+    pub(crate) async fn connect_opts(
+        host: String,
+        use_ssl: bool,
+        port: u16,
+        tls: Option<&ClientTlsConfig>,
+        proxy: Option<&ProxyConfig>,
+        connect_timeout: Option<std::time::Duration>,
+    ) -> anyhow::Result<Self> {
+        let (stream, proxy_plain) = match proxy {
+            Some(proxy) => (
+                connect_host_via_proxy(proxy, &host, port, use_ssl, tls, connect_timeout).await?,
+                if use_ssl {
+                    None
+                } else {
+                    Some(proxy.authorization_header())
+                },
+            ),
+            None => (
+                connect_host(&host, port, use_ssl, tls, connect_timeout).await?,
+                None,
+            ),
+        };
         Ok(SessionImpl {
             unique_host: (host, use_ssl, port),
             stream,
+            proxy_plain,
+            from_pool: false,
+            upgraded_residual: Vec::new(),
         })
     }
 }
 
 pub struct Session {
     pub sess_impl: Option<SessionImpl>,
+    pub(crate) tls: Option<ClientTlsConfig>,
+    pub(crate) proxy: Option<ProxyConfig>,
+    /// 环境变量代理开关：self.proxy 为空时按目标 scheme 查
+    /// https_proxy/http_proxy/all_proxy
+    pub(crate) proxy_from_env: bool,
+    pub(crate) policies: SessionPolicies,
+    /// Cookie jar（挂载后自动收发 Cookie）
+    pub(crate) cookie_jar: Option<crate::client::cookie::CookieJar>,
+    /// 多主机连接池
+    pub(crate) pool: Option<ConnPool>,
+    /// get_streaming 单发标记：下一次请求一概流式化
+    pub(crate) force_stream: bool,
 }
 
 impl Default for Session {
@@ -360,9 +1058,231 @@ impl Default for Session {
     }
 }
 
+/// 请求快照：重定向重建请求用（剥离 Host/Cookie，重定向链按需重挂）
+struct RequestSnapshot {
+    method: HttpMethod,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// 请求级超时包装
+async fn with_request_timeout<T>(
+    timeout: Option<std::time::Duration>,
+    fut: impl core::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match timeout {
+        Some(d) => tokio::time::timeout(d, fut)
+            .await
+            .map_err(|_| anyhow!("request timeout after {d:?}"))?,
+        None => fut.await,
+    }
+}
+
+/// http 目标经明文代理：请求目标改写为绝对 URL 形态（request_target()
+/// 直接拼接 url_path，url_path 置为完整绝对 URL 即可）并注入认证头
+fn rewrite_request_for_plain_proxy(
+    req: &mut HttpRequest,
+    unique_host: &(String, bool, u16),
+    auth: Option<String>,
+) {
+    if req.method == HttpMethod::CONNECT {
+        // CONNECT 自带 authority-form 目标，无需改写
+        return;
+    }
+    let (host, _, port) = unique_host;
+    let authority = if *port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let path = req.url_path.to_string();
+    req.url_path = hipstr::HipStr::from(format!("http://{authority}{path}"));
+    if let Some(auth) = auth {
+        req.set_header("Proxy-Authorization", auth);
+    }
+}
+
+/// 3xx 重定向判定：返回 Location 头值（仅 301/302/303/307/308 可跟随）
+fn redirect_location(res: &HttpResponse) -> Option<String> {
+    if !matches!(res.http_code, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    res.get_header("Location").map(str::to_string)
+}
+
+/// Location 解析（RFC 3986 简化版）：绝对 URL 直用；绝对路径拼 authority；
+/// 相对路径基于当前路径目录合并并做点段消解
+fn resolve_redirect_url(
+    location: &str,
+    scheme: &str,
+    authority: &str,
+    base_path: &str,
+) -> String {
+    if location.contains("://") {
+        return location.to_string();
+    }
+    if let Some(rest) = location.strip_prefix('/') {
+        return format!("{scheme}://{authority}/{rest}");
+    }
+    // 相对路径：取基准路径目录部分（保留末尾 '/'），拼接后消解 "."/".."
+    let dir = match base_path.rsplit_once('/') {
+        Some((prefix, _)) => prefix,
+        None => "",
+    };
+    let merged = format!("{dir}/{location}");
+    let mut segments: Vec<&str> = Vec::new();
+    let (merged_path, query) = match merged.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (merged.as_str(), None),
+    };
+    for seg in merged_path.split('/') {
+        match seg {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut url = format!("{scheme}://{authority}{}", segments.join("/"));
+    if let Some(q) = query {
+        url.push('?');
+        url.push_str(q);
+    }
+    url
+}
+
+/// 重定向后的方法/体语义：301/302/303 转 GET 清体，307/308 保方法保体
+fn redirect_method_and_body(
+    status: u16,
+    method: HttpMethod,
+    body: &[u8],
+) -> (HttpMethod, Vec<u8>) {
+    match status {
+        301..=303 => (HttpMethod::GET, Vec::new()),
+        _ => (method, body.to_vec()),
+    }
+}
+
+/// 两请求是否跨 host（authority 含端口形态差异不敏感：与
+/// format_host_header_value 的规范化口径一致）
+fn is_cross_host(a: &str, b: &str) -> bool {
+    !a.eq_ignore_ascii_case(b)
+}
+
 impl Session {
     pub fn new() -> Self {
-        Self { sess_impl: None }
+        Self {
+            sess_impl: None,
+            tls: None,
+            proxy: None,
+            proxy_from_env: false,
+            policies: SessionPolicies::default(),
+            cookie_jar: None,
+            pool: None,
+            force_stream: false,
+        }
+    }
+
+    /// 配置客户端 TLS（自定义根 CA / mTLS / 跳过校验 / ALPN 覆盖）
+    pub fn with_tls_config(mut self, config: ClientTlsConfig) -> Self {
+        self.tls = Some(config);
+        self
+    }
+
+    /// 就地设置客户端 TLS 配置
+    pub fn set_tls_config(&mut self, config: ClientTlsConfig) {
+        self.tls = Some(config);
+    }
+
+    /// 就地设置 HTTP 正向代理
+    pub fn set_proxy_config(&mut self, proxy: ProxyConfig) {
+        self.proxy = Some(proxy);
+    }
+
+    /// 就地设置建连超时
+    pub fn set_connect_timeout(&mut self, timeout: std::time::Duration) {
+        self.policies.connect_timeout = Some(timeout);
+    }
+
+    /// 就地设置请求级超时
+    pub fn set_request_timeout(&mut self, timeout: std::time::Duration) {
+        self.policies.request_timeout = Some(timeout);
+    }
+
+    /// 配置 HTTP 正向代理（`http://[user:pass@]host[:port]`）：https 目标
+    /// 走 CONNECT 隧道叠加 TLS，http 目标走绝对 URL 请求目标形态
+    pub fn with_proxy(mut self, url: &str) -> anyhow::Result<Self> {
+        self.proxy = Some(ProxyConfig::from_url(url)?);
+        Ok(self)
+    }
+
+    /// 以配置对象设置正向代理
+    pub fn with_proxy_config(mut self, proxy: ProxyConfig) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    /// 启用环境变量代理：目标为 https 时读 `https_proxy`/`HTTPS_PROXY`，
+    /// http 时读 `http_proxy`/`HTTP_PROXY`，兜底 `all_proxy`/`ALL_PROXY`
+    pub fn with_proxy_from_env(mut self) -> Self {
+        self.proxy_from_env = true;
+        self
+    }
+
+    /// 配置建连超时（TCP 连接 + TLS 握手全程）
+    pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.policies.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// 配置请求级超时（整请求：写出 + 响应头 + 响应体读取全程；流式
+    /// 响应的 Stream 消费在后台任务，不受本超时约束）
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.policies.request_timeout = Some(timeout);
+        self
+    }
+
+    /// 跟随重定向（最多 max 跳；301/302/303 转 GET 清体，307/308 保方法
+    /// 保体；跨 host 请求剥离 Authorization/Cookie；循环检测命中时原样
+    /// 返回最后一份响应）
+    pub fn with_follow_redirects(mut self, max: usize) -> Self {
+        self.policies.follow_redirects_max = Some(max);
+        self
+    }
+
+    /// 设置响应自动流式化 Content-Type 白名单（如 `multipart/x-mixed-replace`）：
+    /// 命中响应一概转 Stream 不设总量上限
+    pub fn set_streaming_content_types<I, S>(&mut self, types: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.policies.streaming_content_types = types.into_iter().map(Into::into).collect();
+    }
+
+    /// 关闭自动解压（默认开启）
+    pub fn without_auto_decompress(mut self) -> Self {
+        self.policies.auto_decompress = false;
+        self
+    }
+
+    /// 挂载内存 Cookie jar（自动收发 Cookie；Domain/Path/Expires/Max-Age
+    /// 语义见 client::cookie）
+    pub fn with_cookie_jar(mut self) -> Self {
+        self.cookie_jar = Some(crate::client::cookie::CookieJar::new());
+        self
+    }
+
+    /// 访问已挂载的 Cookie jar
+    pub fn cookie_jar_mut(&mut self) -> Option<&mut crate::client::cookie::CookieJar> {
+        self.cookie_jar.as_mut()
+    }
+
+    /// 启用多主机连接池（换 host 时旧连接回池复用；max_idle 为池容量）
+    pub fn with_connection_pool(mut self, max_idle: usize) -> Self {
+        self.pool = Some(ConnPool::new(max_idle));
+        self
     }
 
     pub async fn new_request(
@@ -376,17 +1296,57 @@ impl Session {
             .host()
             .unwrap_or("127.0.0.1")
             .to_string();
+        let conn_key = (host.clone(), use_ssl, port);
         let mut is_same_host = false;
         if let Some(sess_impl) = &mut self.sess_impl {
-            let (host1, use_ssl1, port1) = &sess_impl.unique_host;
-            if (host1, use_ssl1, port1) == (&host, &use_ssl, &port) {
+            if sess_impl.unique_host == conn_key {
                 is_same_host = true;
             }
         }
         if !is_same_host {
-            self.sess_impl = Some(SessionImpl::new(host, use_ssl, port).await?);
+            // 换 host：旧连接回池待复用（未启用池则照旧丢弃）
+            if let Some(old) = self.sess_impl.take() {
+                if let Some(pool) = &mut self.pool {
+                    pool.stash(old);
+                }
+            }
+            if let Some(sess_impl) = self.pool.as_mut().and_then(|p| p.take(&conn_key)) {
+                self.sess_impl = Some(sess_impl);
+            } else {
+                let proxy = match self.proxy.clone() {
+                    Some(proxy) => Some(proxy),
+                    None if self.proxy_from_env => ProxyConfig::from_env(use_ssl),
+                    None => None,
+                };
+                let tls = self.tls.clone();
+                self.sess_impl = Some(
+                    SessionImpl::connect_opts(
+                        host,
+                        use_ssl,
+                        port,
+                        tls.as_ref(),
+                        proxy.as_ref(),
+                        self.policies.connect_timeout,
+                    )
+                    .await?,
+                );
+            }
         }
         req.apply_header(Headers::User_Agent(SERVER_STR.clone()));
+        // 自动解压：缺省携带 Accept-Encoding: gzip（用户已显式设置则不覆盖）
+        if self.policies.auto_decompress && req.get_header("Accept-Encoding").is_none() {
+            req.apply_header(Headers::Custom((
+                "Accept-Encoding".to_string(),
+                "gzip".to_string(),
+            )));
+        }
+        // Cookie jar：请求注入匹配 Cookie（用户已显式设置则不覆盖）
+        if self.cookie_jar.is_some() && req.get_header("Cookie").is_none() {
+            let path = req.url_path.to_string();
+            if let Some(header) = self.cookie_header_for(&conn_key.0, &path, use_ssl) {
+                req.apply_header(Headers::Custom(("Cookie".to_string(), header)));
+            }
+        }
         Ok(req)
     }
 
@@ -401,82 +1361,383 @@ impl Session {
         Ok((req, ()))
     }
 
-    pub async fn do_request(&mut self, req: HttpRequest) -> anyhow::Result<HttpResponse> {
-        let request_method = req.method;
-        let mut buf: Vec<u8> = Vec::with_capacity(4096);
-        let mut sse_response: Option<HttpResponse> = None;
-        {
-            let sess_impl = self.session_impl()?;
-            write_request_to_stream(&mut sess_impl.stream, &req).await?;
-            let (res, is_sse) =
-                read_response_head_or_start_sse(sess_impl, &mut buf, request_method).await?;
-            if is_sse {
-                sse_response = Some(res);
-            }
-        }
-        if let Some(res) = sse_response {
-            self.sess_impl = None;
-            return Ok(res);
-        }
-        let sess_impl = self.session_impl()?;
-        let (res, consumed) = HttpResponse::from_stream_with_request_method(
-            &mut buf,
-            &mut sess_impl.stream,
-            Some(request_method),
-        )
-        .await?;
-        // 丢弃已消费的数据，避免影响后续请求解析
-        if consumed > 0 && consumed <= buf.len() {
-            buf.drain(..consumed);
-        }
-        // 如果响应头中包含 Connection: close，关闭连接避免复用已断开的连接
-        if let Some(conn) = res.get_header("Connection") {
-            if conn.eq_ignore_ascii_case("close") {
-                self.sess_impl = None;
-            }
-        }
-        // 恶意服务器可能对 HEAD 响应附带 body（RFC 禁止）；skip_body 后
-        // 这些字节会滞留在连接中污染下一次响应解析，HEAD 一律不复用连接
-        if request_method == HttpMethod::HEAD {
-            self.sess_impl = None;
-        }
-        Ok(res)
+    fn cookie_header_for(&self, host: &str, path: &str, secure: bool) -> Option<String> {
+        self.cookie_jar
+            .as_ref()?
+            .cookie_header_for(host, path, secure)
     }
 
-    /// 发送请求并返回完整响应（自动处理连接建立和响应读取）
+    /// 发送请求并返回完整响应（请求级超时 + 重定向跟随 + 连接复用）
+    pub async fn do_request(&mut self, req: HttpRequest) -> anyhow::Result<HttpResponse> {
+        let timeout = self.policies.request_timeout;
+        let res = with_request_timeout(timeout, self.execute(req, false)).await;
+        self.force_stream = false;
+        res
+    }
+
+    /// 发送请求并返回完整响应（独立请求模式：一概不复用连接）
     pub async fn do_request_isolated(&mut self, req: HttpRequest) -> anyhow::Result<HttpResponse> {
-        let request_method = req.method;
-        let mut buf: Vec<u8> = Vec::with_capacity(4096);
-        {
-            let sess_impl = self.session_impl()?;
-            write_request_to_stream(&mut sess_impl.stream, &req).await?;
-            let (res, is_sse) =
-                read_response_head_or_start_sse(sess_impl, &mut buf, request_method).await?;
-            if is_sse {
-                // SSE 连接已被后台任务接管；独立请求模式一概不复用连接
-                self.sess_impl = None;
+        let timeout = self.policies.request_timeout;
+        let res = with_request_timeout(timeout, self.execute(req, true)).await;
+        self.force_stream = false;
+        res
+    }
+
+    /// 执行入口：重定向循环包住单次执行
+    async fn execute(
+        &mut self,
+        req: HttpRequest,
+        isolated: bool,
+    ) -> anyhow::Result<HttpResponse> {
+        let mut snapshot = {
+            let headers: Vec<(String, String)> = req
+                .headers
+                .iter()
+                .map(|(k, v)| (k.to_str().to_string(), v.to_string()))
+                .collect();
+            RequestSnapshot {
+                method: req.method,
+                headers,
+                body: req.body.to_vec(),
+            }
+        };
+        let mut current = req;
+        let max_hops = self.policies.follow_redirects_max.unwrap_or(0);
+        let mut hops = 0usize;
+        let mut visited = std::collections::HashSet::new();
+        loop {
+            let current_path = current.url_path.to_string();
+            let res = self.execute_once(current, isolated).await?;
+            let Some(location) = redirect_location(&res) else {
+                return Ok(res);
+            };
+            if hops >= max_hops {
                 return Ok(res);
             }
+            // 以当前会话连接为基准解析下一跳 URL
+            let (authority, scheme) = {
+                let sess_impl = self.session_impl()?;
+                let (host, use_ssl, port) = &sess_impl.unique_host;
+                (
+                    format_host_header_value(host, *port, *use_ssl),
+                    if *use_ssl { "https" } else { "http" },
+                )
+            };
+            let next_url = resolve_redirect_url(&location, scheme, &authority, &current_path);
+            // 下一跳 authority（与当前发送目标比对判跨 host）
+            let next_authority = {
+                let uri: http::Uri = next_url.parse()?;
+                let h = uri.host().unwrap_or("127.0.0.1").to_string();
+                let s = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
+                let p = uri.port_u16().unwrap_or(if s { 443 } else { 80 });
+                format_host_header_value(&h, p, s)
+            };
+            let fingerprint = (snapshot.method, next_url.clone());
+            if !visited.insert(fingerprint) {
+                // 循环检测命中：原样返回最后一份响应
+                return Ok(res);
+            }
+            let cross_host = is_cross_host(&next_authority, &authority);
+            let (method, body) =
+                redirect_method_and_body(res.http_code, snapshot.method, &snapshot.body);
+            snapshot.method = method;
+            snapshot.body = body;
+            current = self
+                .build_redirect_request(&next_url, &snapshot, cross_host)
+                .await?;
+            hops += 1;
         }
-        // 在独立的代码块中读取响应体，避免借用冲突
-        let (res, _consumed) = {
-            let sess_impl = self.session_impl()?;
-            HttpResponse::from_stream_with_request_method(
+    }
+
+    /// 重定向请求重建：经 new_request 换 host 建连后重挂快照头
+    async fn build_redirect_request(
+        &mut self,
+        url: &str,
+        snapshot: &RequestSnapshot,
+        cross_host: bool,
+    ) -> anyhow::Result<HttpRequest> {
+        let mut req = self.new_request(snapshot.method, url).await?;
+        for (key, value) in &snapshot.headers {
+            let lower = key.to_ascii_lowercase();
+            // Host 由 new_request 重算；Cookie 交由 jar 按域重挂
+            if lower == "host" || lower == "cookie" {
+                continue;
+            }
+            // 跨 host 安全剥离凭据类头
+            if cross_host && (lower == "authorization" || lower == "proxy-authorization") {
+                continue;
+            }
+            req.set_header(key.as_str(), value.as_str());
+        }
+        req.body = snapshot.body.clone().into();
+        Ok(req)
+    }
+
+    /// 单次请求执行：代理形态改写 → 写出 → 响应头（103 收集/流式化决策）
+    /// → 响应体（自动解压）→ Cookie 捕获 → 池化陈旧连接重试
+    async fn execute_once(
+        &mut self,
+        mut req: HttpRequest,
+        isolated: bool,
+    ) -> anyhow::Result<HttpResponse> {
+        let request_method = req.method;
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut redialed = false;
+        loop {
+            let Self {
+                sess_impl,
+                tls,
+                proxy,
+                policies,
+                cookie_jar,
+                force_stream,
+                ..
+            } = self;
+            let sess_opt: &mut Option<SessionImpl> = sess_impl;
+            let sess_impl = sess_opt
+                .as_mut()
+                .ok_or_else(|| anyhow!("session implementation not initialized"))?;
+            if let Some(auth) = sess_impl.proxy_plain.clone() {
+                rewrite_request_for_plain_proxy(&mut req, &sess_impl.unique_host, auth);
+            }
+            let host_key = sess_impl.unique_host.clone();
+            let stale_pool_conn = sess_impl.from_pool && !redialed;
+            let head = write_and_read_full(
+                &req,
+                sess_impl,
                 &mut buf,
-                &mut sess_impl.stream,
-                Some(request_method),
+                policies,
+                *force_stream,
+                request_method,
             )
-            .await?
-        };
-        // 独立请求模式：总是关闭连接
-        self.sess_impl = None;
-        Ok(res)
+            .await;
+            match head {
+                Ok((res, took_over_stream)) => {
+                    if let Some(jar) = cookie_jar {
+                        let path = req.url_path.to_string();
+                        jar.capture(&host_key.0, host_key.1, &path, &res);
+                    }
+                    if took_over_stream {
+                        // 流式连接已被后台任务接管：一概不复用
+                        *sess_opt = None;
+                        return Ok(res);
+                    }
+                    // 101 协议升级（Websocket 等）：同 TCP 段捎带的应用字节
+                    // （WS 帧首片）滞留 buf，回填到会话上交升级方取走，丢弃
+                    // 会致帧流错位。会话保持 Some——升级方经移动 stream 字段
+                    // 接管连接，提前置 None 会令其拿到 "session impl is null"
+                    if res.http_code == 101 {
+                        sess_impl.upgraded_residual = std::mem::take(&mut buf);
+                        return Ok(res);
+                    }
+                    if isolated {
+                        *sess_opt = None;
+                        return Ok(res);
+                    }
+                    // Connection: close / HEAD 不复用连接（HEAD 响应可能带
+                    // 违规 body，滞留字节会污染下一次响应解析）
+                    let close = res
+                        .get_header("Connection")
+                        .is_some_and(|conn| conn.eq_ignore_ascii_case("close"));
+                    if close || request_method == HttpMethod::HEAD {
+                        *sess_opt = None;
+                    }
+                    return Ok(res);
+                }
+                Err(_err) if stale_pool_conn => {
+                    // 池化陈旧连接：重建后重试一次
+                    let fresh = SessionImpl::connect_opts(
+                        host_key.0.clone(),
+                        host_key.1,
+                        host_key.2,
+                        tls.as_ref(),
+                        proxy.as_ref(),
+                        policies.connect_timeout,
+                    )
+                    .await?;
+                    *sess_opt = Some(fresh);
+                    buf.clear();
+                    redialed = true;
+                }
+                Err(err) => {
+                    // 非池化失败或重试后仍失败：原样上抛
+                    return Err(err);
+                }
+            }
+        }
     }
 
     fn session_impl(&mut self) -> anyhow::Result<&mut SessionImpl> {
         self.sess_impl
             .as_mut()
             .ok_or_else(|| anyhow!("session implementation not initialized"))
+    }
+
+    /// 强制流式入口：任意 chunked / 无 Content-Length 响应一律转 Stream
+    /// （不设总量上限），供 MJPEG / 无限流消费
+    pub async fn get_streaming(
+        &mut self,
+        url: &str,
+        args: Vec<Headers>,
+    ) -> anyhow::Result<HttpResponse> {
+        let (mut req, _) = self.new_request_pair(HttpMethod::GET, url).await?;
+        for arg in args.into_iter() {
+            req.apply_header(arg);
+        }
+        self.force_stream = true;
+        let res = self.do_request(req).await;
+        self.force_stream = false;
+        res
+    }
+
+    /// 流式请求体上传（chunked 请求体）：body 为任意 AsyncRead，h1 逐块
+    /// chunked 编码直写（每块 flush，与 full 侧实测结论对齐）
+    pub async fn post_stream(
+        &mut self,
+        url: &str,
+        body: impl tokio::io::AsyncRead + Unpin,
+        args: Vec<Headers>,
+    ) -> anyhow::Result<HttpResponse> {
+        self.send_request_streaming(HttpMethod::POST, url, body, args)
+            .await
+    }
+
+    /// 流式请求体上传的通用入口（任意方法）
+    pub async fn send_request_streaming(
+        &mut self,
+        method: HttpMethod,
+        url: &str,
+        body: impl tokio::io::AsyncRead + Unpin,
+        args: Vec<Headers>,
+    ) -> anyhow::Result<HttpResponse> {
+        let (mut req, _) = self.new_request_pair(method, url).await?;
+        for arg in args.into_iter() {
+            req.apply_header(arg);
+        }
+        req.apply_header(Headers::Custom((
+            "Transfer-Encoding".to_string(),
+            "chunked".to_string(),
+        )));
+        let timeout = self.policies.request_timeout;
+        let res = with_request_timeout(timeout, self.execute_streaming(req, body)).await;
+        self.force_stream = false;
+        res
+    }
+
+    /// multipart/form-data 表单直发：Content-Type 由表单 boundary 生成，
+    /// body 为按 RFC 7578 编码好的完整表单字节
+    pub async fn post_multipart(
+        &mut self,
+        url: &str,
+        form: crate::client::multipart::MultipartForm,
+        args: Vec<Headers>,
+    ) -> anyhow::Result<HttpResponse> {
+        let (mut req, _) = self.new_request_pair(HttpMethod::POST, url).await?;
+        for arg in args.into_iter() {
+            req.apply_header(arg);
+        }
+        req.apply_header(Headers::Custom((
+            "Content-Type".to_string(),
+            form.content_type(),
+        )));
+        req.body = form.into_body().into();
+        let timeout = self.policies.request_timeout;
+        with_request_timeout(timeout, self.execute(req, false)).await
+    }
+
+    /// 流式上传单次执行：先写请求头（不含 body），随后逐块 chunked 编码
+    /// 写出，最后走标准读路径收响应
+    async fn execute_streaming(
+        &mut self,
+        mut req: HttpRequest,
+        body: impl tokio::io::AsyncRead + Unpin,
+    ) -> anyhow::Result<HttpResponse> {
+        let request_method = req.method;
+        let Self {
+            sess_impl,
+            tls,
+            proxy,
+            policies,
+            cookie_jar,
+            ..
+        } = self;
+        let sess_opt: &mut Option<SessionImpl> = sess_impl;
+        let sess_impl = sess_opt
+            .as_mut()
+            .ok_or_else(|| anyhow!("session implementation not initialized"))?;
+        // 池化陈旧连接直接重建（流式写中途失败不便整体重试）
+        if sess_impl.from_pool {
+            let key = sess_impl.unique_host.clone();
+            *sess_impl = SessionImpl::connect_opts(
+                key.0,
+                key.1,
+                key.2,
+                tls.as_ref(),
+                proxy.as_ref(),
+                policies.connect_timeout,
+            )
+            .await?;
+        }
+        if let Some(auth) = sess_impl.proxy_plain.clone() {
+            rewrite_request_for_plain_proxy(&mut req, &sess_impl.unique_host, auth);
+        }
+        let host_key = sess_impl.unique_host.clone();
+        // 请求头先行写出（Transfer-Encoding: chunked 已声明，无 Content-Length）
+        let head_bytes = req.head_bytes();
+        sess_impl.stream.write_all(&head_bytes).await?;
+        sess_impl.stream.flush().await?;
+        // 逐块 chunked 编码直写（每块 flush：写完即发出，与写侧实测结论对齐）
+        let mut chunk = [0u8; 8192];
+        {
+            let mut reader = body;
+            loop {
+                let n = tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let frame_head = format!("{n:x}\r\n");
+                sess_impl.stream.write_all(frame_head.as_bytes()).await?;
+                sess_impl.stream.write_all(&chunk[..n]).await?;
+                sess_impl.stream.write_all(b"\r\n").await?;
+                sess_impl.stream.flush().await?;
+            }
+        }
+        sess_impl.stream.write_all(b"0\r\n\r\n").await?;
+        sess_impl.stream.flush().await?;
+        // 标准读路径收响应（仅读不写）
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let (mut res, took_over_stream) =
+            read_response_head_policy(sess_impl, &mut buf, policies, false, request_method).await?;
+        if !took_over_stream {
+            // 数据路径：读完整响应体并自动解压
+            let early_hints = std::mem::take(&mut res.early_hints);
+            let res_full = read_full_after_head(
+                sess_impl,
+                &mut buf,
+                policies.auto_decompress,
+                request_method,
+                early_hints,
+            )
+            .await?;
+            if let Some(jar) = cookie_jar {
+                let path = req.url_path.to_string();
+                jar.capture(&host_key.0, host_key.1, &path, &res_full);
+            }
+            let close = res_full
+                .get_header("Connection")
+                .is_some_and(|conn| conn.eq_ignore_ascii_case("close"));
+            if close {
+                *sess_opt = None;
+            }
+            return Ok(res_full);
+        }
+        // 流式接管：连接已被后台泵持有
+        if let Some(jar) = cookie_jar {
+            let path = req.url_path.to_string();
+            jar.capture(&host_key.0, host_key.1, &path, &res);
+        }
+        *sess_opt = None;
+        Ok(res)
     }
 
     define_session_method!(do_request, new_request_pair, get, GET);
@@ -513,6 +1774,37 @@ impl Session {
     define_session_method!(do_request_isolated, new_request_pair, patch_isolated, PATCH);
     define_session_method!(do_request_isolated, new_request_pair, trace_isolated, TRACE);
 }
+
+/// SSE 事件解析器与响应侧 Range 解析等客户端基础件子模块
+pub mod sse;
+pub mod cookie;
+pub mod multipart;
+/// Mercure 客户端（feature = "mercure"）：hub 发布 + SSE 订阅
+#[cfg(feature = "mercure")]
+pub mod mercure;
+/// tus 1.0.0 客户端（feature = "tus"）：断点续传上传
+#[cfg(feature = "tus")]
+pub mod tus;
+/// h3 扩展 CONNECT 公共件（WebTransport / MASQUE 客户端共用）
+#[cfg(feature = "http3")]
+pub(crate) mod h3_connect;
+/// WebTransport 客户端（feature = "webtransport"）：draft-02 会话补全
+#[cfg(feature = "webtransport")]
+pub mod webtransport;
+/// MASQUE CONNECT-UDP 客户端（feature = "masque"，RFC 9298）
+#[cfg(feature = "masque")]
+pub mod masque;
+/// WebDAV 客户端（feature = "webdav"）：DAV 方法族 + 207 解析
+#[cfg(feature = "webdav")]
+pub mod dav;
+/// HLS 拉流客户端（feature = "hls"，RFC 8216）：VOD/LIVE 双模式，
+/// key 元信息透传不做解密
+#[cfg(feature = "hls")]
+pub mod hls;
+/// RTMP 推流客户端（feature = "rtmp"）：复用 media::rtmp sans-io 核，
+/// FLV 文件/内存流推流
+#[cfg(feature = "rtmp")]
+pub mod rtmp;
 
 /// 无会话便捷入口族生成（每次新建会话，h1/h2/h3 共用）
 macro_rules! define_client_method {
@@ -1103,7 +2395,7 @@ impl TransferSession {
             }
             match new_stream {
                 Some(new_stream) => new_stream,
-                None => connect_host(&dest_host, dest_port, dest_use_ssl).await?,
+                None => connect_host(&dest_host, dest_port, dest_use_ssl, None, None).await?,
             }
         };
 

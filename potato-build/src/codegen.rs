@@ -574,7 +574,7 @@ impl<'a> Gen<'a> {
             "    /// proto 二进制解码（未知字段跳过；同字段重复出现按 merge 语义）\n    pub fn decode(buf: &[u8]) -> ::std::result::Result<Self, ::potato::grpc::DecodeError> {\n        let mut msg = Self::default();\n        let mut slice = buf;\n        msg.merge_fields(&mut slice, ::potato::grpc::wire::MAX_RECURSION_DEPTH)?;\n        ::std::result::Result::Ok(msg)\n    }\n\n",
         );
         s.push_str(
-            "    pub(crate) fn merge_fields(&mut self, buf: &mut &[u8], depth: u8) -> ::std::result::Result<(), ::potato::grpc::DecodeError> {\n        while !buf.is_empty() {\n            let (field, wire) = ::potato::grpc::wire::get_tag(buf)?;\n            match field {\n",
+            "    pub(crate) fn merge_fields(&mut self, buf: &mut &[u8], depth: u8) -> ::std::result::Result<(), ::potato::grpc::DecodeError> {\n        while !buf.is_empty() {\n            let (field, wire) = ::potato::grpc::wire::get_tag(buf)?;\n            match (field, wire) {\n",
         );
         for f in &plain {
             s.push_str(&self.gen_merge_field(scope, f));
@@ -721,7 +721,7 @@ impl<'a> Gen<'a> {
                 self.val_len_expr(scope, v, "val"),
             );
             s.push_str(&format!(
-                "        for (k, val) in ({acc}).iter() {{\n            n += ::potato::grpc::wire::tag_len({n}) + ::potato::grpc::wire::ld_len({entry_len}) + {entry_len};\n        }}\n",
+                "        for (k, val) in ({acc}).iter() {{\n            n += ::potato::grpc::wire::tag_len({n}) + ::potato::grpc::wire::ld_len({entry_len});\n        }}\n",
             ));
             return s;
         }
@@ -729,7 +729,7 @@ impl<'a> Gen<'a> {
             match &f.kind {
                 FKind::Scalar(p) if prim_packable(*p) => {
                     s.push_str(&format!(
-                        "        if !({acc}).is_empty() {{\n            let payload: usize = ({acc}).iter().map(|it| {}).sum();\n            n += ::potato::grpc::wire::tag_len({n}) + ::potato::grpc::wire::ld_len(payload) + payload;\n        }}\n",
+                        "        if !({acc}).is_empty() {{\n            let payload: usize = ({acc}).iter().map(|it| {}).sum();\n            n += ::potato::grpc::wire::tag_len({n}) + ::potato::grpc::wire::ld_len(payload);\n        }}\n",
                         prim_len(*p, "it"),
                     ));
                 }
@@ -810,7 +810,7 @@ impl<'a> Gen<'a> {
                 other => self.val_dec_expr(scope, other, "&mut sub"),
             };
             s.push_str(&format!(
-                "                {n} => {{\n                    {}\
+                "                ({n}, _) => {{\n                    {}\
                      \x20                   let mut k = <{} as ::std::default::Default>::default();\n\
                      \x20                   let mut val = {};\n\
                      \x20                   while !sub.is_empty() {{\n\
@@ -833,8 +833,10 @@ impl<'a> Gen<'a> {
         if f.repeated {
             match &f.kind {
                 FKind::Scalar(p) if prim_packable(*p) => {
+                    // packed（LEN 臂：长度前缀 + 连续裸值，proto3 默认）与
+                    // unpacked（裸 wire 臂：逐项 tag）双臂并存，两种合法形态都收
                     s.push_str(&format!(
-                        "                {n} => {{\n                    {}\
+                        "                ({n}, ::potato::grpc::wire::WIRE_LEN) => {{\n                    {}\
                          \x20                   while !sub.is_empty() {{\n\
                          \x20                       let v = {}?;\n\
                          \x20                       {dst}.push(v);\n\
@@ -843,26 +845,50 @@ impl<'a> Gen<'a> {
                         cut_ld_stmt(),
                         prim_dec(*p, "&mut sub"),
                     ));
+                    s.push_str(&format!(
+                        "                ({n}, {}) => {{ let v = {}?; {dst}.push(v); }}\n",
+                        prim_wire(*p),
+                        prim_dec(*p, "buf"),
+                    ));
                 }
                 FKind::Scalar(p) => {
+                    // string/bytes 不可 packed：逐项 tag + 裸编码（自带 len 前缀）
                     s.push_str(&format!(
-                        "                {n} => {{ let v = {}?; {dst}.push(v); }}\n",
+                        "                ({n}, _) => {{ let v = {}?; {dst}.push(v); }}\n",
                         prim_dec(*p, "buf"),
                     ));
                 }
                 FKind::Msg(t) => {
                     let mp = self.msg_path(scope, *t);
                     s.push_str(&format!(
-                        "                {n} => {{\n                    {}\
+                        "                ({n}, _) => {{\n                    {}\
                          \x20                   let it = {mp}::decode(sub)?;\n\
                          \x20                   {dst}.push(it);\n\
                          \x20               }}\n",
                         cut_ld_stmt(),
                     ));
                 }
-                FKind::Enum(_) | FKind::Wk(_) => {
+                FKind::Enum(_) => {
+                    // proto3 repeated enum：prost 等发送端默认 packed（LEN 臂），
+                    // unpacked（VARINT 臂）也合法，双臂并存
                     s.push_str(&format!(
-                        "                {n} => {{ let v = {}; {dst}.push(v); }}\n",
+                        "                ({n}, ::potato::grpc::wire::WIRE_VARINT) => {{ let v = {}; {dst}.push(v); }}\n",
+                        self.val_dec_expr(scope, &f.kind, "buf"),
+                    ));
+                    s.push_str(&format!(
+                        "                ({n}, ::potato::grpc::wire::WIRE_LEN) => {{\n                    {}\
+                         \x20                   while !sub.is_empty() {{\n\
+                         \x20                       let v = {};\n\
+                         \x20                       {dst}.push(v);\n\
+                         \x20                   }}\n\
+                         \x20               }}\n",
+                        cut_ld_stmt(),
+                        self.val_dec_expr(scope, &f.kind, "&mut sub"),
+                    ));
+                }
+                FKind::Wk(_) => {
+                    s.push_str(&format!(
+                        "                ({n}, _) => {{ let v = {}; {dst}.push(v); }}\n",
                         self.val_dec_expr(scope, &f.kind, "buf"),
                     ));
                 }
@@ -873,13 +899,13 @@ impl<'a> Gen<'a> {
         match &f.kind {
             FKind::Scalar(p) => {
                 s.push_str(&format!(
-                    "                {n} => {{ {dst} = ::std::option::Option::Some({}?); }}\n",
+                    "                ({n}, _) => {{ {dst} = ::std::option::Option::Some({}?); }}\n",
                     prim_dec(*p, "buf"),
                 ));
             }
             FKind::Enum(_) => {
                 s.push_str(&format!(
-                    "                {n} => {{ {dst} = ::std::option::Option::Some({}); }}\n",
+                    "                ({n}, _) => {{ {dst} = ::std::option::Option::Some({}); }}\n",
                     self.val_dec_expr(scope, &f.kind, "buf"),
                 ));
             }
@@ -891,7 +917,7 @@ impl<'a> Gen<'a> {
                     format!("::std::option::Option::Some({mp}::decode(sub)?)")
                 };
                 s.push_str(&format!(
-                    "                {n} => {{\n                    {}\
+                    "                ({n}, _) => {{\n                    {}\
                      \x20                   if depth == 0 {{ return ::std::result::Result::Err(::potato::grpc::DecodeError::depth_exceeded()); }}\n\
                      \x20                   if {dst}.is_none() {{ {dst} = {construct}; }}\n\
                      \x20                   else {{ {dst}.as_mut().unwrap().merge_fields(&mut sub, depth - 1)?; }}\n\
@@ -902,7 +928,7 @@ impl<'a> Gen<'a> {
             FKind::Wk(WkKind::Wrapper(_)) => {
                 // Wrapper 字段映射本身即 Option<T>（不双包），wb_decode 返回值直接赋
                 s.push_str(&format!(
-                    "                {n} => {{\n                    {}\
+                    "                ({n}, _) => {{\n                    {}\
                      \x20                   {dst} = {};\n\
                      \x20               }}\n",
                     cut_ld_stmt(),
@@ -911,7 +937,7 @@ impl<'a> Gen<'a> {
             }
             FKind::Wk(_) => {
                 s.push_str(&format!(
-                    "                {n} => {{\n                    {}\
+                    "                ({n}, _) => {{\n                    {}\
                      \x20                   {dst} = ::std::option::Option::Some({});\n\
                      \x20               }}\n",
                     cut_ld_stmt(),
@@ -936,20 +962,20 @@ impl<'a> Gen<'a> {
         match &f.kind {
             FKind::Scalar(p) => {
                 s.push_str(&format!(
-                    "                {n} => {{ {dst} = ::std::option::Option::Some({enum_name}::{variant}({}?)); }}\n",
+                    "                ({n}, _) => {{ {dst} = ::std::option::Option::Some({enum_name}::{variant}({}?)); }}\n",
                     prim_dec(*p, "buf"),
                 ));
             }
             FKind::Enum(_) => {
                 s.push_str(&format!(
-                    "                {n} => {{ {dst} = ::std::option::Option::Some({enum_name}::{variant}({})); }}\n",
+                    "                ({n}, _) => {{ {dst} = ::std::option::Option::Some({enum_name}::{variant}({})); }}\n",
                     self.val_dec_expr(scope, &f.kind, "buf"),
                 ));
             }
             FKind::Msg(t) => {
                 let mp = self.msg_path(scope, *t);
                 s.push_str(&format!(
-                    "                {n} => {{\n                    {}\
+                    "                ({n}, _) => {{\n                    {}\
                      \x20                   if depth == 0 {{ return ::std::result::Result::Err(::potato::grpc::DecodeError::depth_exceeded()); }}\n\
                      \x20                   {dst} = ::std::option::Option::Some({enum_name}::{variant}(::std::boxed::Box::new({mp}::decode(sub)?)));\n\
                      \x20               }}\n",
@@ -960,7 +986,7 @@ impl<'a> Gen<'a> {
                 // 包装成员变体载荷为裸 prim：wb_decode 产 Option<prim>
                 //（proto3 包装内无 presence，缺省即零值），解包落裸 prim
                 s.push_str(&format!(
-                    "                {n} => {{\n                    {}\
+                    "                ({n}, _) => {{\n                    {}\
                      \x20                   {dst} = ::std::option::Option::Some({enum_name}::{variant}({}.unwrap_or_default()));\n\
                      \x20               }}\n",
                     cut_ld_stmt(),
@@ -969,7 +995,7 @@ impl<'a> Gen<'a> {
             }
             FKind::Wk(_) => {
                 s.push_str(&format!(
-                    "                {n} => {{\n                    {}\
+                    "                ({n}, _) => {{\n                    {}\
                      \x20                   {dst} = ::std::option::Option::Some({enum_name}::{variant}({}));\n\
                      \x20               }}\n",
                     cut_ld_stmt(),

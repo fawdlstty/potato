@@ -41,10 +41,6 @@ impl WebRtcSignalingHandler {
         }
     }
 
-    pub fn ws_path(&self) -> &str {
-        &self.sfu.config().ws_path
-    }
-
     /// 检查 peer 是否属于当前信令连接
     async fn peer_belongs_to_conn(&self, peer_id: &str, conn_id: u64) -> bool {
         let bindings = self.conn_bindings.lock().await;
@@ -134,6 +130,8 @@ impl WebRtcSignalingHandler {
                         }
                         // 忽略二进制消息
                         WsFrame::Binary(_) => {}
+                        // Close 帧：对端关闭，退出会话循环
+                        WsFrame::Close(_) => return Ok(()),
                     }
                 }
                 // 接收异步发送的消息（如ICE候选转发）

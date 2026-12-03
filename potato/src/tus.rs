@@ -14,15 +14,17 @@
 //! 不落存储层——trait 保持任务口径的五方法签名，重启后未完成的 defer
 //! 上传长度声明丢失属可接受代价。
 //!
-//! 挂载经 `ctx.use_custom` 接入管线：`handle_request` 路径不匹配挂载前缀
-//! 返回 `None`，匹配则完整处理并返回 `Some(res)`。
+//! 挂载经 `ctx.use_tus(path, server)` 接入管线（`path` 覆盖构造时的默认
+//! 挂载路径）：`handle_request` 路径不匹配挂载前缀返回 `None`，匹配则
+//! 完整处理并返回 `Some(res)`。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::fmt::Write as _;
 
 use dashmap::DashMap;
 
+use crate::utils::path::normalize_mount;
 use crate::{HttpMethod, HttpRequest, HttpResponse};
 
 /// 本模块支持的 tus 协议版本。
@@ -215,7 +217,9 @@ fn tus_res(mut res: HttpResponse) -> HttpResponse {
 
 /// tus 上传服务：挂载到管线，处理 core + termination 协议请求。
 pub struct TusServer<S: TusStorage> {
-    mount_path: String,
+    /// 挂载路径（RwLock 内部可变：挂载处 `use_tus(path, ..)` 可覆盖构造
+    /// 默认值，Location 头与路径匹配都读该值）
+    mount_path: RwLock<String>,
     storage: S,
     max_size: Option<u64>,
     id_generator: Arc<dyn Fn() -> String + Send + Sync + 'static>,
@@ -229,12 +233,28 @@ impl<S: TusStorage> TusServer<S> {
     /// `{mount}/{id}` 构成。默认无大小上限、随机 hex id。
     pub fn new(mount_path: impl Into<String>, storage: S) -> Self {
         Self {
-            mount_path: normalize_mount(mount_path.into()),
+            mount_path: RwLock::new(normalize_mount(&mount_path.into())),
             storage,
             max_size: None,
             id_generator: Arc::new(default_id_generator),
             deferred_lengths: DashMap::new(),
         }
+    }
+
+    /// 覆盖挂载路径（挂载处 `ctx.use_tus(path, server)` 注册时调用，
+    /// 后写覆盖先写）：路径匹配与 POST 响应的 `Location` 头一并生效。
+    /// 路径自动归一化（补前导 '/'、去多余尾随 '/'）。
+    pub fn set_mount_path(&self, path: impl Into<String>) {
+        *self.mount_path.write().unwrap_or_else(|p| p.into_inner()) =
+            normalize_mount(&path.into());
+    }
+
+    /// 读当前挂载路径（锁毒化时取回内部数据继续工作）。
+    fn mount(&self) -> String {
+        self.mount_path
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// 设置单文件大小上限（POST 超限 413），默认无上限。
@@ -260,7 +280,7 @@ impl<S: TusStorage> TusServer<S> {
     /// 管线挂载入口：路径不匹配挂载前缀 → `None`；匹配 → 完整处理。
     pub async fn handle_request(&self, req: &mut HttpRequest) -> Option<HttpResponse> {
         let path = req.url_path.as_str();
-        let mount = self.mount_path.as_str();
+        let mount = self.mount();
 
         // 拆挂载点本体与资源 id：本体 = 恰好挂载路径（可带尾 '/'）；
         // 资源 = 挂载路径 + '/' + 单段 id（无 '/' 段内嵌）；其余不匹配。
@@ -278,7 +298,7 @@ impl<S: TusStorage> TusServer<S> {
                 id = Some(rest.to_string());
             }
         } else {
-            match path.strip_prefix(mount) {
+            match path.strip_prefix(mount.as_str()) {
                 None => return None,
                 Some("") => {
                     is_mount = true;
@@ -366,7 +386,7 @@ impl<S: TusStorage> TusServer<S> {
         let mut res = HttpResponse::empty().with_status(201);
         res.add_header(
             "Location".into(),
-            format!("{}/{}", self.mount_path, id).into(),
+            format!("{}/{}", self.mount(), id).into(),
         );
         tus_res(res)
     }
@@ -464,15 +484,4 @@ impl<S: TusStorage> TusServer<S> {
             Err(_) => tus_res(HttpResponse::text("upload not found").with_status(404)),
         }
     }
-}
-
-/// 挂载路径规范化：补前导 `/`、去尾随 `/`（根 `/` 保持不变）。
-fn normalize_mount(mut path: String) -> String {
-    if path.len() > 1 && path.ends_with('/') {
-        path.pop();
-    }
-    if !path.starts_with('/') {
-        path.insert(0, '/');
-    }
-    path
 }

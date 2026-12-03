@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod datachannel;
+pub mod hub_bridge;
 pub mod media;
 pub mod peer;
 pub mod room;
@@ -11,6 +12,7 @@ pub mod server;
 pub mod signaling;
 pub mod signaling_handler;
 pub mod whip_whep;
+pub mod whip_whep_client;
 
 pub use client::*;
 pub use datachannel::*;
@@ -21,6 +23,7 @@ pub use server::*;
 pub use signaling::*;
 pub use signaling_handler::*;
 pub use whip_whep::*;
+pub use whip_whep_client::*;
 
 use crate::PipeContext;
 use std::sync::Arc;
@@ -70,16 +73,20 @@ impl<'a> WebRTCBuilder<'a> {
         self
     }
 
-    /// 设置WebSocket路径
+    /// 设置WebSocket信令路径（默认 "/ws"，注册时归一化并写入管线项，
+    /// 分发按管线项存储的路径精确匹配）
     pub fn ws_path(mut self, path: &str) -> Self {
         self.config.ws_path = path.to_string();
         self
     }
 
-    /// 完成配置并注册到PipeContext
+    /// 完成配置并注册到PipeContext：信令路径（[`WebRTCConfig::ws_path`]，
+    /// 默认 "/ws"，可经 [`Self::ws_path`] 覆盖）与处理器一起塞进管线项，
+    /// 挂载点即路径真源
     pub fn finish(self) {
+        let ws_path = crate::utils::path::normalize_mount(&self.config.ws_path);
         let sfu = Arc::new(crate::webrtc::WebRTCSFU::new(self.config));
         let handler = Arc::new(crate::webrtc::WebRtcSignalingHandler::new(sfu));
-        self.ctx.add_webrtc(handler);
+        self.ctx.add_webrtc(ws_path, handler);
     }
 }

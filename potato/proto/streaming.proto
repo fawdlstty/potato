@@ -1,0 +1,58 @@
+// gRPC client-streaming / bidi-streaming 回归服务（todo_client.md item 21
+// 回归专用；独立服务避免影响既有 conformance 服务实现的编译面）。
+syntax = "proto3";
+
+package streaming.v1;
+
+// client-streaming 请求元素
+message UploadItem {
+  int32 value = 1;
+  string tag = 2;
+}
+
+// client-streaming unary 响应（聚合结果）
+message UploadSummary {
+  int32 count = 1;
+  int64 total = 2;
+  string tag = 3;
+}
+
+// bidi 双向元素
+message ChatMsg {
+  string from = 1;
+  string text = 2;
+}
+
+// unary / server-streaming（Connect 与 gRPC-Web 客户端回归用）
+message TextMsg {
+  string text = 1;
+  int32 repeat = 2;
+}
+
+message CountMsg {
+  int32 index = 1;
+  string text = 2;
+}
+
+service StreamOps {
+  // client-streaming：聚合求和（tag 取最后一条消息的 tag）；value < 0
+  // 回 INVALID_ARGUMENT
+  rpc UploadSum(stream UploadItem) returns (UploadSummary);
+  // bidi：逐消息回显（text 前缀 "echo: "，from 固定 "server"）
+  rpc EchoChat(stream ChatMsg) returns (stream ChatMsg);
+  // unary：文本重复 repeat 次（供 Connect / gRPC-Web 客户端回归）
+  rpc Upper(TextMsg) returns (TextMsg);
+  // server-streaming：repeat 次逐消息下发（index 0 起）
+  rpc StreamCount(TextMsg) returns (stream CountMsg);
+  // unary 错误形态回归：恒回 PERMISSION_DENIED
+  rpc Forbidden(TextMsg) returns (TextMsg);
+  // server-streaming 错误形态回归：恒回 PERMISSION_DENIED（流内错误）
+  rpc ForbiddenStream(TextMsg) returns (stream CountMsg);
+  // grpc-timeout 回归：恒睡 2s（配合客户端 with_timeout 断言
+  // DEADLINE_EXCEEDED）
+  rpc Slow(TextMsg) returns (TextMsg);
+  // authorization metadata 回归：把请求 authorization 头回显进响应 text
+  //（缺失回 "missing"；生成客户端 with_metadata 链路 + 服务端 grpc_ctx
+  // 读取面共用）
+  rpc WhoAmI(TextMsg) returns (TextMsg);
+}

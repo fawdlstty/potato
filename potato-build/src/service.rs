@@ -107,6 +107,19 @@ fn method_params(g: &Gen, scope: &[String], r: &RpcGen) -> String {
 
 fn gen_trait_method(g: &Gen, scope: &[String], s: &ServiceGen, r: &RpcGen) -> String {
     let ret = wrapped_resp_ty(g, scope, r);
+    if r.client_stream {
+        let item = req_stream_item_ty(g, scope, r);
+        let bidi = if r.server_stream { "/bidi" } else { "" };
+        return format!(
+            "    /// rpc `/{full}/{proto}`（client-streaming{bidi}）\n    fn {m}(&self, requests: ::potato::grpc::Streaming<{item}>) -> impl ::std::future::Future<Output = ::potato::grpc::Result<{ret}>> + Send;\n",
+            full = s.full_name,
+            proto = r.proto_name,
+            bidi = bidi,
+            m = r.name,
+            item = item,
+            ret = ret,
+        );
+    }
     format!(
         "    /// rpc `/{full}/{proto}`{stream}\n    fn {m}(&self{params}) -> impl ::std::future::Future<Output = ::potato::grpc::Result<{ret}>> + Send;\n",
         full = s.full_name,
@@ -156,6 +169,82 @@ fn req_msg_ty(g: &Gen, scope: &[String], r: &RpcGen) -> String {
     g.msg_path(scope, idx)
 }
 
+/// client-streaming 请求流元素类型（整消息，不打散；Empty → `()`）。
+fn req_stream_item_ty(g: &Gen, scope: &[String], r: &RpcGen) -> String {
+    match (&r.input, r.req_msg_idx) {
+        (ReqShape::Single(p), _) => match &p.kind {
+            ParamKind::Bare(FKind::Wk(w)) => wk_rust_ty(*w),
+            _ => unreachable!("Single param is always WK"),
+        },
+        (_, Some(i)) => g.msg_path(scope, i),
+        _ => "()".to_string(),
+    }
+}
+
+/// client-streaming 流元素解码语句（`payload: &[u8]` → 元素值表达式）。
+/// 返回 (proto 解码表达式, json 解码表达式)，None = `()` 元素（忽略载荷）。
+fn stream_item_decode_exprs(g: &Gen, scope: &[String], r: &RpcGen) -> Option<(String, String)> {
+    match &r.input {
+        ReqShape::None if r.req_msg_idx.is_none() => None,
+        ReqShape::Single(p) => {
+            let ParamKind::Bare(FKind::Wk(w)) = &p.kind else {
+                unreachable!("Single param is always WK")
+            };
+            let ty = wk_rust_ty(*w);
+            // Wrapper 的映射本身是 Option<T>：剥 Some（None = 缺失值，诚实拒绝）
+            let unwrap = matches!(w, WkKind::Wrapper(_));
+            let proto = format!("<{ty} as ::potato::grpc::WellKnownMessage>::msg_decode(payload)");
+            let json = format!(
+                "<{ty} as ::potato::grpc::WellKnownMessage>::msg_from_json(&vj)"
+            );
+            Some(if unwrap {
+                (
+                    format!("{proto}.ok_or_else(|| ::potato::grpc::DecodeError::invalid_well_known(\"missing wrapper value\"))?"),
+                    format!("{json}.ok_or_else(|| ::potato::grpc::DecodeError::invalid_well_known(\"missing wrapper value\"))?"),
+                )
+            } else {
+                (
+                    format!("{proto}?"),
+                    format!("{json}.map_err(::potato::grpc::DecodeError::invalid_well_known)?"),
+                )
+            })
+        }
+        _ => {
+            let ty = req_msg_ty(g, scope, r);
+            Some((
+                format!("{ty}::decode(payload)?"),
+                format!(
+                    "{ty}::from_json(&vj).map_err(::potato::grpc::DecodeError::invalid_well_known)?"
+                ),
+            ))
+        }
+    }
+}
+
+/// client-streaming 流元素编码闭包体（客户端：T -> bytes）。
+fn stream_req_item_encode(r: &RpcGen) -> String {
+    match (&r.input, r.req_msg_idx) {
+        (ReqShape::None, None) => {
+            "|()| ::std::result::Result::Ok(::std::vec::Vec::new())".to_string()
+        }
+        (ReqShape::Single(p), _) => {
+            let ParamKind::Bare(FKind::Wk(w)) = &p.kind else {
+                unreachable!("Single param is always WK")
+            };
+            let ty = wk_rust_ty(*w);
+            let bind = if matches!(w, WkKind::Wrapper(_)) {
+                "let __wk_msg = ::std::option::Option::Some(msg);\n                    ".to_string()
+            } else {
+                "let __wk_msg = msg;\n                    ".to_string()
+            };
+            format!(
+                "|msg| {{\n                    {bind}let mut buf = ::std::vec::Vec::with_capacity(<{ty} as ::potato::grpc::WellKnownMessage>::msg_encoded_len(&__wk_msg));\n                    <{ty} as ::potato::grpc::WellKnownMessage>::msg_encode(&__wk_msg, &mut buf);\n                    ::std::result::Result::Ok(buf)\n                }}"
+            )
+        }
+        _ => "|msg| {{\n                    let mut buf = ::std::vec::Vec::with_capacity(msg.encoded_len());\n                    msg.encode(&mut buf);\n                    ::std::result::Result::Ok(buf)\n                }}".to_string(),
+    }
+}
+
 /// 打散参数 -> 元组元素表达式（req.f 引用形态）。
 fn unpack_expr(g: &Gen, p: &crate::resolve::Param) -> String {
     let field = format!("req.{}", p.name);
@@ -181,9 +270,34 @@ fn unpack_expr(g: &Gen, p: &crate::resolve::Param) -> String {
     }
 }
 
-/// `__grpc_decode_*`：payload -> 打散参数元组。
+/// `__grpc_decode_*`：payload -> 打散参数元组（client-streaming 方法为
+/// 单条流消息 -> 整消息元素）。
 fn gen_decode_adapter(g: &Gen, scope: &[String], r: &RpcGen) -> String {
     let mut s = String::new();
+    // client-streaming：解码恰好一条整消息（元素类型，不打散）
+    if r.client_stream {
+        let item = req_stream_item_ty(g, scope, r);
+        match stream_item_decode_exprs(g, scope, r) {
+            None => {
+                // `()` 元素（Empty 输入）：忽略载荷
+                s.push_str(&format!(
+                    "    #[doc(hidden)]\n    fn __grpc_decode_{m}(payload: &[u8], codec: ::potato::grpc::MessageCodec) -> ::std::result::Result<{item}, ::potato::grpc::DecodeError> {{\n        let _ = payload;\n        let _ = codec;\n        ::std::result::Result::Ok(())\n    }}\n",
+                    m = r.name,
+                    item = item,
+                ));
+            }
+            Some((proto_expr, json_expr)) => {
+                s.push_str(&format!(
+                    "    #[doc(hidden)]\n    fn __grpc_decode_{m}(payload: &[u8], codec: ::potato::grpc::MessageCodec) -> ::std::result::Result<{item}, ::potato::grpc::DecodeError> {{\n        match codec {{\n            ::potato::grpc::MessageCodec::Proto => {{\n                ::std::result::Result::Ok({proto})\n            }}\n            ::potato::grpc::MessageCodec::Json => {{\n                let vj = ::potato::serde_json::from_slice::<::potato::serde_json::Value>(payload)\n                    .map_err(|e| ::potato::grpc::DecodeError::invalid_well_known(e.to_string()))?;\n                ::std::result::Result::Ok({json})\n            }}\n        }}\n    }}\n",
+                    m = r.name,
+                    item = item,
+                    proto = proto_expr,
+                    json = json_expr,
+                ));
+            }
+        }
+        return s;
+    }
     // 元组类型（尾逗号保证单元素是元组）
     let tuple_elems: Vec<String> = match &r.input {
         ReqShape::None => vec![],
@@ -335,11 +449,30 @@ fn gen_client(g: &Gen, scope: &[String], s: &ServiceGen) -> String {
         s.name
     ));
     out.push_str(&format!("impl {}Client {{\n", s.name));
+    // 客户端发射路径常量：标准 gRPC wire 路径（无前导点，与 tonic 等标准
+    // 服务端路由互通）。服务端 trait 的同名 PATH_* / GRPC_PATHS 常量为
+    // potato 服务端 dotted 注册键口径，两形态由服务端 lookup 的标准→dotted
+    // 回落衔接。
+    for r in &s.rpcs {
+        out.push_str(&format!(
+            "    /// 客户端发射路径（标准 gRPC wire 形态；服务端 trait 同名常量为 dotted 注册键）\n    pub const {}: &'static str = \"/{}/{}\";\n",
+            path_const(&r.name),
+            s.full_name,
+            r.proto_name
+        ));
+    }
+    out.push('\n');
+    out.push_str(
+        "    /// 基于既有通道构造（共享连接与默认 metadata；GrpcChannel 为\n    /// Arc 内核轻量克隆，可按调用 clone）\n    pub fn new(__chan: ::potato::grpc::GrpcChannel) -> Self {\n        Self { __chan }\n    }\n\n",
+    );
     out.push_str(
         "    /// 连接 `http://host:port`（明文 h2c prior knowledge）或 `https://host:port`（TLS + ALPN h2）；\n    /// 惰性连接：本调用只校验 URL，真实建连发生在首次请求\n    pub fn connect(url: &str) -> ::std::result::Result<Self, ::potato::grpc::Status> {\n        ::potato::grpc::GrpcChannel::connect(url).map(|c| Self { __chan: c })\n    }\n\n",
     );
     out.push_str(
         "    /// 调用级附加 metadata（覆盖同名默认值；返回轻量句柄，共享底层连接）\n    pub fn with_metadata(&self, kv: &[(&str, &str)]) -> Self {\n        Self { __chan: self.__chan.with_metadata(kv) }\n    }\n\n",
+    );
+    out.push_str(
+        "    /// 调用级 `grpc-timeout`（本句柄上的调用生效；服务端超时回\n    /// DEADLINE_EXCEEDED）\n    pub fn with_timeout(&self, timeout: ::std::time::Duration) -> Self {\n        Self { __chan: self.__chan.with_grpc_timeout(timeout) }\n    }\n\n",
     );
     out.push_str(
         "    /// 设置客户端级默认 metadata\n    pub fn set_default_metadata(&mut self, kv: &[(&str, &str)]) {\n        self.__chan.set_default_metadata(kv);\n    }\n",
@@ -372,9 +505,68 @@ fn pack_field_expr(g: &Gen, p: &crate::resolve::Param) -> String {
     }
 }
 
-fn gen_client_method(g: &Gen, scope: &[String], s: &ServiceGen, r: &RpcGen) -> String {
+/// unary 响应解码表达式（`payload: Vec<u8>` → 响应值；Ok 包裹由调用方负责）。
+fn unary_response_decode(g: &Gen, scope: &[String], r: &RpcGen) -> String {
+    match &r.output {
+        RespKind::None => "::std::result::Result::Ok(())".to_string(),
+        RespKind::Opt(FKind::Wk(WkKind::Wrapper(p))) => {
+            let ty = format!("::std::option::Option<{}>", prim_rust(*p));
+            let inner = "decode response failed: {e}".to_string();
+            format!(
+                "<{ty} as ::potato::grpc::WellKnownMessage>::msg_decode(&payload).map_err(|e| ::potato::grpc::Status::internal(format!({inner:?})))"
+            )
+        }
+        RespKind::Bare(FKind::Wk(w)) => {
+            let ty = wk_rust_ty(*w);
+            format!(
+                "<{ty} as ::potato::grpc::WellKnownMessage>::msg_decode(&payload).map_err(|e| ::potato::grpc::Status::internal(format!(\"decode response failed: {{e}}\")))"
+            )
+        }
+        _ => {
+            let ty = resp_ty(g, scope, &r.output);
+            format!(
+                "{ty}::decode(&payload).map_err(|e| ::potato::grpc::Status::internal(format!(\"decode response failed: {{e}}\")))"
+            )
+        }
+    }
+}
+
+fn gen_client_method(g: &Gen, scope: &[String], _s: &ServiceGen, r: &RpcGen) -> String {
     let mut out = String::new();
     let ret = wrapped_resp_ty(g, scope, r);
+    // 发射路径引用客户端侧常量（标准 wire 形态）；Self 在 impl Client 块内
+    // 直达 inherent 关联常量，不落到服务端 trait 的 dotted 键
+    let path_expr = format!("Self::{}", path_const(&r.name));
+    if r.client_stream {
+        // client-streaming / bidi：请求流逐消息编码后经通道发送
+        let item = req_stream_item_ty(g, scope, r);
+        let enc = stream_req_item_encode(r);
+        out.push_str(&format!(
+            "    fn {m}(&self, requests: ::potato::grpc::Streaming<{item}>) -> impl ::std::future::Future<Output = ::potato::grpc::Result<{ret}>> + Send {{\n",
+            m = r.name,
+            item = item,
+            ret = ret,
+        ));
+        if r.server_stream {
+            let dec = stream_item_map(g, scope, r);
+            out.push_str(&format!(
+                "        async move {{\n            let wire_stream = ::potato::grpc::map_decode(requests, {enc});\n            let stream = self.__chan.invoke_bidi_streaming({path}, wire_stream).await?;\n            ::std::result::Result::Ok(::potato::grpc::map_decode(stream, {dec}))\n        }}\n    }}\n",
+                path = path_expr,
+                enc = enc,
+                dec = dec,
+            ));
+        } else {
+            let dec = unary_response_decode(g, scope, r);
+            out.push_str(&format!(
+                "        async move {{\n            let wire_stream = ::potato::grpc::map_decode(requests, {enc});\n            let payload = self.__chan.invoke_client_streaming({path}, wire_stream).await?;\n            {dec}\n        }}\n    }}\n",
+                path = path_expr,
+                enc = enc,
+                dec = dec,
+            ));
+        }
+        return out;
+    }
+
     out.push_str(&format!(
         "    fn {m}(&self{params}) -> impl ::std::future::Future<Output = ::potato::grpc::Result<{ret}>> + Send {{\n",
         m = r.name,
@@ -412,7 +604,6 @@ fn gen_client_method(g: &Gen, scope: &[String], s: &ServiceGen, r: &RpcGen) -> S
     };
     out.push_str(&pack);
 
-    let path_expr = format!("<Self as {}>::{}", s.name, path_const(&r.name));
     if r.server_stream {
         let dec = stream_item_map(g, scope, r);
         out.push_str(&format!(
@@ -421,40 +612,12 @@ fn gen_client_method(g: &Gen, scope: &[String], s: &ServiceGen, r: &RpcGen) -> S
             dec = dec,
         ));
     } else {
-        // None 响应不绑定 payload，避免 unused 警告
-        if matches!(r.output, RespKind::None) {
-            out.push_str(&format!(
-                "        async move {{\n            self.__chan.invoke_unary({path}, buf).await?;\n            ::std::result::Result::Ok(())\n        }}\n    }}\n",
-                path = path_expr,
-            ));
-        } else {
-            let dec = match &r.output {
-                RespKind::Opt(FKind::Wk(WkKind::Wrapper(p))) => {
-                    let ty = format!("::std::option::Option<{}>", prim_rust(*p));
-                    let inner = "decode response failed: {e}".to_string();
-                    format!(
-                        "<{ty} as ::potato::grpc::WellKnownMessage>::msg_decode(&payload).map_err(|e| ::potato::grpc::Status::internal(format!({inner:?})))"
-                    )
-                }
-                RespKind::Bare(FKind::Wk(w)) => {
-                    let ty = wk_rust_ty(*w);
-                    format!(
-                        "<{ty} as ::potato::grpc::WellKnownMessage>::msg_decode(&payload).map_err(|e| ::potato::grpc::Status::internal(format!(\"decode response failed: {{e}}\")))"
-                    )
-                }
-                _ => {
-                let ty = resp_ty(g, scope, &r.output);
-                format!(
-                    "{ty}::decode(&payload).map_err(|e| ::potato::grpc::Status::internal(format!(\"decode response failed: {{e}}\")))"
-                )
-            }
-        };
+        let dec = unary_response_decode(g, scope, r);
         out.push_str(&format!(
             "        async move {{\n            let payload = self.__chan.invoke_unary({path}, buf).await?;\n            {dec}\n        }}\n    }}\n",
             path = path_expr,
             dec = dec,
         ));
-        }
     }
     out
 }

@@ -41,6 +41,32 @@ fn to_snake_case(name: &str) -> String {
     out
 }
 
+/// 方法首参是否为 client-streaming 形态（`Streaming<..>` 入参）。生成
+/// trait 的 client-streaming/bidi 方法首参类型路径末段恒为 `Streaming`
+/// （`::potato::grpc::Streaming<T>`）；普通打散参数不会以此命名收尾。
+fn first_arg_is_streaming(f: &syn::ImplItemFn) -> bool {
+    let Some(first) = f
+        .sig
+        .inputs
+        .iter()
+        .find(|a| !matches!(a, syn::FnArg::Receiver(_)))
+    else {
+        return false;
+    };
+    let syn::FnArg::Typed(pat) = first else {
+        return false;
+    };
+    match &*pat.ty {
+        syn::Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident == "Streaming")
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 pub fn grpc(attr: TokenStream, input: TokenStream) -> TokenStream {
     let ctor: Expr =
         syn::parse(attr).expect("#[potato::grpc(...)] requires a constructor expression");
@@ -56,9 +82,10 @@ pub fn grpc(attr: TokenStream, input: TokenStream) -> TokenStream {
         panic!("#[potato::grpc] does not support generic impl blocks");
     }
 
-    // 方法清单：async fn 名（非 async 辅助函数跳过）
+    // 方法清单：async fn 名（非 async 辅助函数跳过）+ client-streaming 标记
     let mut method_idents = Vec::new();
     let mut argcs = Vec::new();
+    let mut streaming = Vec::new();
     for item in &item_impl.items {
         if let syn::ImplItem::Fn(f) = item {
             if f.sig.asyncness.is_none() {
@@ -72,6 +99,7 @@ pub fn grpc(attr: TokenStream, input: TokenStream) -> TokenStream {
                     .filter(|a| !matches!(a, syn::FnArg::Receiver(_)))
                     .count(),
             );
+            streaming.push(first_arg_is_streaming(f));
         }
     }
 
@@ -79,35 +107,104 @@ pub fn grpc(attr: TokenStream, input: TokenStream) -> TokenStream {
     let wrapper = format_ident!("__potato_grpc_server_{suffix}");
     let lazy = format_ident!("__POTATO_GRPC_LAZY_{suffix}");
 
-    let arms = method_idents.iter().zip(&argcs).map(|(name, argc)| {
-        let path_const = path_const_ident(name);
-        let decode = format_ident!("__grpc_decode_{name}");
-        let finish = format_ident!("__grpc_finish_{name}");
-        let arg_exprs: Vec<_> = (0..*argc)
-            .map(|i| {
-                let idx = syn::Index::from(i);
-                quote! { args.#idx }
-            })
-            .collect();
-        quote! {
-            p if p == <#self_ty as #trait_path>::#path_const => {
-                let payload = payload;
-                let codec = codec;
-                ::std::boxed::Box::pin(async move {
-                    match <#self_ty as #trait_path>::#decode(&payload, codec) {
-                        ::std::result::Result::Ok(args) => {
-                            let ret = self.0.#name(#(#arg_exprs,)*).await;
-                            <#self_ty as #trait_path>::#finish(ret, codec)
-                        }
-                        ::std::result::Result::Err(e) => {
-                            let st = ::potato::grpc::Status::internal(format!("decode failed: {e}"));
-                            ::potato::grpc::GrpcResponse::Error(st)
-                        }
-                    }
+    // 单消息请求（unary / server-streaming）分发臂
+    let arms: Vec<_> = method_idents
+        .iter()
+        .zip(&argcs)
+        .zip(&streaming)
+        .filter(|(_, is_stream)| !**is_stream)
+        .map(|((name, argc), _)| {
+            let path_const = path_const_ident(name);
+            let decode = format_ident!("__grpc_decode_{name}");
+            let finish = format_ident!("__grpc_finish_{name}");
+            let arg_exprs: Vec<_> = (0..*argc)
+                .map(|i| {
+                    let idx = syn::Index::from(i);
+                    quote! { args.#idx }
                 })
+                .collect();
+            quote! {
+                p if p == <#self_ty as #trait_path>::#path_const => {
+                    let payload = payload;
+                    let codec = codec;
+                    ::std::boxed::Box::pin(async move {
+                        match <#self_ty as #trait_path>::#decode(&payload, codec) {
+                            ::std::result::Result::Ok(args) => {
+                                let ret = self.0.#name(#(#arg_exprs,)*).await;
+                                <#self_ty as #trait_path>::#finish(ret, codec)
+                            }
+                            ::std::result::Result::Err(e) => {
+                                let st = ::potato::grpc::Status::internal(format!("decode failed: {e}"));
+                                ::potato::grpc::GrpcResponse::Error(st)
+                            }
+                        }
+                    })
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+
+    // client-streaming / bidi 分发臂：逐消息解码通道进 -> 用户方法 ->
+    // finish 出（bidi 的 finish 本就产出 Stream 响应）
+    let stream_arms = method_idents
+        .iter()
+        .zip(&streaming)
+        .filter(|(_, is_stream)| **is_stream)
+        .map(|(name, _)| {
+            let path_const = path_const_ident(name);
+            let decode = format_ident!("__grpc_decode_{name}");
+            let finish = format_ident!("__grpc_finish_{name}");
+            quote! {
+                p if p == <#self_ty as #trait_path>::#path_const => {
+                    let codec = codec;
+                    ::std::boxed::Box::pin(async move {
+                        let requests = ::potato::grpc::map_decode(requests, move |payload| {
+                            <#self_ty as #trait_path>::#decode(&payload, codec).map_err(|e| {
+                                ::potato::grpc::Status::internal(format!("decode failed: {e}"))
+                            })
+                        });
+                        let ret = self.0.#name(requests).await;
+                        <#self_ty as #trait_path>::#finish(ret, codec)
+                    })
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+
+    // client-streaming 方法路径表（is_client_streaming 判定）；无流式方法
+    // 时省略覆盖（trait 默认实现恒 false）
+    let stream_paths: Vec<_> = method_idents
+        .iter()
+        .zip(&streaming)
+        .filter(|(_, is_stream)| **is_stream)
+        .map(|(name, _)| path_const_ident(name))
+        .collect();
+
+    let dispatch_streaming_impl = if stream_arms.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            fn dispatch_streaming(
+                &self,
+                path: &str,
+                _ctx: ::potato::grpc::GrpcContext,
+                codec: ::potato::grpc::MessageCodec,
+                requests: ::potato::grpc::Streaming<::std::vec::Vec<u8>>,
+            ) -> ::potato::grpc::BoxGrpcFuture<'_> {
+                match path {
+                    #(#stream_arms)*
+                    _ => ::std::boxed::Box::pin(async {
+                        ::potato::grpc::GrpcResponse::Error(::potato::grpc::Status::unimplemented(
+                            "no such grpc method",
+                        ))
+                    }),
+                }
+            }
+            fn is_client_streaming(&self, path: &str) -> bool {
+                #(path == <#self_ty as #trait_path>::#stream_paths)||*
             }
         }
-    });
+    };
 
     quote! {
         #item_impl
@@ -143,6 +240,7 @@ pub fn grpc(attr: TokenStream, input: TokenStream) -> TokenStream {
                     }),
                 }
             }
+            #dispatch_streaming_impl
         }
 
         #[doc(hidden)]

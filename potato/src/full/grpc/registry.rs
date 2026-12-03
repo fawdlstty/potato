@@ -62,6 +62,29 @@ pub trait GrpcDispatch: Send + Sync + 'static {
         codec: MessageCodec,
         payload: Vec<u8>,
     ) -> BoxGrpcFuture<'_>;
+    /// 该路径是否为 client-streaming 方法（true = 请求侧走
+    /// [`GrpcDispatch::dispatch_streaming`]，响应侧形态不变）。
+    /// 默认 false（未覆盖即无 client-streaming 方法）。
+    fn is_client_streaming(&self, _path: &str) -> bool {
+        false
+    }
+    /// client-streaming 分发：解码前（原始帧载荷字节）的逐消息通道进，
+    /// 逻辑响应出（unary 响应 = Message；bidi = Stream；错误 = Error，
+    /// 响应写出与 unary/server-streaming 完全同形）。默认实现排空输入
+    /// 并回 UNIMPLEMENTED。
+    fn dispatch_streaming(
+        &self,
+        _path: &str,
+        _ctx: GrpcContext,
+        _codec: MessageCodec,
+        requests: mpsc::Receiver<Result<Vec<u8>>>,
+    ) -> BoxGrpcFuture<'_> {
+        Box::pin(async move {
+            let mut requests = requests;
+            while requests.recv().await.is_some() {}
+            GrpcResponse::Error(Status::unimplemented("no such grpc method"))
+        })
+    }
 }
 
 /// `inventory` 注册条目：路径表 + 惰性分发实例指针。属性里的构造
@@ -122,9 +145,36 @@ pub(crate) fn grpc_enabled() -> bool {
     GRPC_ENABLED.load(Ordering::Acquire)
 }
 
-/// 路径精确查找（未命中即回落普通 HTTP 管线）。
+/// 路径查找（未命中即回落普通 HTTP 管线）：注册键为 dotted 形态
+///（`/.pkg.Svc/Method`，potato 服务端口径），精确命中直返；标准 gRPC wire
+/// 路径（`/pkg.Svc/Method`，tonic 客户端 / 浏览器 grpc-web / potato 生成
+/// 客户端发射形态）未命中时试一次标准→dotted 回落——客户端双形态发射全部
+/// 可达，dotted 直连原语义零变化。普通 HTTP 路径（无 `.Service/Method`
+/// 结构）两次查询皆落空，行为不变。
 pub(crate) fn lookup_dispatch(path: &str) -> Option<Arc<dyn GrpcDispatch>> {
-    GRPC_SERVICES.get(path).map(|flag| Arc::clone(&**flag.dispatch) as Arc<dyn GrpcDispatch>)
+    if let Some(flag) = GRPC_SERVICES.get(path) {
+        return Some(Arc::clone(&**flag.dispatch) as Arc<dyn GrpcDispatch>);
+    }
+    if let Some(rest) = path.strip_prefix('/') {
+        if !rest.starts_with('.') {
+            if let Some(flag) = GRPC_SERVICES.get(format!("/.{rest}").as_str()) {
+                return Some(Arc::clone(&**flag.dispatch) as Arc<dyn GrpcDispatch>);
+            }
+        }
+    }
+    None
+}
+
+/// 请求路径 -> dotted 注册键规范形态：分发实现（宏生成 match、手写
+/// dispatch）统一按 dotted 形态收 path——标准 gRPC wire 形态的请求
+/// （tonic 客户端 / 浏览器 grpc-web / potato 生成客户端发射）经 lookup
+/// 回落命中后在此归一，宏生成的 `PATH_*` 常量 match 无需感知双形态；
+/// dotted 直连幂等原样。
+pub(crate) fn normalize_dispatch_path(path: &str) -> String {
+    match path.strip_prefix('/') {
+        Some(rest) if !rest.starts_with('.') => format!("/.{rest}"),
+        _ => path.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -163,5 +213,49 @@ mod tests {
         let d = lookup_dispatch("/test.pkg.Echo/Echo").expect("echo service registered");
         assert_eq!(d.paths(), &["/test.pkg.Echo/Echo"]);
         assert!(lookup_dispatch("/test.pkg.Echo/Nope").is_none());
+    }
+
+    /// 仅注册 dotted 键的服务：标准 gRPC wire 路径经标准→dotted 回落命中；
+    /// dotted 直连原语义不变；普通 HTTP 路径不受回落影响。
+    struct DottedOnlyDispatch;
+
+    impl GrpcDispatch for DottedOnlyDispatch {
+        fn paths(&self) -> &'static [&'static str] {
+            &["/.test.pkg.Dotted/Echo"]
+        }
+        fn dispatch(
+            &self,
+            _path: &str,
+            _ctx: GrpcContext,
+            _codec: MessageCodec,
+            mut payload: Vec<u8>,
+        ) -> BoxGrpcFuture<'_> {
+            payload.extend_from_slice(b"!");
+            Box::pin(async move { GrpcResponse::Message(payload) })
+        }
+    }
+
+    static DOTTED_ONLY_DISPATCH: LazyLock<Arc<dyn GrpcDispatch>> =
+        LazyLock::new(|| Arc::new(DottedOnlyDispatch) as Arc<dyn GrpcDispatch>);
+
+    inventory::submit! {
+        GrpcServiceFlag::new(&["/.test.pkg.Dotted/Echo"], &DOTTED_ONLY_DISPATCH)
+    }
+
+    #[test]
+    fn standard_path_falls_back_to_dotted_key() {
+        startup_prepare();
+        // dotted 直连：精确命中（不经回落）
+        let dotted = lookup_dispatch("/.test.pkg.Dotted/Echo").expect("dotted direct hit");
+        assert_eq!(dotted.paths(), &["/.test.pkg.Dotted/Echo"]);
+        // 标准路径：精确未命中 → 标准→dotted 回落命中同一 dispatch
+        let standard = lookup_dispatch("/test.pkg.Dotted/Echo").expect("standard fallback hit");
+        assert_eq!(standard.paths(), &["/.test.pkg.Dotted/Echo"]);
+        // 方法不存在：精确与回落皆落空
+        assert!(lookup_dispatch("/test.pkg.Dotted/Nope").is_none());
+        // 普通 HTTP 路径形态不受回落影响（"/.hello" 查无此键）
+        assert!(lookup_dispatch("/hello").is_none());
+        // 仅 dotted 段形态（"/.x"）：无服务注册，落空
+        assert!(lookup_dispatch("/.test.pkg.Nobody/Echo").is_none());
     }
 }

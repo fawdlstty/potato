@@ -38,6 +38,7 @@ async fn ws_deflate_handler(req: &mut HttpRequest) -> anyhow::Result<()> {
         match ws.recv().await? {
             WsFrame::Text(text) => ws.send_text(&text).await?,
             WsFrame::Binary(bin) => ws.send_binary(bin).await?,
+            WsFrame::Close(_) => break Ok(()),
         }
     }
 }
