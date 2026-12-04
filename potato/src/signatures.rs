@@ -594,7 +594,7 @@ fn b64_decode_std(s: &str) -> anyhow::Result<Vec<u8>> {
 
 fn decode_hex(s: &str) -> anyhow::Result<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         anyhow::bail!("hex string must have even length");
     }
     let bytes = s.as_bytes();

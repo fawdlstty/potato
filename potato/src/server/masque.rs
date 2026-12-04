@@ -399,20 +399,15 @@ impl ConnectUdpSession {
             let inner = conn.clone();
             let quarter = self.quarter_stream_id().unwrap_or(0);
             tokio::spawn(async move {
-                loop {
-                    match inner.read_datagram().await {
-                        Ok(data) => {
-                            match crate::utils::capsule::decode_h3_datagram(&data, quarter) {
-                                Ok(Some(payload)) => {
-                                    if datagram_tx.send(payload).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                // 非本会话数据报 / 未知 Context ID：静默丢弃
-                                Ok(None) => continue,
-                                Err(_) => break,
+                while let Ok(data) = inner.read_datagram().await {
+                    match crate::utils::capsule::decode_h3_datagram(&data, quarter) {
+                        Ok(Some(payload)) => {
+                            if datagram_tx.send(payload).await.is_err() {
+                                break;
                             }
                         }
+                        // 非本会话数据报 / 未知 Context ID：静默丢弃
+                        Ok(None) => continue,
                         Err(_) => break,
                     }
                 }
