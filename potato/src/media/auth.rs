@@ -1,5 +1,5 @@
 //! 鉴权三件套：进程内钩子上下文、URL 签名（nginx secure_link 语义）、
-//! HMAC-SHA256（RFC 2104 手写构造）。
+//! HMAC-SHA256（底层 aws-lc-rs）。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -9,7 +9,6 @@ use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use sha2::{Digest, Sha256};
 
 /// 媒体协议（鉴权上下文与流信息里的协议标识）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -206,35 +205,10 @@ pub(crate) fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// HMAC-SHA256（RFC 2104 手写构造，块长 64；密钥 > 64B 先散列）：
+/// HMAC-SHA256（底层 aws-lc-rs）：
 /// H(K') = SHA256((K' ^ opad) || SHA256((K' ^ ipad) || m))
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    const IPAD: u8 = 0x36;
-    const OPAD: u8 = 0x5C;
-
-    // 密钥规格化：超长先散列，不足补零
-    let mut key_prime = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let digest = Sha256::digest(key);
-        key_prime[..32].copy_from_slice(&digest);
-    } else {
-        key_prime[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner = Sha256::new();
-    for b in key_prime.iter() {
-        inner.update([*b ^ IPAD]);
-    }
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    for b in key_prime.iter() {
-        outer.update([*b ^ OPAD]);
-    }
-    outer.update(inner_hash);
-    outer.finalize().into()
+    crate::crypto::hmac_sha256(key, message)
 }
 
 /// URL 签名（nginx secure_link 语义）。

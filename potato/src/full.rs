@@ -3,6 +3,8 @@
 pub mod acme;
 #[path = "client/mod.rs"]
 pub mod client;
+#[path = "crypto.rs"]
+pub mod crypto;
 #[path = "global_config.rs"]
 pub mod global_config;
 #[path = "server/mod.rs"]
@@ -22,6 +24,9 @@ pub use client::*;
 pub use global_config::*;
 pub use hipstr;
 pub use inventory;
+/// 内部 JWT HS256 实现（`jsonwebtoken` 依赖替代品，aws-lc / ring 双后端
+/// 通用）：`encode_hs256` / `decode_hs256` / `JwtValidation`
+pub use utils::jwt;
 pub use potato_macro::*;
 pub use regex;
 pub use rust_embed;
@@ -48,7 +53,6 @@ use http::Uri;
 use rust_embed::Embed;
 use crate::utils::chunked::{parse_chunked_size, read_chunked_line_end, read_chunked_payload};
 use crate::utils::header_store::{RequestHeaders, ResponseHeaders};
-use sha1::{Digest, Sha1};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::cell::{Cell, UnsafeCell};
@@ -458,7 +462,6 @@ impl SessionCache {
         user_id: i64,
         ttl: std::time::Duration,
     ) -> Result<String, anyhow::Error> {
-        use jsonwebtoken::{encode, EncodingKey, Header};
         use serde::{Deserialize, Serialize};
 
         #[derive(Debug, Serialize, Deserialize)]
@@ -483,11 +486,7 @@ impl SessionCache {
         let secret = Self::get_jwt_secret()
             .await
             .map_err(|e| SessionCacheError::InternalError(e.to_string()))?;
-        let token = encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret(&secret),
-        )?;
+        let token = crate::utils::jwt::encode_hs256(&secret, &claims)?;
 
         Ok(token)
     }
@@ -495,7 +494,6 @@ impl SessionCache {
     /// 解析JWT token
     /// 返回: (user_id, session_exp_duration)
     pub async fn parse_token(token: &str) -> Result<(i64, Duration), SessionCacheError> {
-        use jsonwebtoken::{decode, DecodingKey, Validation};
         use serde::{Deserialize, Serialize};
 
         #[derive(Debug, Serialize, Deserialize)]
@@ -509,12 +507,10 @@ impl SessionCache {
         let secret = Self::get_jwt_secret()
             .await
             .map_err(|e| SessionCacheError::InternalError(e.to_string()))?;
-        let token_data = decode::<SessionClaims>(
-            token,
-            &DecodingKey::from_secret(&secret),
-            &Validation::default(),
-        )
-        .map_err(|e| SessionCacheError::InvalidToken(format!("Token decode failed: {e}")))?;
+        let validation = crate::utils::jwt::JwtValidation::default();
+        let claims: SessionClaims =
+            crate::utils::jwt::decode_hs256(&secret, token, &validation)
+                .map_err(|e| SessionCacheError::InvalidToken(format!("Token decode failed: {e}")))?;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -524,21 +520,18 @@ impl SessionCache {
             })?
             .as_secs() as usize;
 
-        if token_data.claims.exp < now {
+        if claims.exp < now {
             return Err(SessionCacheError::TokenExpired);
         }
 
         // 使用固定的session过期时间，不随访问更新
-        let session_exp = token_data.claims.sess_exp;
+        let session_exp = claims.sess_exp;
         if session_exp < now {
             return Err(SessionCacheError::SessionExpired);
         }
 
         let remaining_secs = session_exp - now;
-        Ok((
-            token_data.claims.sub,
-            Duration::from_secs(remaining_secs as u64),
-        ))
+        Ok((claims.sub, Duration::from_secs(remaining_secs as u64)))
     }
 
     // ==================== 内部缓存管理器 ====================
@@ -549,10 +542,8 @@ impl SessionCache {
     ///
     /// 返回: SessionCache实例
     pub async fn from_token(token: &str) -> Result<Self, SessionCacheError> {
-        use sha2::{Digest, Sha256};
-
         let (_, ttl) = Self::parse_token(token).await?;
-        let token_key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let token_key: [u8; 32] = crate::crypto::sha256(token.as_bytes());
 
         let now = Instant::now();
         let expires_at = now + ttl;
@@ -576,9 +567,7 @@ impl SessionCache {
     /// needing hard revocation should use short token TTLs plus a refresh
     /// token flow or maintain a `jti` denylist.
     pub fn invalidate(token: &str) {
-        use sha2::{Digest, Sha256};
-
-        let token_key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let token_key: [u8; 32] = crate::crypto::sha256(token.as_bytes());
         SESSION_CACHE_MANAGER.remove(&token_key);
     }
 
@@ -1302,6 +1291,18 @@ impl Websocket {
             rbuf: Vec::new(),
             is_client: false,
             deflate,
+        }
+    }
+
+    /// fork 出一个共享底层连接、只发送不接收的会话句柄（graphql-transport-ws
+    /// 订阅泵用：泵任务只写帧，读侧仍归主循环独占，帧解析无竞争）。rbuf
+    /// 恒为空（fork 只写，读缓冲语义仅主会话持有）。
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            stream: Arc::clone(&self.stream),
+            rbuf: Vec::new(),
+            is_client: self.is_client,
+            deflate: self.deflate,
         }
     }
 
@@ -4025,10 +4026,11 @@ impl HttpResponse {
     pub fn from_websocket(ws_key: &str) -> Self {
         #[allow(deprecated)]
         let ws_accept = {
-            let mut sha1 = Sha1::default();
-            sha1.update(ws_key);
-            sha1.update(&b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"[..]);
-            base64::encode(sha1.finalize())
+            let digest = crate::crypto::sha1_parts(&[
+                ws_key.as_bytes(),
+                &b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"[..],
+            ]);
+            base64::encode(digest)
         };
         Self {
             version: Cow::Borrowed("HTTP/1.1"),

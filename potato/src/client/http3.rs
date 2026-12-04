@@ -10,34 +10,7 @@ use anyhow::anyhow;
 use bytes::Buf;
 use h3_quinn::quinn;
 use std::str::FromStr;
-use std::sync::Arc;
 use tokio::sync::mpsc;
-
-/// 由 TLS 配置创建 QUIC endpoint 并绑定默认客户端配置
-fn make_h3_endpoint(tls_config: tokio_rustls::rustls::ClientConfig) -> anyhow::Result<quinn::Endpoint> {
-    let mut endpoint = quinn::Endpoint::client("[::]:0".parse()?)?;
-    let client_config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?,
-    ));
-    endpoint.set_default_client_config(client_config);
-    Ok(endpoint)
-}
-
-/// QUIC 连接（带 10s 超时，加密与无加密路径共用）
-async fn quic_connect(
-    endpoint: &quinn::Endpoint,
-    socket_addr: std::net::SocketAddr,
-    host: &str,
-) -> anyhow::Result<quinn::Connection> {
-    let connecting = endpoint
-        .connect(socket_addr, host)
-        .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
-    let quic_conn = tokio::time::timeout(std::time::Duration::from_secs(10), connecting)
-        .await
-        .map_err(|e| anyhow!("QUIC connection timeout: {e}"))?
-        .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
-    Ok(quic_conn)
-}
 
 /// 初始化 HTTP/3 客户端并启动驱动任务
 async fn init_h3_client(
@@ -79,37 +52,24 @@ impl H3SessionImpl {
         tls_cfg: Option<&ClientTlsConfig>,
         connect_timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<Self> {
-        let endpoint = if use_encrypt {
+        let config = if use_encrypt {
             let default_cfg =
                 ClientTlsConfig::new().with_alpn(vec![b"h3".to_vec()]);
-            let config = match tls_cfg {
+            match tls_cfg {
                 Some(cfg) => cfg.build_client_config(vec![b"h3".to_vec()])?,
                 None => default_cfg.build_client_config(vec![b"h3".to_vec()])?,
-            };
-            make_h3_endpoint(config)?
+            }
         } else {
             // 无加密形态 = 跳过证书校验（自签名回环开发场景）
-            let config = ClientTlsConfig::new()
+            ClientTlsConfig::new()
                 .with_dangerous_skip_verification()
                 .with_alpn(vec![b"h3".to_vec()])
-                .build_client_config(vec![b"h3".to_vec()])?;
-            make_h3_endpoint(config)?
+                .build_client_config(vec![b"h3".to_vec()])?
         };
-
-        let quic_connecting = || async {
-            // 连接到服务器（域名先做 DNS 解析，quinn 需要 SocketAddr）
-            let socket_addr = tokio::net::lookup_host((host.as_str(), port))
-                .await?
-                .next()
-                .ok_or_else(|| anyhow!("DNS resolution returned no address for {host}"))?;
-            quic_connect(&endpoint, socket_addr, &host).await
-        };
-        let quic_conn = match connect_timeout {
-            Some(d) => tokio::time::timeout(d, quic_connecting())
-                .await
-                .map_err(|_| anyhow!("connect timeout after {d:?}"))??,
-            None => quic_connecting().await?,
-        };
+        // happy-eyeballs 建连：按解析地址族并发竞速，规避 localhost 双族
+        // 解析 + 单族监听导致的空等超时（见 h3_connect 模块注释）
+        let (quic_conn, endpoint) =
+            super::h3_connect::quic_connect_first_ok(config, &host, port, connect_timeout).await?;
         let (send_request, driver_handle) = init_h3_client(quic_conn).await?;
 
         Ok(H3SessionImpl {
@@ -696,10 +656,14 @@ impl WebTransport {
         let port = uri.port_u16().unwrap_or(443);
         let path = uri.path().to_string();
 
-        let endpoint = make_h3_endpoint(super::client_tls_config(vec![b"h3".to_vec()]))?;
+        let addr: std::net::SocketAddr = format!("{host}:{port}").parse()?;
+        let endpoint = super::h3_connect::make_h3_endpoint(
+            super::client_tls_config(vec![b"h3".to_vec()]),
+            addr.is_ipv4(),
+        )?;
 
         let connection = endpoint
-            .connect(format!("{host}:{port}").parse()?, host)?
+            .connect(addr, host)?
             .await
             .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
 

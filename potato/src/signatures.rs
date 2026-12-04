@@ -2,8 +2,9 @@
 //!
 //! 提供请求级签名生成与验证：按 RFC 8941（Structured Fields）序列化
 //! `Signature-Input` / `Signature` 头，对"签名基"（signature base）做
-//! Ed25519 或 ECDSA P-256 签名。算法标识遵循 RFC 9421 注册名：
-//! `alg = "ed25519" | "p256"`。
+//! Ed25519、ECDSA P-256 或后量子 ML-DSA（FIPS 204）签名。算法标识遵循
+//! RFC 9421 注册名：`alg = "ed25519" | "p256" | "ml-dsa-44" | "ml-dsa-65"
+//! | "ml-dsa-87"`（ML-DSA 为 IANA 注册中的后量子扩展）。
 //!
 //! 头形态（RFC 8941 Dictionary，签名参数挂在内列表闭括号之后）：
 //!
@@ -49,34 +50,34 @@
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_PAD_INDIFFERENT};
 use base64::Engine;
+use std::sync::Arc;
 
-/// 签名密钥（Ed25519 或 ECDSA P-256）。
-#[derive(Clone, Debug)]
+// 加密后端库别名（aws-lc / ring 双后端同形 API，见 crate::crypto 模块文档）
+use crate::crypto::backend;
+
+/// 签名密钥（Ed25519、ECDSA P-256 或 ML-DSA-44/65/87）。
+#[derive(Clone)]
 pub enum SigningKey {
-    Ed25519(ed25519_dalek::SigningKey),
-    P256(p256::ecdsa::SigningKey),
+    Ed25519(Arc<backend::signature::Ed25519KeyPair>),
+    P256(Arc<backend::signature::EcdsaKeyPair>),
+    MlDsa(crate::crypto::MlDsaKeyPair),
 }
 
 /// 验证密钥（与 [`SigningKey`] 同构）。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum VerifyingKey {
-    Ed25519(ed25519_dalek::VerifyingKey),
-    P256(p256::ecdsa::VerifyingKey),
+    Ed25519(crate::crypto::Ed25519PublicKey),
+    P256(crate::crypto::P256PublicKey),
+    MlDsa(crate::crypto::MlDsaPublicKey),
 }
 
 impl VerifyingKey {
     /// 从标准 base64（含 padding）编码的 32 字节 Ed25519 公钥构造。
     pub fn from_ed25519_public_base64(s: &str) -> anyhow::Result<Self> {
         let bytes = b64_decode_std(s)?;
-        let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "ed25519 public key must be exactly 32 bytes, got {}",
-                bytes.len()
-            )
-        })?;
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&arr)
-            .map_err(|e| anyhow::anyhow!("invalid ed25519 public key: {e}"))?;
-        Ok(Self::Ed25519(key))
+        Ok(Self::Ed25519(crate::crypto::Ed25519PublicKey::from_bytes(
+            &bytes,
+        )?))
     }
 
     /// 从标准 base64 编码的 P-256 公钥构造。接受未压缩 SEC1（65 字节，
@@ -84,47 +85,39 @@ impl VerifyingKey {
     /// （64 字节）三种形态。
     pub fn from_p256_public_base64(s: &str) -> anyhow::Result<Self> {
         let bytes = b64_decode_std(s)?;
-        let sec1: Vec<u8> = match bytes.len() {
-            65 | 33 => bytes,
-            64 => {
-                // 裸 X||Y：补 0x04 前缀成未压缩 SEC1
-                let mut v = Vec::with_capacity(65);
-                v.push(0x04);
-                v.extend_from_slice(&bytes);
-                v
-            }
-            n => anyhow::bail!("p256 public key must be 33/64/65 bytes, got {n}"),
-        };
-        let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
-            .map_err(|_| anyhow::anyhow!("invalid p256 public key"))?;
-        Ok(Self::P256(key))
+        Ok(Self::P256(crate::crypto::P256PublicKey::from_bytes(
+            &bytes,
+        )?))
     }
 
-    /// 密钥类型对应的 RFC 9421 alg 标识（"ed25519" / "p256"）。
+    /// 从标准 base64 编码的 ML-DSA 公钥构造（原始公钥字节：44=1312 /
+    /// 65=1952 / 87=2592 字节）。
+    pub fn from_mldsa_public_base64(
+        alg: crate::crypto::MlDsaAlgorithm,
+        s: &str,
+    ) -> anyhow::Result<Self> {
+        let bytes = b64_decode_std(s)?;
+        Ok(Self::MlDsa(crate::crypto::MlDsaPublicKey::from_bytes(
+            alg, &bytes,
+        )?))
+    }
+
+    /// 密钥类型对应的 RFC 9421 alg 标识（"ed25519" / "p256" /
+    /// "ml-dsa-44" / "ml-dsa-65" / "ml-dsa-87"）。
     fn alg_name(&self) -> &'static str {
         match self {
             Self::Ed25519(_) => "ed25519",
             Self::P256(_) => "p256",
+            Self::MlDsa(key) => key.algorithm().as_rfc9421_name(),
         }
     }
 
-    /// 对消息验签（fixed 64 字节 r||s / Ed25519 原生形态）。
+    /// 对消息验签（fixed 64 字节 r||s / Ed25519 原生形态 / ML-DSA 原生形态）。
     fn verify_msg(&self, msg: &[u8], sig_bytes: &[u8]) -> anyhow::Result<()> {
         match self {
-            Self::Ed25519(key) => {
-                use ed25519_dalek::Verifier;
-                let sig = ed25519_dalek::Signature::from_slice(sig_bytes)
-                    .map_err(|_| anyhow::anyhow!("invalid ed25519 signature encoding"))?;
-                key.verify(msg, &sig)
-                    .map_err(|_| anyhow::anyhow!("signature verification failed"))
-            }
-            Self::P256(key) => {
-                use p256::ecdsa::signature::Verifier;
-                let sig = p256::ecdsa::Signature::from_slice(sig_bytes)
-                    .map_err(|_| anyhow::anyhow!("invalid p256 signature encoding"))?;
-                key.verify(msg, &sig)
-                    .map_err(|_| anyhow::anyhow!("signature verification failed"))
-            }
+            Self::Ed25519(key) => key.verify(msg, sig_bytes),
+            Self::P256(key) => key.verify(msg, sig_bytes),
+            Self::MlDsa(key) => key.verify(msg, sig_bytes),
         }
     }
 }
@@ -132,58 +125,162 @@ impl VerifyingKey {
 impl SigningKey {
     /// 从 32 字节种子构造 Ed25519 密钥。
     pub fn from_ed25519_seed(seed: &[u8; 32]) -> anyhow::Result<Self> {
-        Ok(Self::Ed25519(ed25519_dalek::SigningKey::from_bytes(seed)))
+        let key = backend::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+            .map_err(|_| anyhow::anyhow!("invalid ed25519 seed"))?;
+        Ok(Self::Ed25519(Arc::new(key)))
     }
 
     /// 从 hex（大小写均可、偶数长度、32 字节明文标量）构造 P-256 密钥。
     pub fn from_p256_secret_hex(hex: &str) -> anyhow::Result<Self> {
-        let bytes = decode_hex(hex)?;
-        let key = p256::ecdsa::SigningKey::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("p256 secret must be exactly 32 bytes"))?;
-        Ok(Self::P256(key))
+        let scalar = decode_hex(hex)?;
+        if scalar.len() != 32 {
+            anyhow::bail!("p256 secret must be exactly 32 bytes");
+        }
+        // 裸 32 字节标量包成 PKCS#8 PrivateKeyInfo DER（双后端统一入口，
+        // ring 无 RFC 5915 形态构造）：version=0、AlgorithmIdentifier
+        // （ecPublicKey + prime256v1）、privateKey OCTET STRING 内嵌
+        // RFC 5915 ECPrivateKey（version=1、标量、[0] namedCurve 参数）。
+        // ring 的 from_pkcs8 还强制要求 [1] publicKey 字段：公钥经 p256
+        // 点乘推导后拼入（aws-lc 不要求，跳过推导省一次点乘）。
+        #[cfg(feature = "ring")]
+        let pubkey = {
+            use p256::elliptic_curve::sec1::ToSec1Point as _;
+            let sk = p256::SecretKey::from_slice(&scalar)
+                .map_err(|_| anyhow::anyhow!("invalid p256 secret scalar"))?;
+            sk.public_key().to_uncompressed_point().as_slice().to_vec()
+        };
+
+        // 头部（79 字节）+ 标量 + [0] parameters（aws）；ring 侧加长以
+        // 容纳 [1] publicKey BIT STRING
+        #[cfg(not(feature = "ring"))]
+        let pkcs8 = {
+            let mut v = Vec::with_capacity(79);
+            v.extend_from_slice(&[
+                0x30, 0x4d, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+                0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+                0x04, 0x33, 0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20,
+            ]);
+            v.extend_from_slice(&scalar);
+            v.extend_from_slice(&[
+                0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ]);
+            v
+        };
+        // ring 形态：ECPrivateKey 带 [1] publicKey（RFC 5915 完整形态）。
+        // 公钥恒为未压缩 SEC1 65 字节，各段长度全部定值：
+        // [1] = a1 44 03 42 00 || 65B；ECPrivateKey SEQUENCE 内容
+        // 3+34+12+70 = 119（30 77）；OCTET STRING 内容 = 2+119 = 121
+        // （04 79）；外层 SEQUENCE 内容 = 3+21+123 = 147 > 127 → 长度
+        // 长格式 81 93，总长 150。
+        #[cfg(feature = "ring")]
+        let pkcs8 = {
+            let mut v = Vec::with_capacity(150);
+            v.extend_from_slice(&[
+                0x30, 0x81, 0x93, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48,
+                0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01,
+                0x07, 0x04, 0x79, 0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20,
+            ]);
+            v.extend_from_slice(&scalar);
+            v.extend_from_slice(&[
+                0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ]);
+            v.extend_from_slice(&[0xa1, 0x44, 0x03, 0x42, 0x00]);
+            v.extend_from_slice(&pubkey);
+            debug_assert_eq!(v.len(), 150);
+            v
+        };
+        // 两库 from_pkcs8 签名有差：aws-lc 2 参（fork 后去掉 rng），
+        // ring 3 参（RFC 6979 之外的构造熵，P-256 构造实际不用）
+        #[cfg(feature = "aws-lc")]
+        let key = backend::signature::EcdsaKeyPair::from_pkcs8(
+            &backend::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &pkcs8,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid p256 secret scalar"))?;
+        #[cfg(feature = "ring")]
+        let key = backend::signature::EcdsaKeyPair::from_pkcs8(
+            &backend::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &pkcs8,
+            &backend::rand::SystemRandom::new(),
+        )
+        .map_err(|_| anyhow::anyhow!("invalid p256 secret scalar"))?;
+        Ok(Self::P256(Arc::new(key)))
+    }
+
+    /// 从 32 字节种子确定性构造 ML-DSA 密钥。
+    pub fn from_mldsa_seed(
+        alg: crate::crypto::MlDsaAlgorithm,
+        seed: &[u8; 32],
+    ) -> anyhow::Result<Self> {
+        Ok(Self::MlDsa(crate::crypto::MlDsaKeyPair::from_seed(
+            alg, seed,
+        )?))
     }
 
     /// 随机生成 Ed25519 密钥（测试/引导用）。
     pub fn generate_ed25519() -> Self {
         let seed: [u8; 32] = rand::random();
-        Self::Ed25519(ed25519_dalek::SigningKey::from_bytes(&seed))
+        Self::Ed25519(Arc::new(
+            backend::signature::Ed25519KeyPair::from_seed_unchecked(&seed)
+                .expect("random 32-byte seed is always a valid ed25519 seed"),
+        ))
     }
 
     /// 公钥的标准 base64（STANDARD 字母表、带 padding）形态，供对端
     /// 构造验证密钥：Ed25519 为 32 字节公钥；P-256 为未压缩 SEC1 点
-    /// （65 字节）。
+    /// （65 字节）；ML-DSA 为原始公钥字节（44/65/87 = 1312/1952/2592）。
     pub fn public_key_base64(&self) -> String {
+        use backend::signature::KeyPair as _;
         match self {
-            Self::Ed25519(key) => STANDARD.encode(key.verifying_key().to_bytes()),
-            Self::P256(key) => {
-                STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes())
-            }
+            Self::Ed25519(key) => STANDARD.encode(key.public_key().as_ref()),
+            Self::P256(key) => STANDARD.encode(p256_public_sec1(key)),
+            Self::MlDsa(key) => STANDARD.encode(key.public_key_bytes()),
         }
     }
 
-    /// 密钥类型对应的 RFC 9421 alg 标识（"ed25519" / "p256"）。
+    /// 密钥类型对应的 RFC 9421 alg 标识（"ed25519" / "p256" /
+    /// "ml-dsa-44" / "ml-dsa-65" / "ml-dsa-87"）。
     fn alg_name(&self) -> &'static str {
         match self {
             Self::Ed25519(_) => "ed25519",
             Self::P256(_) => "p256",
+            Self::MlDsa(key) => key.algorithm().as_rfc9421_name(),
         }
     }
 
     /// 对消息签名，输出 fixed 64 字节 r||s（P-256，RFC 6979 确定性
-    /// nonce）或 64 字节原生形态（Ed25519）。
-    fn sign_msg(&self, msg: &[u8]) -> Vec<u8> {
+    /// nonce）、64 字节原生形态（Ed25519）或 ML-DSA 原生形态。
+    fn sign_msg(&self, msg: &[u8]) -> anyhow::Result<Vec<u8>> {
         match self {
-            Self::Ed25519(key) => {
-                use ed25519_dalek::Signer;
-                key.sign(msg).to_bytes().to_vec()
-            }
+            Self::Ed25519(key) => Ok(key.sign(msg).as_ref().to_vec()),
             Self::P256(key) => {
-                use p256::ecdsa::signature::Signer;
-                let sig: p256::ecdsa::Signature = key.sign(msg);
-                sig.to_bytes().to_vec()
+                let sig = key
+                    .sign(&backend::rand::SystemRandom::new(), msg)
+                    .map_err(|_| anyhow::anyhow!("p256 signing failed"))?;
+                Ok(sig.as_ref().to_vec())
             }
+            Self::MlDsa(key) => key.sign(msg),
         }
     }
+}
+
+/// P-256 公钥导出为未压缩 SEC1 点（65 字节，0x04 前缀）。
+/// ring 的 `public_key()` 直接返回该形态；aws-lc 经 AsBigEndian 间接取。
+#[cfg(feature = "aws-lc")]
+fn p256_public_sec1(key: &backend::signature::EcdsaKeyPair) -> Vec<u8> {
+    use backend::encoding::{AsBigEndian as _, EcPublicKeyUncompressedBin};
+    use backend::signature::KeyPair as _;
+    let uncompressed: EcPublicKeyUncompressedBin = key
+        .public_key()
+        .as_be_bytes()
+        .expect("P-256 public key always exports uncompressed form");
+    uncompressed.as_ref().to_vec()
+}
+
+#[cfg(feature = "ring")]
+fn p256_public_sec1(key: &backend::signature::EcdsaKeyPair) -> Vec<u8> {
+    use backend::signature::KeyPair as _;
+    key.public_key().as_ref().to_vec()
 }
 
 /// RFC 9421 签名参数。
@@ -282,7 +379,7 @@ pub fn sign_request(
 
     // Signature-Input: label=(...)；params... / Signature: label=:b64:
     let input_value = format!("{label}={inner_list}");
-    let sig_b64 = STANDARD.encode(key.sign_msg(base.as_bytes()));
+    let sig_b64 = STANDARD.encode(key.sign_msg(base.as_bytes())?);
     let sig_value = format!("{label}=:{sig_b64}:");
     req.set_header(HEADER_INPUT, input_value);
     req.set_header(HEADER_SIG, sig_value);
@@ -452,18 +549,16 @@ fn build_sf_params(params: &SignatureParams, alg: &str) -> Vec<SfParam> {
 // ---------- content-digest（sha-256，RFC 9530 形态） ----------
 
 fn sha256_b64(data: &[u8]) -> String {
-    use sha2::Digest;
-    STANDARD.encode(sha2::Sha256::digest(data))
+    STANDARD.encode(crate::crypto::sha256(data))
 }
 
 /// 校验 Content-Digest 头与请求 body 一致（仅识别 sha-256 条目，
 /// 其他算法条目忽略；头缺失或无 sha-256 条目报错）。
 fn verify_content_digest(req: &crate::HttpRequest) -> anyhow::Result<()> {
-    use sha2::Digest;
     let value = req
         .get_header("content-digest")
         .ok_or_else(|| anyhow::anyhow!("missing Content-Digest header"))?;
-    let expected = sha2::Sha256::digest(&req.body);
+    let expected = crate::crypto::sha256(&req.body);
     let mut found = false;
     for entry in value.split(',') {
         let entry = entry.trim();
@@ -478,7 +573,7 @@ fn verify_content_digest(req: &crate::HttpRequest) -> anyhow::Result<()> {
             anyhow::bail!("malformed Content-Digest sha-256 entry (expect ':base64:')");
         };
         let got = b64_decode_std(encoded)?;
-        if got.as_slice() != expected.as_slice() {
+        if got.as_slice() != expected {
             anyhow::bail!("content-digest mismatch: request body was modified");
         }
         found = true;

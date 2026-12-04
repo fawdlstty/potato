@@ -711,6 +711,10 @@ async fn sse_stream_parses_fields_comments_and_line_endings() -> anyhow::Result<
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
+        // Windows 上带未读请求数据关连接会触发 RST 丢响应：先读完请求
+        if read_raw_request(&mut stream).await.is_err() {
+            return;
+        }
         let _ = stream
             .write_all(&head(
                 "HTTP/1.1 200 OK",
@@ -1154,6 +1158,10 @@ async fn chunked_trailers_are_parsed_into_response() -> anyhow::Result<()> {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
+        // Windows 上带未读请求数据关连接会触发 RST 丢响应：先读完请求
+        if read_raw_request(&mut stream).await.is_err() {
+            return;
+        }
         let _ = stream
             .write_all(&head(
                 "HTTP/1.1 200 OK",
@@ -1231,6 +1239,10 @@ async fn early_hints_collected_on_plain_get_data_path() -> anyhow::Result<()> {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
+        // Windows 上带未读请求数据关连接会触发 RST 丢响应：先读完请求
+        if read_raw_request(&mut stream).await.is_err() {
+            return;
+        }
         let _ = stream
             .write_all(&head(
                 "HTTP/1.1 103 Early Hints",
@@ -1266,6 +1278,10 @@ async fn early_hints_103_links_are_collected() -> anyhow::Result<()> {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
+        // Windows 上带未读请求数据关连接会触发 RST 丢响应：先读完请求
+        if read_raw_request(&mut stream).await.is_err() {
+            return;
+        }
         // 先发 103（含一条 Link），再发 chunked 200（自身另有一条 Link）
         let _ = stream
             .write_all(&head(
@@ -1406,9 +1422,9 @@ async fn single_range_206_response_is_consumed() -> anyhow::Result<()> {
 
 /// 自签证书 acceptor（rcgen，dev-dependency）
 fn self_signed_acceptor() -> anyhow::Result<tokio_rustls::TlsAcceptor> {
-    // 幂等安装 ring provider（potato 服务端入口同样做法）
+    // 幂等安装 aws-lc-rs provider（potato 服务端入口同样做法）
     let _ = tokio_rustls::rustls::crypto::CryptoProvider::install_default(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
+        potato::crypto::crypto_provider(),
     );
     let ck = rcgen::generate_simple_self_signed(vec![
         "localhost".to_string(),

@@ -1,8 +1,8 @@
 [package]
 name = "potato"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/fawdlstty/potato"
 description = "A very simple and high performance http library."
@@ -23,39 +23,57 @@ exclude = ["src/main.rs"]
 [dependencies]
 anyhow = { version = "1.0.104", optional = true, default-features = false }
 async-trait = { version = "0.1.92", optional = true }
+aws-lc-rs = { version = "1.19.0", optional = true }
 base64 = { version = "0.23.1", optional = true, default-features = false }
 chrono = { version = "0.4.45", optional = true, default-features = false, features = ["clock", "std"] }
 flate2 = { version = "1.1.10", optional = true }
 http = { version = "1.5.0", optional = true }
 httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
-jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"], optional = true }
-potato-macro = { version = "0.5.1", path = "../potato-macro" }
+# ring 模式后量子（RustCrypto 纯 Rust 实现，aws-lc 模式不进树；版本钉死 patch 号 2026-12-04）
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "pkcs8"], optional = true }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "rand_core"], optional = true }
+potato-macro = { version = "0.5.2", path = "../potato-macro" }
+# ring 模式 P-256 裸标量构造用：ring 的 from_pkcs8 强制要求 ECPrivateKey 带
+# [1] publicKey（RFC 5915 可选、ring 强制），标量→公钥点乘经 p256 推导后
+# 拼完整 PKCS#8（aws-lc 模式不进树）
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic"], optional = true }
+ring = { version = "0.17", optional = true }
 linkme = { version = "0.3.37" }
 rand = { version = "0.10.2", optional = true }
 rustc-hash = { version = "2.1.1", optional = true }
 regex = { version = "1.13.1", optional = true }
 rust-embed = { version = "8.12.0", optional = true }
 rustls-pki-types = { version = "1.15.1", optional = true }
+# 基础声明一律不带加密后端 feature，后端由 aws-lc / ring features forwarding
+rustls-webpki = { version = "0.103.15", default-features = false, features = ["std"], optional = true }
 serde = { version = "1.0.229", optional = true, features = ["derive"] }
-serde_json = { version = "1.0.151", optional = true }
-sha2 = { version = "0.11.0", optional = true, default-features = false }
-sha1 = { version = "0.11.0", optional = true, default-features = false }
+# preserve_order：serde_json::Map 换 indexmap 后端，GraphQL 响应按查询顺序输出
+serde_json = { version = "1.0.151", optional = true, features = ["preserve_order"] }
 smallstr = { version = "0.3.1", optional = true }
 strum = { version = "0.28.0", features = ["derive"], optional = true }
 # features 收窄为源码实际使用的子集：fs/process 仅 jemalloc feature 的
 # jemalloc_helper 用到，随 jemalloc feature 单独启用（"tokio/fs" 等）
-tokio = { version = "1.53.1", features = ["rt", "rt-multi-thread", "io-util", "net", "time", "sync", "macros"], optional = true }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"], optional = true }
+tokio = { version = "1.53.1", features = [
+    "rt",
+    "rt-multi-thread",
+    "io-util",
+    "net",
+    "time",
+    "sync",
+    "macros",
+], optional = true }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12"], optional = true }
 webpki-roots = { version = "1.0.9", optional = true }
 
 # ssh
-russh = { version = "0.63.1", default-features = false, features = ["flate2", "ring", "rsa"], optional = true }
+russh = { version = "0.65.4", default-features = false, features = ["flate2", "rsa"], optional = true }
 # webdav
 bytes = { version = "1.12.1", optional = true }
-dav-server = { version = "0.11.0", optional = true }
+dav-server = { version = "0.12.0", optional = true }
 futures-util = { version = "0.3.34", optional = true }
-hipstr = { version = "0.8.0", optional = true }
+# 0.8.0 已 yank（2026-12 实查）；0.9.0 MSRV 1.100 = crate MSRV，随最新
+hipstr = { version = "0.9.0", optional = true }
 thread_local = { version = "1.1.10", optional = true }
 dashmap = { version = "6.2.1", optional = true }
 # http2 / grpc
@@ -63,20 +81,15 @@ h2 = { version = "0.4.19", optional = true }
 # http3
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
-quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
-rcgen = { version = "0.14.10", optional = true }
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio"], optional = true }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"], optional = true }
 # acme
-# default 关闭：默认 aws-lc-rs 会引入第二套 rustls provider 与 aws-lc-sys C 构建链，
-# 改 ring 与 tokio-rustls/quinn 对齐，rustls 全树收敛单 provider
-instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"], optional = true }
+instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls"], optional = true }
 x509-parser = { version = "0.18.1", optional = true }
 # webrtc
-webrtc = { version = "0.20.3", optional = true }
-rtc = { version = "0.20.3", optional = true }
+webrtc = { version = "0.21.2", default-features = false, features = ["runtime-tokio"], optional = true }
+rtc = { version = "0.21.2", default-features = false, optional = true }
 uuid = { version = "1.26.0", features = ["v4"], optional = true }
-# http signatures（版本与 jsonwebtoken rust_crypto 传递依赖严格对齐，不引入新依赖树）
-ed25519-dalek = { version = "2.2.0", optional = true, default-features = false, features = ["fast", "std", "zeroize"] }
-p256 = { version = "0.13.2", optional = true, default-features = false, features = ["ecdsa", "std"] }
 # 流媒体 StreamHub（2026-12-03 拍板选型：mp4(alfg) / m3u8-rs / rml_amf0；
 # rtsp-types 为 sans-io RTSP 信令。均非默认，随各自 media 子 feature 启用）
 mp4 = { version = "0.14.0", optional = true }
@@ -107,25 +120,30 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # Windows per-core 拓扑环回加速：listener 设置 SIO_LOOPBACK_FAST_PATH
 # （Win8+，失败静默；Win32_System_IO 为 WSAIoctl 的 OVERLAPPED 参数类型）
-windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_IO"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_IO"] }
 
 [build-dependencies]
 # grpc feature 下编译期解析 proto/conformance*.proto 生成字段往返测试代码
-potato-build = { version = "0.5.1", path = "../potato-build" }
+potato-build = { version = "0.5.2", path = "../potato-build" }
 
 [dev-dependencies]
-rcgen = "0.14.10"
+# dev-deps 一律不带加密后端 feature：后端由 aws-lc / ring features 的 weak
+# forwarding（`?/`）统一供入（feature unification 按包级判断，dev 启用同样生效），
+# 否则 ring 模式 cargo test 时 aws-lc-rs 经并集合并混入测试树成双 provider
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"] }
 time = "0.3.55"
 # CONNECT-UDP 端到端回环测试用（版本与 [dependencies] 同源，不引入新依赖树）
 h3 = { version = "0.0.8" }
 h3-quinn = { version = "0.0.10" }
 http = { version = "1.5.0" }
-quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio"] }
 bytes = { version = "1.12.1" }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12"] }
 
 [features]
-default = ["std", "websocket", "openapi", "tls"]
+# 加密后端互斥二选一（2026-12-04 拍板）：默认 aws-lc；下游用 ring 需
+# `default-features = false` 后显式选 `aws-lc` 或 `ring`（勿两个都开）。
+default = ["std", "aws-lc", "websocket", "openapi", "tls"]
 # 压测调查专用：d1 连接循环三阶段（读+解析/分发/写出）用户态耗时统计，
 # 仅 benchmark crate 以显式 feature 开启，正常运行零成本
 bench-phases = []
@@ -141,18 +159,12 @@ std = [
     "dep:http",
     "dep:httparse",
     "dep:inventory",
-    "dep:jsonwebtoken",
     "dep:rand",
     "dep:rustc-hash",
     "dep:regex",
     "dep:rust-embed",
     "dep:serde",
     "dep:serde_json",
-    # std-only 构建同样编译 full.rs 的 websocket 升级路径（from_websocket
-    # 使用 sha1），故 sha1 随 std 启用；websocket feature 因此只剩 dep:anyhow
-    # 的增量作用
-    "dep:sha1",
-    "dep:sha2",
     "dep:smallstr",
     "dep:strum",
     "dep:tokio",
@@ -160,7 +172,39 @@ std = [
     "dep:thread_local",
     "dep:dashmap",
 ]
-websocket = ["dep:anyhow", "dep:sha1"]
+# aws-lc-rs 后端（默认）：TLS/QUIC PQC（X25519MLKEM768 等混合组与 ML-DSA
+# 证书链）仅此后端支持。JWT（HS256）为 potato 内部自研模块，双后端通用。
+aws-lc = [
+    "std",
+    "dep:aws-lc-rs",
+    "tokio-rustls?/aws_lc_rs",
+    "rustls-webpki?/aws-lc-rs",
+    "quinn?/rustls-aws-lc-rs",
+    "rcgen?/aws_lc_rs",
+    "instant-acme?/aws-lc-rs",
+    "russh?/aws-lc-rs",
+    "webrtc?/crypto-aws-lc-rs",
+    "rtc?/crypto-aws-lc-rs",
+]
+# ring 后端：通用原语与 ML（ML-KEM/ML-DSA）经 ring + ml-kem/ml-dsa 提供同名
+# API；TLS/QUIC 层无 PQC（rustls ring provider 无 ML kx 组与 ML-DSA 验签，
+# 回落经典组），需要 TLS PQC 必须用 aws-lc。
+ring = [
+    "std",
+    "dep:ring",
+    "dep:ml-kem",
+    "dep:ml-dsa",
+    "dep:p256",
+    "tokio-rustls?/ring",
+    "rustls-webpki?/ring",
+    "quinn?/rustls-ring",
+    "rcgen?/ring",
+    "instant-acme?/ring",
+    "russh?/ring",
+    "webrtc?/crypto-ring",
+    "rtc?/crypto-ring",
+]
+websocket = ["dep:anyhow"]
 http2 = ["std", "tls", "dep:h2", "dep:bytes"]
 grpc = ["std", "http2"]
 http3 = ["std", "tls", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:bytes", "dep:rcgen"]
@@ -169,16 +213,30 @@ webtransport = ["http3"]
 masque = ["http3"]
 metrics = ["std"]
 jsonrpc = ["std"]
+# GraphQL 端点：自研解析器/执行器/introspection/订阅（graphql-transport-ws），
+# Builder 宏 + schema 描述四件套由 #[graphql] 属性宏生成（graphql.md 方案落实）
+graphql = ["std", "websocket"]
 webfinger = ["std"]
+# AI 基础协议层：四种直连 LLM 协议客户端（OpenAI Chat Completions /
+# OpenAI Responses / Anthropic Messages / Ollama）+ 服务端 SSE/NDJSON
+# 流发射器 + Chat Completions 透传中继；依赖全部随 std 提供，零新增依赖
+ai = ["std"]
 mcp = ["std", "jsonrpc"]
 a2a = ["std", "jsonrpc"]
 mercure = ["std"]
 tus = ["std"]
-signatures = ["std", "dep:ed25519-dalek", "dep:p256"]
-jemalloc = ["std", "tokio/fs", "tokio/process", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys", "dep:tikv-jemallocator"]
+signatures = ["std"]
+jemalloc = [
+    "std",
+    "tokio/fs",
+    "tokio/process",
+    "dep:tikv-jemalloc-ctl",
+    "dep:tikv-jemalloc-sys",
+    "dep:tikv-jemallocator",
+]
 openapi = ["std"]
 ssh = ["std", "dep:russh"]
-tls = ["std", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:webpki-roots"]
+tls = ["std", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:tokio-rustls", "dep:webpki-roots"]
 webdav = ["std", "dep:bytes", "dep:dav-server", "dep:futures-util", "dep:webpki-roots"]
 acme = ["std", "tls", "dep:instant-acme", "dep:x509-parser"]
 webrtc = ["std", "dep:webrtc", "dep:rtc", "dep:uuid", "dep:bytes", "tls"]
@@ -208,7 +266,9 @@ full = [
     "webrtc",
     "metrics",
     "jsonrpc",
+    "graphql",
     "webfinger",
+    "ai",
     "mcp",
     "a2a",
     "mercure",

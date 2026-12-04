@@ -59,21 +59,20 @@ struct SubscribePayload<'a> {
 }
 
 fn make_subscribe_token(selectors: &[&str]) -> String {
-    use potato::mercure::jsonwebtoken::{encode, EncodingKey, Header};
+    use potato::jwt::encode_hs256;
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock before epoch")
         .as_secs() as usize
         + 3600;
-    encode(
-        &Header::default(),
+    encode_hs256(
+        SECRET.as_bytes(),
         &SubscribeClaims {
             mercure: SubscribePayload {
                 subscribe: selectors.to_vec(),
             },
             exp,
         },
-        &EncodingKey::from_secret(SECRET.as_bytes()),
     )
     .expect("encode jwt")
 }

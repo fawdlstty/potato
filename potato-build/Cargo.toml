@@ -1,6 +1,6 @@
 [package]
 name = "potato-build"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -12,5 +12,5 @@ categories = ["development-tools::build-utils"]
 [dependencies]
 # FileDescriptorProto 产出（gRPC Server Reflection 描述符下发）：
 # 纯构建期依赖，只进 potato-build，运行时（potato crate）零新增依赖树
-prost = { version = "0.13", default-features = false, features = ["std"] }
-prost-types = { version = "0.13", default-features = false, features = ["std"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }
+prost-types = { version = "0.14", default-features = false, features = ["std"] }

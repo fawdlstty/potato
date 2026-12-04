@@ -3,6 +3,7 @@
 
 #[cfg(not(feature = "std"))]
 mod lite;
+mod graphql;
 mod grpc;
 mod utils;
 
@@ -599,6 +600,16 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
 
     // 只解析一次函数；同时检查是否有 receiver（&self / &mut self）
     let mut root_fn = syn::parse_macro_input!(input as syn::ItemFn);
+    // 位置铁律（§3.3）：#[graphql] 必须写在 #[http_*] 上面（属性宏自上而下
+    // 展开）；此处尚见 #[graphql] 标注即反写形态，定向报错
+    for attr in root_fn.attrs.iter() {
+        let p = attr.path().to_token_stream().to_string();
+        if p.rsplit("::").next() == Some("graphql") {
+            panic!(
+                "#[graphql] must be placed ABOVE #[http_*] (attribute macros expand top-down); move it above so the return type is translated first"
+            );
+        }
+    }
     let has_receiver = root_fn
         .sig
         .inputs
@@ -827,11 +838,26 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
     // 生成 tag 表达式（controller 方法的 tag 在 impl controller 宏展开时以类型名指定）
     let tag_expr = quote! { "" };
 
+    // graphql 返回形态需在参数提取前判定（graphql 通道的参数走 variables
+    // 按名提取，非 body_pairs/url_query）
+    let ret_type = root_fn
+        .sig
+        .output
+        .to_token_stream()
+        .to_string()
+        .type_simplify();
+    let ret_is_graphql = parse_graphql_ret(&ret_type).is_some();
+
     let wrap_func_name = random_ident();
     let mut args = vec![];
     let mut arg_names = vec![];
     let mut arg_types = vec![];
     let mut doc_args = vec![];
+    // graphql WS 订阅闭包的参数提取片段（与 args 顺序对齐；ws_ok = 全部
+    // 参数可从 subscribe payload 的 variables 提取）
+    let mut ws_lets: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut ws_call_args: Vec<Option<proc_macro2::TokenStream>> = Vec::new();
+    let mut ws_ok = true;
     for arg in root_fn.sig.inputs.iter() {
         // 支持 receiver 参数（&self / &mut self）- controller 方法
         if let syn::FnArg::Receiver(_receiver) = arg {
@@ -892,6 +918,11 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
                 }
             } else {
                 match &arg_type_str[..] {
+                "& GraphqlContext" => {
+                    // 注入请求级执行上下文（§3.2/§4：声明即可见用户传递的
+                    // 选择集与参数，豁免 variables 按名提取，不进 swagger 文档）
+                    quote! { &__potato_gql_parsed.context() }
+                }
                 "& mut HttpRequest" => quote! { req },
                 "& mut OnceCache" => {
                     quote! { __potato_once_cache.as_mut().expect("OnceCache not available") }
@@ -958,6 +989,32 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
                     doc_args.push(
                         json!({ "name": arg_query_name, "type": arg_type_str, "required": true }),
                     );
+                    if ret_is_graphql {
+                        // graphql 通道：参数从请求 variables 按名提取（§5.8；
+                        // var_get 已完成类型转换，无需再 parse）
+                        args.push(quote! {
+                            match potato::graphql::var_get(__potato_gql_parsed.variables(), #arg_query_name) {
+                                std::result::Result::Ok(__potato_val) => __potato_val,
+                                std::result::Result::Err(__potato_err) => {
+                                    return potato::HttpResponse::bad_request(__potato_err.message)
+                                }
+                            }
+                        });
+                        arg_names.push(random_ident());
+                        arg_types.push(arg_type_str.to_string());
+                        // WS 闭包片段（下方公共逻辑复用 arg_types/arg_names）
+                        let ws_binding = arg_names.last().cloned().expect("just pushed");
+                        ws_lets.push(quote! {
+                            let #ws_binding = match potato::graphql::var_get(__gq.variables(), #arg_query_name) {
+                                std::result::Result::Ok(__potato_ws_val) => __potato_ws_val,
+                                std::result::Result::Err(__potato_ws_err) => {
+                                    return std::result::Result::Err(std::vec![__potato_ws_err]);
+                                }
+                            };
+                        });
+                        ws_call_args.push(Some(quote! { #ws_binding }));
+                        continue;
+                    }
                     let mut arg_value = quote! {
                         match req.body_pairs
                             .get(&potato::hipstr::HipStr::from(#arg_query_name))
@@ -988,15 +1045,99 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             arg_names.push(random_ident());
             // 保存参数类型信息，用于后续生成 call_expr
             arg_types.push(arg_type_str);
+            // graphql WS 闭包片段：按参数类型判定可提取性
+            let ws_binding = arg_names.last().cloned().expect("just pushed");
+            let arg_type_str = arg_types.last().cloned().expect("just pushed");
+            if arg_type_str == "& GraphqlContext" {
+                ws_call_args.push(Some(quote! { &__gq.context() }));
+                ws_lets.push(quote! {});
+            } else if matches!(
+                arg_type_str.as_str(),
+                "& mut HttpRequest"
+                    | "& mut OnceCache"
+                    | "& mut SessionCache"
+                    | "PostFile"
+                    | "Option<chrono::NaiveDateTime>"
+                    | "Option<NaiveDateTime>"
+            ) {
+                ws_ok = false;
+                ws_call_args.push(None);
+                ws_lets.push(quote! {});
+            } else if arg_type_str == "chrono::NaiveDateTime"
+                || arg_type_str == "NaiveDateTime"
+                || ARG_TYPES.contains(arg_type_str.as_str())
+            {
+                ws_lets.push(quote! {
+                    let #ws_binding = match potato::graphql::var_get(__gq.variables(), #arg_query_name) {
+                        std::result::Result::Ok(__potato_ws_val) => __potato_ws_val,
+                        std::result::Result::Err(__potato_ws_err) => {
+                            return std::result::Result::Err(std::vec![__potato_ws_err]);
+                        }
+                    };
+                });
+                ws_call_args.push(Some(quote! { #ws_binding }));
+            } else {
+                ws_ok = false;
+                ws_call_args.push(None);
+                ws_lets.push(quote! {});
+            }
         }
     }
     let wrap_func_name2 = random_ident();
-    let ret_type = root_fn
-        .sig
-        .output
-        .to_token_stream()
-        .to_string()
-        .type_simplify();
+    let ws_branch: Option<proc_macro2::TokenStream> = if !ret_is_graphql {
+        None
+    } else if !ws_ok {
+        Some(quote! {
+            potato::graphql::errors_response(std::vec![potato::graphql::GraphqlError::new(
+                "websocket subscriptions are not supported for this handler",
+            )])
+        })
+    } else {
+        let ws_call_args: Vec<_> = ws_call_args
+            .into_iter()
+            .map(|a| a.expect("ws_ok implies Some"))
+            .collect();
+        let base = quote! { #fn_name(#(#ws_call_args),*) };
+        let ws_call = if is_async {
+            quote! { #base.await }
+        } else {
+            base
+        };
+        let ret_map = match parse_graphql_ret(&ret_type) {
+            Some(GraphqlRetShape::Plain) => quote! {
+                std::result::Result::<_, std::vec::Vec<potato::graphql::GraphqlError>>::Ok(
+                    __potato_gql_ws_ret,
+                )
+            },
+            _ => quote! {
+                match __potato_gql_ws_ret {
+                    std::result::Result::Ok(__potato_gql_ws_ok) => {
+                        std::result::Result::Ok(__potato_gql_ws_ok)
+                    }
+                    std::result::Result::Err(__potato_gql_ws_err) => {
+                        std::result::Result::Err(std::vec![
+                            potato::graphql::GraphqlError::new(format!(
+                                "{__potato_gql_ws_err:#}"
+                            ))
+                        ])
+                    }
+                }
+            },
+        };
+        Some(quote! {
+            let __potato_ws_handler: potato::graphql::WsHandler<_> = std::sync::Arc::new(
+                move |__gq: potato::graphql::GqlRequest| {
+                    std::boxed::Box::pin(async move {
+                        #(#ws_lets)*
+                        let __gq_ctx = __gq.context();
+                        let __potato_gql_ws_ret = #ws_call;
+                        #ret_map
+                    })
+                },
+            );
+            potato::graphql::ws_entry(req, __potato_ws_handler).await
+        })
+    };
 
     // 为每个参数生成调用代码
     let call_args: Vec<_> = args
@@ -1008,6 +1149,8 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             // 对于 HttpRequest，直接使用 req，不要通过中间变量
             if arg_type == "& mut HttpRequest" {
                 quote! { req }
+            } else if arg_type == "& GraphqlContext" {
+                quote! { &__potato_gql_parsed.context() }
             } else {
                 quote! { #arg_name }
             }
@@ -1022,8 +1165,12 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             let arg_name = &arg_names[0];
             let arg = &args[0];
             let arg_type = &arg_types[0];
+            // HttpRequest 与 GraphqlContext 注入直内联：注入表达式的临时值
+            // 活到调用语句末，经 let 中转会撞临时借用跨语句（E0716）
             if arg_type == "& mut HttpRequest" {
                 quote! { #fn_name(req) }
+            } else if arg_type == "& GraphqlContext" {
+                quote! { #fn_name(&__potato_gql_parsed.context()) }
             } else {
                 quote! {{
                     let #arg_name = #arg;
@@ -1032,12 +1179,14 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             }
         }
         _ => {
-            // 只为非 HttpRequest 类型的参数创建中间变量
+            // 只为非注入类型（HttpRequest / GraphqlContext）的参数创建中间变量
             let let_bindings: Vec<_> = arg_types
                 .iter()
                 .zip(arg_names.iter())
                 .zip(args.iter())
-                .filter(|((arg_type, _), _)| *arg_type != "& mut HttpRequest")
+                .filter(|((arg_type, _), _)| {
+                    *arg_type != "& mut HttpRequest" && *arg_type != "& GraphqlContext"
+                })
                 .map(|((_, arg_name), arg)| quote! { let #arg_name = #arg; })
                 .collect();
 
@@ -1047,7 +1196,7 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             }}
         }
     };
-    let handler_wrap_func_body = generate_response_handler(call_expr, &ret_type, is_async);
+    let handler_wrap_func_body = generate_response_handler(call_expr, &ret_type, is_async, ws_branch);
     let doc_args = serde_json::to_string(&doc_args).unwrap();
 
     // 生成添加headers的代码
@@ -1321,6 +1470,7 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         && !need_session_cache
         && preprocess_adapters.is_empty()
         && postprocess_adapters.is_empty()
+        && !ret_is_graphql
     {
         quote! {
             #[doc(hidden)]
@@ -1358,6 +1508,7 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         && !need_session_cache
         && preprocess_adapters.is_empty()
         && postprocess_adapters.is_empty()
+        && !ret_is_graphql
     {
         quote! { potato::HttpHandler::Sync(#wrap_func_name2) }
     } else {
@@ -1392,22 +1543,155 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
     .into()
 }
 
+/// graphql 返回形态（`Graphql<T>` / `Result<Graphql<T>>`）。
+#[derive(Clone, Copy)]
+enum GraphqlRetShape {
+    Plain,
+    Resultful,
+}
+
+/// 提取 graphql 返回类型的根类型串（`Graphql<User>` → `User`；
+/// `Result<Graphql<Vec<Post>>, E>` → `Vec<Post>`；深度感知配对尖括号）。
+/// mutation 分流（端点展开处的具体类型探测）依赖此值。
+fn graphql_ret_root(ret: &str) -> Option<&str> {
+    let inner = ret
+        .strip_prefix("Result<")
+        .or_else(|| ret.strip_prefix("std::result::Result<"))
+        .or_else(|| ret.strip_prefix("core::result::Result<"));
+    let s = inner.unwrap_or(ret);
+    let rest = s.strip_prefix("Graphql<")?;
+    let bytes = rest.as_bytes();
+    let mut depth = 1usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest[..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 识别（type_simplify 归一后的）graphql 返回类型串。
+fn parse_graphql_ret(ret: &str) -> Option<GraphqlRetShape> {
+    let inner = ret
+        .strip_prefix("Result<")
+        .or_else(|| ret.strip_prefix("std::result::Result<"))
+        .or_else(|| ret.strip_prefix("core::result::Result<"));
+    if let Some(s) = inner {
+        // Result<Graphql<T>, E>：Graphql 占首参数位即 Resultful（E 任意）
+        if s.starts_with("Graphql<") {
+            return Some(GraphqlRetShape::Resultful);
+        }
+        return None;
+    }
+    if ret.starts_with("Graphql<") && ret.ends_with('>') {
+        return Some(GraphqlRetShape::Plain);
+    }
+    None
+}
+
 /// 生成返回值处理代码（统一用于全局 handler 和 controller）
 ///
 /// # 参数
 /// - `call_expr`: 调用表达式（函数调用）
 /// - `ret_type`: 返回值类型字符串
 /// - `is_async`: 是否是异步函数（true 时会自动添加 .await）
+/// - `ws_branch`: graphql 返回形态下 WS 升级分支（None 回固定错误信封）
 fn generate_response_handler(
     call_expr: proc_macro2::TokenStream,
     ret_type: &str,
     is_async: bool,
+    ws_branch: Option<proc_macro2::TokenStream>,
 ) -> proc_macro2::TokenStream {
     let call_with_await = if is_async {
         quote! { #call_expr.await }
     } else {
         quote! { #call_expr }
     };
+
+    // Graphql<T> 家族臂族：WS 升级优先接管，否则按请求解析 + respond 信封；
+    // mutation operation 在 handler 调用前分流（端点展开处 = 具体类型语境，
+    // autoref 探测在此有效；泛型体内探测恒退化，运行时不做）
+    if let Some(shape) = parse_graphql_ret(ret_type) {
+        let root_ty: proc_macro2::TokenStream = graphql_ret_root(ret_type)
+            .expect("graphql handler must return Graphql<T>")
+            .parse()
+            .expect("graphql root type token");
+        let mutation_dispatch = quote! {
+            if __potato_gql_parsed.op_kind() == potato::graphql::GraphqlOperation::Mutation {
+                use potato::graphql::MutationEmit as _;
+                use potato::graphql::MutationTableProbe as _;
+                let __mut_table: std::option::Option<&'static [potato::graphql::GqlMutationDesc]> =
+                    (&&potato::graphql::MutationProbe::<#root_ty>::new()).gql_mutation_table();
+                let __mut_exec: potato::graphql::MutExecFn = std::boxed::Box::new(
+                    |__mut_entry, __mut_ctx| {
+                        std::boxed::Box::pin(async move {
+                            (&&potato::graphql::MutationProbe::<#root_ty>::new())
+                                .gql_mutation_exec(__mut_entry, __mut_ctx)
+                                .await
+                        })
+                    },
+                );
+                return potato::graphql::mutate::<#root_ty>(__potato_gql_parsed, __mut_table, __mut_exec)
+                    .await;
+            }
+        };
+        let ws_expr = ws_branch.unwrap_or_else(|| {
+            quote! {
+                potato::graphql::errors_response(std::vec![potato::graphql::GraphqlError::new(
+                    "websocket subscriptions are not supported for this handler",
+                )])
+            }
+        });
+        let prepare = match shape {
+            GraphqlRetShape::Plain => quote! {
+                match potato::graphql::prepare_http(req) {
+                    Err(__potato_gql_errors) => {
+                        potato::graphql::errors_response(__potato_gql_errors)
+                    }
+                    Ok(potato::graphql::Prepared::Graphiql) => potato::graphql::graphiql_response(),
+                    Ok(potato::graphql::Prepared::Gql(__potato_gql_parsed)) => {
+                        #mutation_dispatch
+                        potato::graphql::respond(__potato_gql_parsed, #call_with_await).await
+                    }
+                }
+            },
+            GraphqlRetShape::Resultful => quote! {
+                match potato::graphql::prepare_http(req) {
+                    Err(__potato_gql_errors) => {
+                        potato::graphql::errors_response(__potato_gql_errors)
+                    }
+                    Ok(potato::graphql::Prepared::Graphiql) => potato::graphql::graphiql_response(),
+                    Ok(potato::graphql::Prepared::Gql(__potato_gql_parsed)) => {
+                        #mutation_dispatch
+                        match #call_with_await {
+                        std::result::Result::Ok(__potato_gql_root) => {
+                            potato::graphql::respond(__potato_gql_parsed, __potato_gql_root).await
+                        }
+                        std::result::Result::Err(__potato_gql_err) => {
+                            potato::graphql::respond_err(__potato_gql_err)
+                        }
+                        }
+                    },
+                }
+            },
+        };
+        return quote! {
+            Ok::<potato::HttpResponse, anyhow::Error>({
+                if req.is_websocket() {
+                    #ws_expr
+                } else {
+                    #prepare
+                }
+            })
+        };
+    }
 
     match ret_type {
         // Result 类型
@@ -1469,6 +1753,24 @@ fn generate_response_handler(
 #[proc_macro_attribute]
 pub fn grpc(attr: TokenStream, input: TokenStream) -> TokenStream {
     grpc::grpc(attr, input)
+}
+
+/// GraphQL 端点标注（结构体/枚举/函数三形态；本宏本体不设 feature 门，
+/// 未开 potato `graphql` feature 时生成代码引用不到运行时类型即自然门控）：
+/// - `#[graphql] struct User { .. }`：字段类型改写为 `Field<T>` 四态包装 +
+///   `impl GraphqlObject`（选择集逐字段解析）+ `UserBuilder!` 构造宏（带参
+///   闭包整体展开为中间类型 `UserBuilder`，续接 `.build(g)` 完成交接；全
+///   零参闭包/普通表达式直出 `User` 字面量）+ schema 类型描述；
+/// - `#[graphql] enum E { .. }`：union 类型（变体即成员类型，`__typename`
+///   输出变体名，经 inline fragment 的类型条件取字段）；
+/// - `#[graphql] fn handler(..) -> T / Result<T>`：签名翻译（必须写在
+///   `#[http_get]`/`#[http_post]` 等的上面），函数体零改写地包进 async 块
+///   尾接 `Into::into`；可选注入 `&GraphqlContext` 形参（声明即可见用户
+///   传递的选择集与参数）。
+#[cfg(feature = "std")]
+#[proc_macro_attribute]
+pub fn graphql(attr: TokenStream, input: TokenStream) -> TokenStream {
+    graphql::graphql(attr, input)
 }
 
 #[cfg(feature = "std")]
@@ -2076,7 +2378,7 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
 
                         // 使用统一的返回值处理函数（method_call 已经包含了 .await，所以传入 false）
                         let resp_handler =
-                            generate_response_handler(method_call.clone(), &ret_type_str, false);
+                            generate_response_handler(method_call.clone(), &ret_type_str, false, None);
 
                         // 生成包装函数
                         let wrapper_fn = quote! {

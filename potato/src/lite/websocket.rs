@@ -321,12 +321,115 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn compute_ws_accept(ws_key: &str) -> String {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(ws_key.as_bytes());
-    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    let digest = hasher.finalize();
-    base64_encode(&digest)
+    // std 构建统一走 aws-lc-rs（crate::crypto）；no_std lite 无 aws-lc
+    // （aws-lc-rs 官方不支持 no_std），握手摘要退化为内联 SHA-1（仅
+    // RFC 6455 魔数常数，无其他加密面）
+    #[cfg(feature = "std")]
+    {
+        let digest = crate::crypto::sha1_parts(&[
+            ws_key.as_bytes(),
+            b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+        ]);
+        base64_encode(&digest)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        base64_encode(&sha1_digest(&[
+            ws_key.as_bytes(),
+            b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+        ]))
+    }
+}
+
+/// no_std 专用内联 SHA-1（RFC 3174，20 字节摘要）：仅 RFC 6455 WebSocket
+/// 握手 Sec-WebSocket-Accept 计算用；std 构建不走此路径。
+#[cfg(not(feature = "std"))]
+fn sha1_digest(parts: &[&[u8]]) -> [u8; 20] {
+    const H0: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut h = H0;
+    let mut total_len = 0usize;
+    let mut tail: [u8; 64] = [0u8; 64];
+    let mut tail_len = 0usize;
+
+    let mut block = |h: &mut [u32; 5], buf: &[u8]| {
+        let mut w = [0u32; 16];
+        for (i, word) in w.iter_mut().enumerate() {
+            *word = u32::from_be_bytes([
+                buf[i * 4],
+                buf[i * 4 + 1],
+                buf[i * 4 + 2],
+                buf[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            let v = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w[i] = v.rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    };
+
+    for part in parts {
+        total_len = total_len.wrapping_add(part.len());
+        let mut rest = part;
+        if tail_len > 0 {
+            let take = core::cmp::min(64 - tail_len, rest.len());
+            tail[tail_len..tail_len + take].copy_from_slice(&rest[..take]);
+            tail_len += take;
+            rest = &rest[take..];
+            if tail_len == 64 {
+                block(&mut h, &tail);
+                tail_len = 0;
+            }
+        }
+        while rest.len() >= 64 {
+            block(&mut h, &rest[..64]);
+            rest = &rest[64..];
+        }
+        if !rest.is_empty() {
+            tail[..rest.len()].copy_from_slice(rest);
+            tail_len = rest.len();
+        }
+    }
+
+    // padding：0x80、零填充、8 字节大端比特长度
+    tail[tail_len] = 0x80;
+    let padded_end = if tail_len + 1 <= 56 { 56 } else { 64 + 56 };
+    for b in tail[tail_len + 1..padded_end].iter_mut() {
+        *b = 0;
+    }
+    let bits = (total_len as u64).wrapping_mul(8);
+    tail[padded_end..padded_end + 8].copy_from_slice(&bits.to_be_bytes());
+    block(&mut h, &tail);
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 pub fn build_ws_upgrade_response(ws_key: &str) -> Vec<u8> {

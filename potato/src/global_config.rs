@@ -190,24 +190,20 @@ pub struct ServerAuth;
 impl ServerAuth {
     pub async fn jwt_issue(payload: String, expire: Duration) -> anyhow::Result<String> {
         let secret = ServerConfig::jwt_secret().await?;
-        let secret = &secret[..];
         let claims = Claims {
             sub: payload,
             exp: (SystemTime::now() + expire)
                 .duration_since(UNIX_EPOCH)?
                 .as_secs(),
         };
-        let header = jsonwebtoken::Header::default();
-        let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes());
-        Ok(jsonwebtoken::encode(&header, &claims, &key)?)
+        crate::utils::jwt::encode_hs256(secret.as_bytes(), &claims)
     }
 
     pub async fn jwt_check(token: &str) -> anyhow::Result<String> {
         let secret = ServerConfig::jwt_secret().await?;
-        let secret = &secret[..];
-        let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes());
-        let validation = jsonwebtoken::Validation::default();
-        let claims = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?.claims;
+        let validation = crate::utils::jwt::JwtValidation::default();
+        let claims: Claims =
+            crate::utils::jwt::decode_hs256(secret.as_bytes(), token, &validation)?;
         // 直接比较秒数，避免极大 exp 触发 SystemTime + Duration 溢出 panic
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -223,7 +219,7 @@ impl ServerAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{decode, DecodingKey, Validation};
+    use crate::utils::jwt::{decode_hs256, JwtValidation};
 
     #[tokio::test]
     async fn jwt_exp_uses_rfc7519_seconds() -> anyhow::Result<()> {
@@ -231,17 +227,12 @@ mod tests {
         let token =
             ServerAuth::jwt_issue("test-user".to_string(), Duration::from_secs(3600)).await?;
 
-        let mut validation = Validation {
+        let validation = JwtValidation {
             validate_exp: false,
+            required_spec_claims: vec![],
             ..Default::default()
         };
-        validation.required_spec_claims.clear();
-        let claims = decode::<Claims>(
-            &token,
-            &DecodingKey::from_secret("jwt-numericdate-test".as_bytes()),
-            &validation,
-        )?
-        .claims;
+        let claims: Claims = decode_hs256(b"jwt-numericdate-test", &token, &validation)?;
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let exp_delta = i128::from(claims.exp) - i128::from(now);

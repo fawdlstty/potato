@@ -206,7 +206,7 @@ impl WebRTCSFU {
                 .with_configuration(config)
                 .with_media_engine(media_engine)
                 .with_handler(handler)
-                .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+                .with_udp_addrs(vec!["0.0.0.0:0".to_string(), "127.0.0.1:0".to_string()]) // 0.21 起 0.0.0.0 展开为各非 loopback 接口并跳过回环；显式列出 127.0.0.1 保 loopback 候选（rtc-ice 无 loopback 开关）
                 .build()
                 .await?,
         ))

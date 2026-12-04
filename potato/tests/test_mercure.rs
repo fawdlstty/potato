@@ -41,7 +41,7 @@ struct MercurePayload<'a> {
 }
 
 fn make_token(subscribe: Option<Vec<&str>>, publish: Option<Vec<&str>>) -> String {
-    use potato::mercure::jsonwebtoken::{encode, EncodingKey, Header};
+    use potato::jwt::encode_hs256;
     let exp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock before epoch")
@@ -51,12 +51,7 @@ fn make_token(subscribe: Option<Vec<&str>>, publish: Option<Vec<&str>>) -> Strin
         mercure: MercurePayload { subscribe, publish },
         exp,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(SECRET.as_bytes()),
-    )
-    .expect("encode jwt")
+    encode_hs256(SECRET.as_bytes(), &claims).expect("encode jwt")
 }
 
 /// 启动挂载 hub 的测试服务器，返回 (地址, hub 共享句柄)。

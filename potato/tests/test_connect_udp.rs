@@ -128,7 +128,7 @@ async fn connect_udp_session(
     u64,
 )> {
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(potato::crypto::crypto_provider());
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -273,7 +273,7 @@ async fn raw_connect_status(
     path: &str,
 ) -> anyhow::Result<u16> {
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(potato::crypto::crypto_provider());
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()

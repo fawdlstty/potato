@@ -15,11 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::client::sse::{SseEvent, SseSubscriber};
+use crate::utils::jwt::encode_hs256;
 use crate::utils::string::StringExt;
 use crate::{Headers, HttpResponse, HttpResponseBody};
-
-/// jsonwebtoken 再导出：与 [`crate::mercure`] 服务端同源，外部造/验 JWT 用
-pub use crate::mercure::jsonwebtoken;
 
 /// 本地签发 JWT 的默认有效期
 const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(3600);
@@ -59,11 +57,7 @@ fn sign_hub_jwt(
         },
         exp,
     };
-    Ok(jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
-    )?)
+    encode_hs256(secret.as_bytes(), &claims)
 }
 
 /// hub 鉴权形态（发布与订阅共用）：无鉴权 / 外部令牌 / 本地签发 JWT

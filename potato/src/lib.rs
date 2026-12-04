@@ -1,5 +1,17 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
+// 加密后端互斥守门（2026-12-04 拍板）：aws-lc 与 ring 二选一。
+#[cfg(all(feature = "aws-lc", feature = "ring"))]
+compile_error!("features `aws-lc` and `ring` are mutually exclusive");
+// std 树必经 crypto.rs，无后端无法编译；no_std lite 不受影响。
+#[cfg(
+    all(
+        feature = "std",
+        not(any(feature = "aws-lc", feature = "ring")),
+    )
+)]
+compile_error!("select a crypto backend: feature `aws-lc` (default) or `ring`");
+
 extern crate alloc;
 
 // crate 内使用生成的 gRPC 代码（full/grpc/health.rs include OUT_DIR 产物）
@@ -21,8 +33,19 @@ pub mod metrics;
 #[cfg(feature = "jsonrpc")]
 pub mod jsonrpc;
 
+/// GraphQL 端点运行时（feature = "graphql"）：自研解析器/执行器/
+/// introspection/graphql-transport-ws 订阅；`#[graphql]` 属性宏生成
+/// Field 包装 + Builder 宏 + schema 描述四件套
+#[cfg(feature = "graphql")]
+pub mod graphql;
+
 #[cfg(feature = "webfinger")]
 pub mod webfinger;
+
+/// AI 基础协议层（feature = "ai"）：四种直连 LLM 协议客户端、服务端
+/// SSE/NDJSON 流发射器与 Chat Completions 透传中继
+#[cfg(feature = "ai")]
+pub mod ai;
 
 #[cfg(feature = "mcp")]
 pub mod mcp;

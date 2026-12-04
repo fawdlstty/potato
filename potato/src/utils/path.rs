@@ -3,7 +3,10 @@
 ///
 /// webrtc WS 信令 / whip_whep / jsonrpc / mcp / a2a / mercure / tus 七处
 /// 挂载统一引用本函数（历史上各有本地实现，trim 与尾斜杠处理细节不一），
-/// 语义以 webrtc/whip_whep 版为准。
+/// 语义以 webrtc/whip_whep 版为准。这些消费方全部在各自 feature 门控内，
+/// 缩窄 feature 面（如 grpc/tls 等服务器端形态）构建时本函数不进面，
+/// allow 防误报。
+#[allow(dead_code)]
 pub(crate) fn normalize_mount(mount: &str) -> String {
     let mut path = mount.trim().to_string();
     if path.is_empty() {

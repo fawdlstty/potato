@@ -60,11 +60,11 @@ async fn connect_tls_with_alpn(
     use tokio_rustls::rustls::pki_types::ServerName;
     use tokio_rustls::TlsConnector;
 
-    // 测试二进制可能同时启用 ring 与 aws-lc-rs，进程级 provider 无法自动
-    // 判定；与服务端同款显式安装（已安装时返回 Err，忽略即可）
+    // 与服务端同款显式安装 potato 默认 provider（已安装时返回 Err，忽略即可）
     {
-        use tokio_rustls::rustls::crypto::CryptoProvider;
-        let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+        let _ = tokio_rustls::rustls::crypto::CryptoProvider::install_default(
+            potato::crypto::crypto_provider(),
+        );
     }
 
     let mut roots = rustls::RootCertStore::empty();

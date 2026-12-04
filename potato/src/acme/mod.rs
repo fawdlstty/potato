@@ -64,12 +64,9 @@ impl DynamicTlsAcceptor {
     }
 
     fn create_acceptor(cert_pem: &str, key_pem: &str) -> anyhow::Result<TlsAcceptor> {
-        // 初始化 rustls CryptoProvider（如果尚未初始化）
-        {
-            use rustls::crypto::ring::default_provider;
-            use rustls::crypto::CryptoProvider;
-            let _ = CryptoProvider::install_default(default_provider());
-        }
+        // 初始化 rustls CryptoProvider（如果尚未初始化）：
+        // aws-lc-rs 后端 + 后量子优先（ML-KEM / ML-DSA）
+        crate::crypto::install_default_crypto_provider();
 
         let certs =
             CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;

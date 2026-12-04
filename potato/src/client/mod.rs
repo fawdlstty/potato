@@ -219,6 +219,8 @@ impl ClientTlsConfig {
         default_alpn: Vec<Vec<u8>>,
     ) -> anyhow::Result<rustls::ClientConfig> {
         use rustls_pki_types::pem::PemObject;
+        // 幂等安装 aws-lc-rs 后量子优先 provider（ML-KEM / ML-DSA）
+        crate::crypto::install_default_crypto_provider();
         let alpn = self.alpn_override.clone().unwrap_or(default_alpn);
         let builder = rustls::ClientConfig::builder();
         let mut config = if self.skip_verification {

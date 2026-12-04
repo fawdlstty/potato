@@ -109,16 +109,81 @@ pub(crate) fn build_tls_config(
     }
 }
 
-/// 建 QUIC 端点并绑定默认客户端配置
+/// 建 QUIC 端点并绑定默认客户端配置（bind 地址由目标地址族决定）
 pub(crate) fn make_h3_endpoint(
     tls_config: tokio_rustls::rustls::ClientConfig,
+    ipv4: bool,
 ) -> anyhow::Result<quinn::Endpoint> {
-    let mut endpoint = quinn::Endpoint::client("[::]:0".parse()?)?;
+    // QUIC 握手目标地址族必须与本地 socket 族匹配（Windows 默认 V6ONLY，
+    // [::] socket 收发不了 IPv4 目的地址）
+    let bind: SocketAddr = if ipv4 { "0.0.0.0:0" } else { "[::]:0" }.parse()?;
+    let mut endpoint = quinn::Endpoint::client(bind)?;
     let client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)?,
     ));
     endpoint.set_default_client_config(client_config);
     Ok(endpoint)
+}
+
+/// QUIC 建连（happy-eyeballs 竞速）：localhost 常同时解析出 `::1` 与
+/// `127.0.0.1`，而服务器可能只监听其中一族——此前只取 DNS 首地址会在
+/// 错族地址上空等到超时。按地址族各建端点并发握手，取最先完成者，
+/// 其余任务随 JoinSet drop 自动中止。返回 (连接, 胜出端点句柄)。
+pub(crate) async fn quic_connect_first_ok(
+    tls_config: tokio_rustls::rustls::ClientConfig,
+    host: &str,
+    port: u16,
+    overall_timeout: Option<Duration>,
+) -> anyhow::Result<(quinn::Connection, quinn::Endpoint)> {
+    let inner = async {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| anyhow!("DNS resolution failed for {host}: {e}"))?
+            .collect();
+        anyhow::ensure!(
+            !addrs.is_empty(),
+            "DNS resolution returned no address for {host}"
+        );
+        let mut set = tokio::task::JoinSet::new();
+        for ipv4 in [true, false] {
+            if !addrs.iter().any(|a| a.is_ipv4() == ipv4) {
+                continue;
+            }
+            let endpoint = make_h3_endpoint(tls_config.clone(), ipv4)?;
+            for addr in addrs.iter().filter(|a| a.is_ipv4() == ipv4) {
+                let endpoint = endpoint.clone();
+                let host = host.to_owned();
+                let addr = *addr;
+                set.spawn(async move {
+                    let connecting = endpoint
+                        .connect(addr, host.as_str())
+                        .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
+                    let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
+                        .await
+                        .map_err(|_| anyhow!("QUIC connection timeout: deadline has elapsed"))?
+                        .map_err(|e| anyhow!("QUIC connection failed: {e}"))?;
+                    anyhow::Ok((conn, endpoint))
+                });
+            }
+        }
+        let mut last_err = None;
+        loop {
+            match set.join_next().await {
+                Some(Ok(Ok(pair))) => return Ok(pair),
+                Some(Ok(Err(e))) => last_err = Some(e),
+                Some(Err(e)) => last_err = Some(anyhow!("connect task failed: {e}")),
+                None => {
+                    return Err(last_err.unwrap_or_else(|| anyhow!("no QUIC connect attempted")))
+                }
+            }
+        }
+    };
+    match overall_timeout {
+        Some(d) => tokio::time::timeout(d, inner)
+            .await
+            .map_err(|_| anyhow!("connect timeout after {d:?}"))?,
+        None => inner.await,
+    }
 }
 
 /// QUIC + h3 建连（含 10s 硬超时与可选 connect_timeout；扩展 CONNECT
@@ -128,27 +193,9 @@ pub(crate) async fn connect_h3_extended(
     tls: Option<&ClientTlsConfig>,
     connect_timeout: Option<Duration>,
 ) -> anyhow::Result<(quinn::Connection, H3SendRequest, H3DriverHandle)> {
-    let endpoint = make_h3_endpoint(build_tls_config(target, tls)?)?;
-    let connecting = async {
-        let socket_addr: SocketAddr = tokio::net::lookup_host((target.host.as_str(), target.port))
-            .await
-            .map_err(|e| anyhow!("DNS resolution failed for {}: {e}", target.host))?
-            .next()
-            .ok_or_else(|| anyhow!("DNS resolution returned no address"))?;
-        endpoint
-            .connect(socket_addr, target.host.as_str())
-            .map_err(|e| anyhow!("QUIC connection failed: {e}"))?
-            .await
-            .map_err(|e| anyhow!("QUIC connection failed: {e}"))
-    };
-    let quic_conn = match connect_timeout {
-        Some(d) => tokio::time::timeout(d, connecting)
-            .await
-            .map_err(|_| anyhow!("connect timeout after {d:?}"))??,
-        None => tokio::time::timeout(Duration::from_secs(10), connecting)
-            .await
-            .map_err(|_| anyhow!("QUIC connection timeout after 10s"))??,
-    };
+    let tls_config = build_tls_config(target, tls)?;
+    let (quic_conn, _endpoint) =
+        quic_connect_first_ok(tls_config, &target.host, target.port, connect_timeout).await?;
 
     let (mut driver, send_request) = h3::client::builder()
         .enable_datagram(true)

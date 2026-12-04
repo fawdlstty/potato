@@ -422,6 +422,9 @@ impl PipeContext {
     /// 直接写 HttpResponse，h2 侧响应是 `http::Response` 形态，由 gRPC 拦截
     /// 层取本头对注入响应头。无 CORS 配置 / 请求无 Origin / Origin 不在
     /// 允许列表时返回空（不注入任何头）。
+    /// 仅 full/grpc 面（server_h2.rs）消费；窄 feature 面（如 ts 的
+    /// std/tls/websocket）构建时不进面，allow 压制 dead_code 误报。
+    #[allow(dead_code)]
     pub(crate) fn grpc_web_cors_header_pairs(&self, req: &HttpRequest) -> Vec<(String, String)> {
         let Some(config) = self.cors_config() else {
             return Vec::new();
@@ -689,12 +692,11 @@ fn build_h2_like_trailers(res: &HttpResponse) -> http::HeaderMap {
     trailers
 }
 
-/// 初始化 rustls CryptoProvider（幂等；TLS/h2/h3 各入口共用）
+/// 初始化 rustls CryptoProvider（幂等；TLS/h2/h3 各入口共用）：
+/// aws-lc-rs 后端 + 后量子优先（ML-KEM 密钥交换 / ML-DSA 证书签名验签）
 #[cfg(any(feature = "tls", feature = "http3"))]
 fn init_rustls_crypto_provider() {
-    use tokio_rustls::rustls::crypto::ring::default_provider;
-    use tokio_rustls::rustls::crypto::CryptoProvider;
-    let _ = CryptoProvider::install_default(default_provider());
+    crate::crypto::install_default_crypto_provider();
 }
 
 type AsyncCustomHandler = dyn Fn(&mut HttpRequest) -> Pin<Box<dyn Future<Output = Option<HttpResponse>> + Send + '_>>

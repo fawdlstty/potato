@@ -19,16 +19,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::fmt::Write as _;
 
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use crate::utils::jwt::{decode_hs256, JwtValidation};
 use crate::utils::path::normalize_mount;
 use crate::utils::string::StringExt;
 use crate::{HttpMethod, HttpRequest, HttpResponse};
-
-/// jsonwebtoken 再导出：测试/示例造 Mercure JWT 用（HS256 + `mercure` claim）。
-pub use jsonwebtoken;
 
 /// 单条事件（历史缓冲与回放共用）。
 struct Event {
@@ -274,15 +271,12 @@ impl MercureHub {
         }
         // Mercure claim 集合不带 exp 也合法：清掉默认必填 claim，
         // exp 存在时仍校验；不校验 aud（hub 未配置 audience）。
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.required_spec_claims.clear();
-        validation.validate_aud = false;
-        match decode::<MercureClaims>(
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &validation,
-        ) {
-            Ok(data) => AuthCheck::Valid(data.claims),
+        let validation = JwtValidation {
+            required_spec_claims: vec![],
+            ..JwtValidation::default()
+        };
+        match decode_hs256::<MercureClaims>(self.jwt_secret.as_bytes(), token, &validation) {
+            Ok(data) => AuthCheck::Valid(data),
             Err(_) => AuthCheck::Invalid,
         }
     }

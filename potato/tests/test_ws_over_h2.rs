@@ -77,11 +77,11 @@ fn ws_connect_request(
 /// RFC 6455 accept 期望值独立计算（与 RFC 附录示例值互为印证）
 fn expected_accept(key: &str) -> String {
     use base64::Engine as _;
-    use sha1::{Digest, Sha1};
-    let mut sha1 = Sha1::new();
-    sha1.update(key.as_bytes());
-    sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    base64::engine::general_purpose::STANDARD.encode(sha1.finalize())
+    let digest = potato::crypto::sha1_parts(&[
+        key.as_bytes(),
+        b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+    ]);
+    base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
 /// 手工扩展 CONNECT 握手：返回（响应，客户端发送半部，响应体读半部）。
