@@ -39,14 +39,9 @@ async fn start_udp_echo() -> anyhow::Result<u16> {
     let port = sock.local_addr()?.port();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
-        loop {
-            match sock.recv_from(&mut buf).await {
-                Ok((n, peer)) => {
-                    if sock.send_to(&buf[..n], peer).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            if sock.send_to(&buf[..n], peer).await.is_err() {
+                break;
             }
         }
     });
