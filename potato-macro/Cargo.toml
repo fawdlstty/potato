@@ -13,6 +13,7 @@ readme = "../README.md"
 [features]
 default = []
 std = []
+zstd-embed = ["dep:zstd"]
 
 [dependencies]
 proc-macro2 = "1.0.107"
@@ -20,6 +21,7 @@ quote = "1.0.47"
 rand = "0.10.2"
 serde_json = "1.0.151"
 syn = { version = "3.0.4", features = ["full"] }
+zstd = { version = "0.13", optional = true }
 
 [lib]
 proc-macro = true

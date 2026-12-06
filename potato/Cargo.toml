@@ -30,13 +30,9 @@ flate2 = { version = "1.1.10", optional = true }
 http = { version = "1.5.0", optional = true }
 httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
-# ring 模式后量子（RustCrypto 纯 Rust 实现，aws-lc 模式不进树；版本钉死 patch 号 2026-12-04）
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "pkcs8"], optional = true }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "rand_core"], optional = true }
 potato-macro = { version = "0.5.2", path = "../potato-macro" }
-# ring 模式 P-256 裸标量构造用：ring 的 from_pkcs8 强制要求 ECPrivateKey 带
-# [1] publicKey（RFC 5915 可选、ring 强制），标量→公钥点乘经 p256 推导后
-# 拼完整 PKCS#8（aws-lc 模式不进树）
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic"], optional = true }
 ring = { version = "0.17", optional = true }
 linkme = { version = "0.3.37" }
@@ -44,16 +40,13 @@ rand = { version = "0.10.2", optional = true }
 rustc-hash = { version = "2.1.1", optional = true }
 regex = { version = "1.13.1", optional = true }
 rust-embed = { version = "8.12.0", optional = true }
+ruzstd = { version = "0.9.1", optional = true }
 rustls-pki-types = { version = "1.15.1", optional = true }
-# 基础声明一律不带加密后端 feature，后端由 aws-lc / ring features forwarding
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std"], optional = true }
 serde = { version = "1.0.229", optional = true, features = ["derive"] }
-# preserve_order：serde_json::Map 换 indexmap 后端，GraphQL 响应按查询顺序输出
 serde_json = { version = "1.0.151", optional = true, features = ["preserve_order"] }
 smallstr = { version = "0.3.1", optional = true }
 strum = { version = "0.28.0", features = ["derive"], optional = true }
-# features 收窄为源码实际使用的子集：fs/process 仅 jemalloc feature 的
-# jemalloc_helper 用到，随 jemalloc feature 单独启用（"tokio/fs" 等）
 tokio = { version = "1.53.1", features = [
     "rt",
     "rt-multi-thread",
@@ -65,40 +58,29 @@ tokio = { version = "1.53.1", features = [
 ], optional = true }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12"], optional = true }
 webpki-roots = { version = "1.0.9", optional = true }
-
-# ssh
 russh = { version = "0.65.4", default-features = false, features = ["flate2", "rsa"], optional = true }
-# webdav
 bytes = { version = "1.12.1", optional = true }
 dav-server = { version = "0.12.0", optional = true }
 futures-util = { version = "0.3.34", optional = true }
-# 0.8.0 已 yank（2026-12 实查）；0.9.0 MSRV 1.100 = crate MSRV，随最新
 hipstr = { version = "0.9.0", optional = true }
 thread_local = { version = "1.1.10", optional = true }
 dashmap = { version = "6.2.1", optional = true }
-# http2 / grpc
 h2 = { version = "0.4.19", optional = true }
-# http3
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio"], optional = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"], optional = true }
-# acme
 instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls"], optional = true }
 x509-parser = { version = "0.18.1", optional = true }
-# webrtc
 webrtc = { version = "0.21.2", default-features = false, features = ["runtime-tokio"], optional = true }
 rtc = { version = "0.21.2", default-features = false, optional = true }
 uuid = { version = "1.26.0", features = ["v4"], optional = true }
-# 流媒体 StreamHub（2026-12-03 拍板选型：mp4(alfg) / m3u8-rs / rml_amf0；
-# rtsp-types 为 sans-io RTSP 信令。均非默认，随各自 media 子 feature 启用）
 mp4 = { version = "0.14.0", optional = true }
 m3u8-rs = { version = "6.0.1", optional = true }
 rml_amf0 = { version = "0.3.0", optional = true }
 rtsp-types = { version = "0.2.0", optional = true }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-# jemalloc
 tikv-jemalloc-ctl = { version = "0.7.0", optional = true }
 tikv-jemalloc-sys = { version = "0.7.0", features = [
     "profiling",
@@ -114,25 +96,17 @@ tikv-jemallocator = { version = "0.7.0", features = [
 ], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# per-core 拓扑内核协同（sched_setaffinity / SO_INCOMING_CPU）
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# Windows per-core 拓扑环回加速：listener 设置 SIO_LOOPBACK_FAST_PATH
-# （Win8+，失败静默；Win32_System_IO 为 WSAIoctl 的 OVERLAPPED 参数类型）
 windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_IO"] }
 
 [build-dependencies]
-# grpc feature 下编译期解析 proto/conformance*.proto 生成字段往返测试代码
 potato-build = { version = "0.5.2", path = "../potato-build" }
 
 [dev-dependencies]
-# dev-deps 一律不带加密后端 feature：后端由 aws-lc / ring features 的 weak
-# forwarding（`?/`）统一供入（feature unification 按包级判断，dev 启用同样生效），
-# 否则 ring 模式 cargo test 时 aws-lc-rs 经并集合并混入测试树成双 provider
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"] }
 time = "0.3.55"
-# CONNECT-UDP 端到端回环测试用（版本与 [dependencies] 同源，不引入新依赖树）
 h3 = { version = "0.0.8" }
 h3-quinn = { version = "0.0.10" }
 http = { version = "1.5.0" }
@@ -141,11 +115,7 @@ bytes = { version = "1.12.1" }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12"] }
 
 [features]
-# 加密后端互斥二选一（2026-12-04 拍板）：默认 aws-lc；下游用 ring 需
-# `default-features = false` 后显式选 `aws-lc` 或 `ring`（勿两个都开）。
-default = ["std", "aws-lc", "websocket", "openapi", "tls"]
-# 压测调查专用：d1 连接循环三阶段（读+解析/分发/写出）用户态耗时统计，
-# 仅 benchmark crate 以显式 feature 开启，正常运行零成本
+default = ["std", "aws-lc", "websocket", "openapi", "tls", "embed-zstd"]
 bench-phases = []
 std = [
     "potato-macro/std",
@@ -172,8 +142,6 @@ std = [
     "dep:thread_local",
     "dep:dashmap",
 ]
-# aws-lc-rs 后端（默认）：TLS/QUIC PQC（X25519MLKEM768 等混合组与 ML-DSA
-# 证书链）仅此后端支持。JWT（HS256）为 potato 内部自研模块，双后端通用。
 aws-lc = [
     "std",
     "dep:aws-lc-rs",
@@ -186,9 +154,6 @@ aws-lc = [
     "webrtc?/crypto-aws-lc-rs",
     "rtc?/crypto-aws-lc-rs",
 ]
-# ring 后端：通用原语与 ML（ML-KEM/ML-DSA）经 ring + ml-kem/ml-dsa 提供同名
-# API；TLS/QUIC 层无 PQC（rustls ring provider 无 ML kx 组与 ML-DSA 验签，
-# 回落经典组），需要 TLS PQC 必须用 aws-lc。
 ring = [
     "std",
     "dep:ring",
@@ -209,17 +174,11 @@ http2 = ["std", "tls", "dep:h2", "dep:bytes"]
 grpc = ["std", "http2"]
 http3 = ["std", "tls", "dep:h3", "dep:h3-quinn", "dep:quinn", "dep:bytes", "dep:rcgen"]
 webtransport = ["http3"]
-# RFC 9298 MASQUE CONNECT-UDP：h3 扩展 CONNECT + HTTP 数据报（RFC 9297）
 masque = ["http3"]
 metrics = ["std"]
 jsonrpc = ["std"]
-# GraphQL 端点：自研解析器/执行器/introspection/订阅（graphql-transport-ws），
-# Builder 宏 + schema 描述四件套由 #[graphql] 属性宏生成（graphql.md 方案落实）
 graphql = ["std", "websocket"]
 webfinger = ["std"]
-# AI 基础协议层：四种直连 LLM 协议客户端（OpenAI Chat Completions /
-# OpenAI Responses / Anthropic Messages / Ollama）+ 服务端 SSE/NDJSON
-# 流发射器 + Chat Completions 透传中继；依赖全部随 std 提供，零新增依赖
 ai = ["std"]
 mcp = ["std", "jsonrpc"]
 a2a = ["std", "jsonrpc"]
@@ -235,25 +194,24 @@ jemalloc = [
     "dep:tikv-jemallocator",
 ]
 openapi = ["std"]
+embed-zstd = ["std", "potato-macro/zstd-embed", "dep:ruzstd"]
 ssh = ["std", "dep:russh"]
 tls = ["std", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:tokio-rustls", "dep:webpki-roots"]
 webdav = ["std", "dep:bytes", "dep:dav-server", "dep:futures-util", "dep:webpki-roots"]
 acme = ["std", "tls", "dep:instant-acme", "dep:x509-parser"]
 webrtc = ["std", "dep:webrtc", "dep:rtc", "dep:uuid", "dep:bytes", "tls"]
-# 流媒体 StreamHub：media = 公共底座（hub/track/gop cache/鉴权三件套/管理 API），
-# 协议端点各自挂子 feature；全部非默认，随 full 开启（video.md 第 5 节规划落地）
 media = ["std"]
 flv = ["media"]
 hls = ["media", "dep:mp4", "dep:m3u8-rs"]
 vod = ["media", "dep:mp4"]
 rtmp = ["media", "dep:rml_amf0"]
 rtsp-pull = ["media", "dep:rtsp-types"]
-# MoQ（实验）：走 webtransport 地基，协议未定稿不进生产路径
 moq = ["webtransport"]
 full = [
     "std",
     "websocket",
     "openapi",
+    "embed-zstd",
     "ssh",
     "tls",
     "http2",

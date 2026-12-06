@@ -1069,6 +1069,11 @@ pub enum PipeContextItem {
     Handlers,
     LocationRoute((String, String, bool)),
     EmbeddedRoute(HashMap<String, Cow<'static, [u8]>>),
+    /// zstd 内嵌静态资源（feature `embed-zstd`）：与 [`PipeContextItem::EmbeddedRoute`]
+    /// 同语义，条目为构建期压缩字节 + 惰性解压缓存（Arc 共享，管线克隆
+    /// 不丢缓存）。
+    #[cfg(feature = "embed-zstd")]
+    EmbeddedRouteZstd(crate::EmbeddedZstdMap),
     FinalRoute(HttpResponse),
     Cors(CorsConfig),
     Custom(CustomHandler),
@@ -1111,6 +1116,8 @@ impl Clone for PipeContextItem {
             PipeContextItem::Handlers => PipeContextItem::Handlers,
             PipeContextItem::LocationRoute(v) => PipeContextItem::LocationRoute(v.clone()),
             PipeContextItem::EmbeddedRoute(v) => PipeContextItem::EmbeddedRoute(v.clone()),
+            #[cfg(feature = "embed-zstd")]
+            PipeContextItem::EmbeddedRouteZstd(v) => PipeContextItem::EmbeddedRouteZstd(v.clone()),
             PipeContextItem::FinalRoute(v) => PipeContextItem::FinalRoute(v.clone()),
             PipeContextItem::Cors(v) => PipeContextItem::Cors(v.clone()),
             PipeContextItem::Custom(v) => PipeContextItem::Custom(v.clone()),
@@ -1622,6 +1629,25 @@ impl PipeContext {
             ret.insert(format!("{url_path}/{key}"), value);
         }
         self.items.push(PipeContextItem::EmbeddedRoute(ret));
+    }
+
+    /// zstd 内嵌静态资源路由（feature `embed-zstd`）：与
+    /// [`Self::use_embedded_route`] 同语义，资源以构建期压缩形态持有，
+    /// 请求命中才解压（`embed_dir_zstd!` 产物经 `load_embed_zstd` 装配）。
+    #[cfg(feature = "embed-zstd")]
+    pub fn use_embedded_route_zstd(&mut self, url_path: impl Into<String>, assets: crate::EmbeddedZstdMap) {
+        let mut ret = crate::EmbeddedZstdMap::with_capacity(16);
+        let url_path = {
+            let mut url_path: String = url_path.into();
+            if url_path.ends_with('/') {
+                url_path.pop();
+            }
+            url_path
+        };
+        for (key, value) in assets.into_iter() {
+            ret.insert(format!("{url_path}/{key}"), value);
+        }
+        self.items.push(PipeContextItem::EmbeddedRouteZstd(ret));
     }
 
     pub fn use_custom<F, Fut>(&mut self, callback: F)
@@ -2957,6 +2983,116 @@ impl PipeContext {
 
                         let mut ret =
                             HttpResponse::from_mem_file(&req.url_path, item.to_vec(), false, None);
+                        ret.add_header("Accept-Ranges".into(), "bytes".into());
+                        Self::add_validators(&mut ret, meta.as_ref(), Some(etag.as_str()));
+                        maybe_execute_postprocess!(ret);
+                        return ret;
+                    }
+                    continue;
+                }
+                // 与 EmbeddedRoute 分支同构，数据源为 zstd 惰性解压条目；
+                // 304/412/416 协商路径只读 ETag/长度，不解压。
+                #[cfg(feature = "embed-zstd")]
+                PipeContextItem::EmbeddedRouteZstd(embedded_items) => {
+                    if let Some(item) = embedded_items.get(&req.url_path[..]) {
+                        let meta = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| std::fs::metadata(&p).ok());
+                        let etag = item.etag().to_string();
+
+                        match req.check_precondition_headers(meta.as_ref(), Some(etag.as_str())) {
+                            PreflightResult::NotModified => {
+                                let mut res = HttpResponse::empty().with_status(304);
+                                Self::add_validators(&mut res, meta.as_ref(), Some(etag.as_str()));
+                                maybe_execute_postprocess!(res);
+                                return res;
+                            }
+                            PreflightResult::PreconditionFailed => {
+                                let mut res =
+                                    HttpResponse::error("Precondition Failed").with_status(412);
+                                Self::add_validators(&mut res, meta.as_ref(), Some(etag.as_str()));
+                                maybe_execute_postprocess!(res);
+                                return res;
+                            }
+                            PreflightResult::Proceed => {
+                            }
+                        }
+
+                        let data = item.bytes();
+                        if Self::should_apply_range(req, meta.as_ref(), Some(etag.as_str()))
+                        {
+                            if let Some(range_header) = req.get_header_key(HeaderItem::Range) {
+                                match crate::utils::range::parse_bytes_ranges(
+                                    range_header,
+                                    item.len(),
+                                ) {
+                                    crate::utils::range::RangeSpec::Ignore => {}
+                                    crate::utils::range::RangeSpec::Unsatisfiable => {
+                                        let mut res = HttpResponse::empty().with_status(416);
+                                        res.add_header(
+                                            "Content-Range".into(),
+                                            format!("bytes */{}", item.len()).into(),
+                                        );
+                                        res.add_header("Accept-Ranges".into(), "bytes".into());
+                                        Self::add_validators(
+                                            &mut res,
+                                            meta.as_ref(),
+                                            Some(etag.as_str()),
+                                        );
+                                        maybe_execute_postprocess!(res);
+                                        return res;
+                                    }
+                                    crate::utils::range::RangeSpec::Satisfiable(ranges) => {
+                                        let mut res = match ranges.as_slice() {
+                                            [only] => {
+                                                let data = data
+                                                    [only.start as usize..=only.end as usize]
+                                                    .to_vec();
+                                                HttpResponse::partial_content(
+                                                    Self::static_file_mime(&req.url_path),
+                                                    *only,
+                                                    item.len(),
+                                                    data,
+                                                )
+                                            }
+                                            multi => {
+                                                let parts = multi
+                                                    .iter()
+                                                    .map(|r| {
+                                                        (
+                                                            *r,
+                                                            data[r.start as usize
+                                                                ..=r.end as usize]
+                                                                .to_vec(),
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>();
+                                                HttpResponse::multipart_byteranges(
+                                                    Self::static_file_mime(&req.url_path),
+                                                    item.len(),
+                                                    &parts,
+                                                )
+                                            }
+                                        };
+                                        res.add_header("Accept-Ranges".into(), "bytes".into());
+                                        Self::add_validators(
+                                            &mut res,
+                                            meta.as_ref(),
+                                            Some(etag.as_str()),
+                                        );
+                                        maybe_execute_postprocess!(res);
+                                        return res;
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut ret = HttpResponse::from_mem_file(
+                            &req.url_path,
+                            data.to_vec(),
+                            false,
+                            None,
+                        );
                         ret.add_header("Accept-Ranges".into(), "bytes".into());
                         Self::add_validators(&mut ret, meta.as_ref(), Some(etag.as_str()));
                         maybe_execute_postprocess!(ret);

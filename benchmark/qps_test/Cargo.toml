@@ -3,7 +3,6 @@ name = "qps_test"
 version = "0.1.0"
 edition = "2021"
 
-# 独立 workspace，脱离父级仓库 workspace
 [workspace]
 
 [dependencies]
@@ -12,4 +11,3 @@ tokio = { version = "1.53.1", features = ["full"] }
 anyhow = "1"
 
 [profile.release]
-# plain profile：严禁加 LTO / codegen-units 等调参（新旧 ABBA 同口径公平对比）

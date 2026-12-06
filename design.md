@@ -153,6 +153,14 @@
 - no_std lite 无加密后端（aws-lc-rs/ring 均不支持 no_std）：lite 的 WebSocket 握手摘要 std 下走 `crate::crypto`、no_std 下退化内联 SHA-1（仅 RFC 6455 魔数常数，no_std 本就无 TLS/签名等加密面）。（AI 演绎）
 - 回归：`potato/tests/test_ml_crypto.rs`（sha1/sha256/hmac RFC 向量、ML-KEM 三参数集封装往返+篡改、ML-DSA 三参数集签名往返+PKCS#8 往返、RFC 9421 ML-DSA-65 HTTP 签名往返+body 篡改检测、ML-DSA-65 自签证书 HTTPS 端到端握手，TLS 集成段仅 aws-lc）+ 跨后端互操作向量终审（两后端固化的静态向量双向消费：ML-KEM dk/ek/ct/ss、ML-DSA 签名互验、seed→公钥派生一致、PKCS#8 互通）。已知边界：`--target all` 下 quinn-proto 的 wasm32 专属硬依赖 ring 仍出现（potato 不构建 wasm，无实际影响）。（AI 演绎）
 
+## zstd 内嵌静态资源（`embed-zstd` 默认特性，2026-12-05 落实）
+
+主人要求：cracker-server 内嵌前端资源以 zstd 打包、需要时提取，减小程序体积；本节为 potato 侧通用通道正本口径，既有 `embed_dir!`（rust-embed 原始字节）不变，两通道并存按需选用。（用户要求，机制为 AI 演绎）
+
+- 宏与 feature：`embed_dir_zstd!("目录")`（potato-macro `zstd-embed` feature，宿主侧 zstd C 库压缩，目标产物零 C 依赖；经 potato `embed-zstd` feature forwarding 导出，`embed-zstd` 为 default 集成员、无需任何开关），展开期递归收集目录文件（排序保证展开确定性），逐文件 zstd-19 压缩为字节串字面量静态表；debug 构建（debug_assertions）展开为 `load_embed_zstd_fs` 运行时目录直读（`CARGO_MANIFEST_DIR` 钉绝对路径），保留 rust-embed 式热改体验。（用户要求默认特性 + AI 演绎）
+- 运行时：`potato/src/embed_zstd.rs`——`EmbeddedZstdEntry`（压缩字节 + 原始长度 + `OnceLock` 逐文件解压缓存 + ETag）与 `EmbeddedZstdMap` 装配（`load_embed_zstd`，index.html 父目录键与 `load_embed` 同口径）；解码经 `ruzstd` 0.9（纯 Rust）。管线项 `EmbeddedRouteZstd` 经 `use_embedded_route_zstd` 挂载，请求命中才解压（Arc 共享条目，管线克隆不丢缓存）；ETag 以压缩字节哈希计算（压缩确定性，304 协商全程不解压）；Range/304/412/416 分支与 `EmbeddedRoute` 同构。（AI 演绎）
+- 效果实测（cracker-server musl release）：内嵌 3.8MB 前端资产（含 1MB wasm）二进制再省 2.83MB，UPX 部署体积同降；资产字节级往返一致、Range/304/登录链路功能验证通过。（AI 演绎，2026-12-05 实测）
+
 ## GraphQL（`graphql` feature，2026-12-04 全量落地）
 
 - **用户视角**：`#[potato::graphql]` 标 struct 即查询对象、标 handler 即 GraphQL 端点（必须写在 `#[http_*]` 上面——属性宏自上而下展开，反写定向报错）；`#[potato::graphql]` 标 enum 即 union 类型。handler 返回类型四形态翻译：`User`/`Result<User>`/`Vec<User>`/`Result<Vec<User>>` → `Graphql<T>` 家族，函数体零改写；可选注入 `&GraphqlContext` 形参（声明即可见选择集与参数，豁免 variables 按名提取）。端点即普通 `#[http_get]`/`#[http_post]`，无管线挂载：POST body JSON `{"query","variables","operationName"}`、GET url query 同名参数、GET + `Accept: text/html` 回内嵌单文件 GraphiQL 页。一个路由方法一个 handler——同路径需 POST+GET/WS 双通道时写两个变体 fn（`#[potato::http_get]` 变体承载 GET query 与 WebSocket 升级入口，体内部委托同逻辑；路由按 HTTP 方法精确匹配，WS 升级请求是 GET）。（用户要求 + AI 演绎）

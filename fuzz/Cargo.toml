@@ -9,7 +9,6 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# 与 potato 同源的 httparse 版本，fuzz target 内用它独立复扫原始帧做交叉比对
 httparse = "1.10"
 tokio = { version = "1.53", default-features = false, features = ["io-util"] }
 potato = { path = "../potato", default-features = false, features = ["std", "grpc"] }
@@ -35,7 +34,6 @@ test = false
 doc = false
 bench = false
 
-# 独立于主工作区：自带锁文件与 target 目录
 [workspace]
 
 # 运行方式（须在仓库根目录）：

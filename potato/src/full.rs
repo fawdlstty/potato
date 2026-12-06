@@ -1,6 +1,10 @@
 #[cfg(feature = "acme")]
 #[path = "acme/mod.rs"]
 pub mod acme;
+/// zstd 内嵌静态资源（feature `embed-zstd`）：构建期压缩 + 运行时惰性解压
+#[cfg(feature = "embed-zstd")]
+#[path = "embed_zstd.rs"]
+pub mod embed_zstd;
 #[path = "client/mod.rs"]
 pub mod client;
 #[path = "crypto.rs"]
@@ -21,6 +25,8 @@ pub mod webrtc;
 pub mod grpc;
 
 pub use client::*;
+#[cfg(feature = "embed-zstd")]
+pub use embed_zstd::*;
 pub use global_config::*;
 pub use hipstr;
 pub use inventory;

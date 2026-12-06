@@ -2734,6 +2734,82 @@ pub fn embed_dir(input: TokenStream) -> TokenStream {
     .into()
 }
 
+/// zstd 内嵌目录宏（需 potato `embed-zstd` feature，其转发本 crate 的
+/// `zstd-embed` feature 才会导出）：构建期把目录递归逐文件 zstd 压缩为
+/// 静态字节表，运行时请求首次命中才解压（potato 侧 OnceLock 缓存），
+/// 二进制与内存均以压缩形态持有前端资源。
+///
+/// debug 构建（debug_assertions）展开为运行时目录直读
+/// （`potato::load_embed_zstd_fs`），保留 rust-embed 式「改完即生效」的
+/// 开发体验；release 构建才真正压缩内嵌。
+#[cfg(feature = "zstd-embed")]
+#[proc_macro]
+pub fn embed_dir_zstd(input: TokenStream) -> TokenStream {
+    let path = syn::parse_macro_input!(input as syn::LitStr).value();
+    // 宏展开期 cwd 与 rust-embed 同机制：CARGO_MANIFEST_DIR 指向消费方
+    // crate 目录，相对路径据此解析。
+    let manifest_dir = match std::env::var("CARGO_MANIFEST_DIR") {
+        Ok(v) => v,
+        Err(_) => panic!("embed_dir_zstd!: CARGO_MANIFEST_DIR 不可用"),
+    };
+    let root = std::path::Path::new(&manifest_dir).join(&path);
+    if !root.is_dir() {
+        panic!("embed_dir_zstd!: 目录不存在：{}", root.display());
+    }
+
+    // 递归收集常规文件；相对路径统一 '/'；排序保证展开确定性（增量重建
+    // 与 ETag 稳定的前提）。
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("embed_dir_zstd!: 读目录失败 {}：{e}", dir.display()));
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let rel = p
+                    .strip_prefix(&root)
+                    .unwrap_or_else(|_| p.as_path())
+                    .to_str()
+                    .expect("embed_dir_zstd!: 路径含非 UTF-8 字符")
+                    .replace('\\', "/");
+                files.push((rel, p));
+            }
+        }
+    }
+    files.sort();
+
+    let mut items = Vec::with_capacity(files.len());
+    for (rel, abs) in &files {
+        let data = std::fs::read(abs)
+            .unwrap_or_else(|e| panic!("embed_dir_zstd!: 读文件失败 {}：{e}", abs.display()));
+        let origin_len = data.len() as u64;
+        // level 19：前端文本类资产压缩比接近上限；构建期一次付出，
+        // 3-4MB 量级目录实测亚秒。
+        let compressed = zstd::stream::encode_all(&data[..], 19)
+            .unwrap_or_else(|e| panic!("embed_dir_zstd!: 压缩失败 {}：{e}", abs.display()));
+        let literal = proc_macro2::Literal::byte_string(&compressed);
+        items.push(quote! { (#rel, #literal, #origin_len) });
+    }
+
+    let files_table = quote! { &[#(#items),*] };
+    quote! {{
+        // debug 直读也经 CARGO_MANIFEST_DIR 钉绝对路径（与 rust-embed 动态
+        // 模式同机制），不受运行进程 cwd 影响。
+        #[cfg(debug_assertions)]
+        let inner = potato::load_embed_zstd_fs(concat!(env!("CARGO_MANIFEST_DIR"), "/", #path));
+        #[cfg(not(debug_assertions))]
+        let inner = {
+            static POTATO_EMBED_ZSTD_FILES: &[(&str, &[u8], u64)] = #files_table;
+            potato::load_embed_zstd(POTATO_EMBED_ZSTD_FILES)
+        };
+        inner
+    }}
+    .into()
+}
+
 #[proc_macro_derive(StandardHeader)]
 pub fn standard_header_derive(input: TokenStream) -> TokenStream {
     let root_enum = syn::parse_macro_input!(input as syn::ItemEnum);
