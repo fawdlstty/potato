@@ -15,9 +15,9 @@ exclude = ["src/main.rs"]
 # cargo test --features full
 # cargo +nightly clippy --features full --all-targets -- -D warnings
 # wsl -e bash -lc "cd /mnt/e/GitHub_fa/potato && cargo test --features full"
-# cargo publish -p potato-macro --allow-dirty --registry crates-io
-# cargo publish -p potato-build --allow-dirty --registry crates-io
-# cargo publish -p potato --allow-dirty --registry crates-io
+# cargo publish --allow-dirty --registry crates-io -p potato-macro
+# cargo publish --allow-dirty --registry crates-io -p potato-build
+# cargo publish --allow-dirty --registry crates-io -p potato
 # npm run docs:build
 
 [dependencies]
