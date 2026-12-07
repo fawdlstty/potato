@@ -34,10 +34,16 @@ fn free_port() -> u16 {
 }
 
 /// 轮询等待端口可连（替代固定 sleep 的就绪探测）
+/// 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+/// SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
 async fn wait_port_open(port: u16) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        let attempt = TcpStream::connect(("127.0.0.1", port));
+        if tokio::time::timeout(Duration::from_millis(200), attempt)
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
             return Ok(());
         }
         if tokio::time::Instant::now() > deadline {

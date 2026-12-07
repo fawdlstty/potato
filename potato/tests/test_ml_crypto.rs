@@ -277,9 +277,15 @@ mod tls_mldsa {
             let _ = server.serve_https(&cert_file, &key_file).await;
         });
         // 服务端就绪探测（fail-fast：连不上立即报错）
+        // 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+        // SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
         let mut connected = false;
         for _ in 0..50 {
-            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+            let attempt = tokio::net::TcpStream::connect(&addr);
+            if tokio::time::timeout(std::time::Duration::from_millis(200), attempt)
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
                 connected = true;
                 break;
             }

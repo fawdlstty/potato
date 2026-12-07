@@ -22,10 +22,16 @@ async fn test_handler() -> HttpResponse {
 async fn connect_with_retry(addr: &str) -> anyhow::Result<TcpStream> {
     let mut last_err = None;
     for _ in 0..10 {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => {
+        // 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+        // SYN 会被静默丢弃直到 OS 级超时，不设上限会把重试拖到 ~130s
+        let attempt = TcpStream::connect(addr);
+        match tokio::time::timeout(std::time::Duration::from_millis(200), attempt).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => {
                 last_err = Some(err);
+                sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(_) => {
                 sleep(std::time::Duration::from_millis(50)).await;
             }
         }

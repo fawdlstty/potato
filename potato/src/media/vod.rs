@@ -1115,6 +1115,18 @@ struct TimespansResponse<'a> {
     timespans: Vec<TimespanView<'a>>,
 }
 
+/// VOD 点播端点鉴权钩子（形态照 [`super::hub::MediaHub::play_auth`]）：
+/// 入参为 play 语义 [`MediaRequest`]（protocol
+/// [`MediaProtocol::Vod`]；`list`/`get` 的 path 字段取请求 `path` query
+/// 参数，`hls` 无该参数时留空，url_params 携带全部 query 供钩子按
+/// session 等参数自行裁决），`Err(AuthReject)` 即拒绝。
+pub type VodAuthHook = Arc<
+    dyn Fn(MediaRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AuthReject>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 /// VOD 点播端点处理器（照 [`super::hls::HlsEndpointHandler`] 的
 /// handle_request 同构形态；不匹配返回 None 回落管线）：
 /// - `GET {mount}/list?path={app}/{stream}[&start&end]` —— timespans
@@ -1124,17 +1136,38 @@ struct TimespansResponse<'a> {
 ///   窗口相交的段按序拼接，session 型 = 完整文件不裁剪）；
 /// - `GET {mount}/hls?session={会话目录}` —— HLS-VOD playlist
 ///   （`application/vnd.apple.mpegurl`）。
+///
+/// 可选鉴权：经 [`Self::with_auth`] 构造时，在方法与挂载路由判定后、
+/// 业务处理前过 [`VodAuthHook`]，拒绝按 [`AuthReject::status`] 原样透出
+/// （403 无效 / 410 过期）。
 pub struct VodEndpointHandler {
     source: VodSource,
     mount: String,
+    /// 可选鉴权钩子（[`Self::new`] 为 None，[`Self::with_auth`] 在位）
+    auth: Option<VodAuthHook>,
 }
 
 impl VodEndpointHandler {
-    /// 构造（mount 归一化：补前导 '/'、去尾 '/'）
+    /// 构造（mount 归一化：补前导 '/'、去尾 '/'；无鉴权）
     pub fn new(source: VodSource, mount: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             source,
             mount: normalize_mount(&mount.into()),
+            auth: None,
+        })
+    }
+
+    /// 构造带鉴权钩子的端点（钩子形态见 [`VodAuthHook`]；mount 归一化同
+    /// [`Self::new`]）。
+    pub fn with_auth(
+        source: VodSource,
+        mount: impl Into<String>,
+        auth_hook: VodAuthHook,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            mount: normalize_mount(&mount.into()),
+            auth: Some(auth_hook),
         })
     }
 
@@ -1143,23 +1176,50 @@ impl VodEndpointHandler {
         &self.source
     }
 
-    /// 管线挂载入口：非 GET / 挂载外 / 非 list/get/hls 路由 → None 回落
+    /// 管线挂载入口：非 GET / 挂载外 / 非 list/get/hls 路由 → None 回落；
+    /// 在位鉴权钩子在路由判定后、业务处理前执行（见 [`Self::with_auth`]），
+    /// 未知路由不消耗鉴权直接回落
     pub async fn handle_request(&self, req: &mut HttpRequest) -> Option<HttpResponse> {
         if req.method != HttpMethod::GET {
             return None;
         }
         let rel = strip_mount(&self.mount, req.url_path.as_str())?;
+        if !matches!(rel, "list" | "get" | "hls") {
+            return None;
+        }
         let params: HashMap<String, String> = req
             .url_query
             .iter()
             .map(|(k, v)| (k.as_str().to_string(), v.as_str().to_string()))
             .collect();
-        match rel {
-            "list" => Some(self.handle_list(&params)),
-            "get" => Some(self.handle_get(&params)),
-            "hls" => Some(self.handle_hls(&params)),
-            _ => None,
+        if let Some(auth) = &self.auth {
+            if let Err(reject) = self.check_auth(auth, &params, req).await {
+                return Some(text_response(reject.reason, reject.status));
+            }
         }
+        Some(match rel {
+            "list" => self.handle_list(&params),
+            "get" => self.handle_get(&params),
+            _ => self.handle_hls(&params),
+        })
+    }
+
+    /// 鉴权钩子调用：play 语义 MediaRequest，path 取 `path` query 参数
+    /// （`hls` 无该参数留空，钩子经 url_params 的 session 自行裁决），
+    /// query 全量进 url_params、对端地址进 remote_addr。
+    async fn check_auth(
+        &self,
+        auth: &VodAuthHook,
+        params: &HashMap<String, String>,
+        req: &HttpRequest,
+    ) -> Result<(), AuthReject> {
+        let mut mreq = MediaRequest::play(
+            params.get("path").map(String::as_str).unwrap_or(""),
+            MediaProtocol::Vod,
+        );
+        mreq.url_params = params.clone();
+        mreq.remote_addr = req.client_addr;
+        auth(mreq).await
     }
 
     /// /list：timespans JSON

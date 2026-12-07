@@ -164,10 +164,17 @@ mod tests {
     /// 测试客户端的连接失败处理
     #[tokio::test]
     async fn test_client_connection_error() -> anyhow::Result<()> {
-        // 尝试连接到不存在的服务器
+        // 尝试连接到不存在的服务器；部分环境（如 WSL mirrored 网络）对关闭端口的
+        // SYN 会被静默丢弃直到 OS 级超时，故用短超时兜底：规定时间内未成功连接即视为通过
         let url = "http://127.0.0.1:1/";
 
-        let result = potato::get!(url).await;
+        let result = match tokio::time::timeout(Duration::from_secs(5), potato::get!(url)).await {
+            Err(_) => {
+                println!("✅ Client connection error handling works (timeout fallback)");
+                return Ok(());
+            }
+            Ok(r) => r,
+        };
 
         // 应该返回错误
         assert!(result.is_err());

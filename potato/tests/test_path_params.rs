@@ -62,9 +62,15 @@ async fn start_server() -> anyhow::Result<String> {
     };
     // 就绪探测：connect 成功才证明本 server 真在 accept；10 测试并发
     // spawn 时固定 sleep 不够稳（Connection refused 竞速）
+    // 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+    // SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
     let mut ready = false;
     for _ in 0..250 {
-        if std::net::TcpStream::connect(server_addr.as_str()).is_ok() {
+        let attempt = tokio::net::TcpStream::connect(server_addr.as_str());
+        if tokio::time::timeout(Duration::from_millis(200), attempt)
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
             ready = true;
             break;
         }

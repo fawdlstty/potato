@@ -1,8 +1,11 @@
 //! RTMP 独立 TCP 监听（非 HTTP path 体系，端口即挂载点）。
 //!
-//! 形态：`TcpListener::bind` + accept 循环 + 每连接一个 tokio 任务，永不
-//! 返回（bind 失败除外）；`HttpServer::serve_rtmp` 由主会话以 [`serve`]
-//! 自由函数接线。连接内部分工：
+//! 形态：类型化三件套 [`RtmpServer`]（`new` / `configure` /
+//! `shutdown_signal` / `set_shutdown_grace` / `serve`）——bind + accept
+//! 循环 + 每连接一个 tokio 任务，select shutdown 信号；退出时广播排空
+//! 信号（连接读循环随即收尾），等待至多 grace 时长后强制终止残留连接。
+//! 旧 [`serve`] / [`serve_with_config`] 自由函数保留为 deprecated 薄别名
+//! 转发 [`RtmpServer::serve`]。连接内部分工：
 //! - 读循环：带 read timeout 地读字节 → [`RtmpSession::handle_bytes`]
 //!   （协议核，含握手）→ 事件驱动 hub publish/subscribe 等 async 裁决 →
 //!   `take_output` 写出；
@@ -12,18 +15,19 @@
 //!   `play_packet` 编码（每轨首包前自动带序列头）→ 出流通道；发布者下线
 //!   时发 StreamEof user control 后结束。
 //!
-//! 限制：max_connections 用 AtomicUsize 守护（超限直接断）；解析错误
-//! 一律 Err 断连；读超时（默认 30s 无数据）断开。
+//! 限制：max_connections 用连接任务表守护（超限直接断）；解析错误一律
+//! Err 断连；读超时（默认 30s 无数据）断开。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::session::{PublishOutcome, RtmpSession, SessionEvent};
@@ -39,9 +43,9 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 /// 播放泵起流前轨道表就绪等待（发布早期 add_track 未完成时兜底）
 const TRACKS_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// RTMP 服务器配置
+/// RTMP 服务器配置（[`RtmpServer::configure`] 的回调入参）
 #[derive(Clone, Debug)]
-pub struct RtmpServerConfig {
+pub struct RtmpConfig {
     /// 读超时（秒；无数据超时断开）
     pub read_timeout_secs: u64,
     /// 最大并发连接数（超限直接断）
@@ -50,25 +54,190 @@ pub struct RtmpServerConfig {
     pub max_chunk_size: u32,
     /// 单条消息长度上限（超限断连）
     pub max_message_size: usize,
+    /// 推流鉴权便捷开关：true 时推流（publish）必须携带合法鉴权参数——
+    /// URL 签名 `auth=...`（[`crate::media::verify_url`] 按 [`auth_secret`]
+    /// 校验；签名 message = `"{expire:x}:{path}"`，path 为 "app/stream"，
+    /// 不绑 IP），缺参/签名不符按 403、过期按 410 语义拒绝。与 hub 级
+    /// `publish_auth` 钩子并存：先本便捷校验后 hub 裁决。拉流（play）不经
+    /// 本开关，鉴权走 hub 的 `play_auth` 钩子。
+    pub require_publish_auth: bool,
+    /// URL 签名密钥（nginx secure_link 语义，[`crate::media::sign_url`]
+    /// 签发）；`require_publish_auth = true` 时必须配置，否则
+    /// [`RtmpServer::serve`] 启动即报错
+    pub auth_secret: Option<String>,
 }
 
-impl Default for RtmpServerConfig {
+impl Default for RtmpConfig {
     fn default() -> Self {
         Self {
             read_timeout_secs: 30,
             max_connections: 1024,
             max_chunk_size: 4096,
             max_message_size: 16 * 1024 * 1024,
+            require_publish_auth: false,
+            auth_secret: None,
         }
     }
 }
 
-/// 连接计数守护（任务结束自动减一）
-struct ConnGuard(Arc<AtomicUsize>);
+/// 旧配置名（deprecated 薄别名，引导迁移至 [`RtmpConfig`]）
+#[deprecated(note = "renamed to `RtmpConfig`")]
+pub type RtmpServerConfig = RtmpConfig;
+
+/// RTMP 类型化服务器三件套（`new` / `configure` / `shutdown_signal` /
+/// `set_shutdown_grace` / `serve`）：独立 TCP 监听 + 优雅关闭——收到
+/// shutdown 信号即停止 accept、广播排空信号让已连连接走统一收尾路径
+/// （断播放泵、发布句柄 Drop 流下线、关写通道），等待至多 grace 时长后
+/// 强制终止残留连接。生命周期方法形态与 [`crate::HttpServer`] 对齐。
+pub struct RtmpServer {
+    addr: String,
+    config: RtmpConfig,
+    shutdown_signal: Option<oneshot::Receiver<()>>,
+    shutdown_grace: Duration,
+    serving: bool,
+}
+
+impl RtmpServer {
+    /// 新建 RTMP 服务器（默认配置：读超时 30s / 最大连接 1024 / chunk
+    /// 上限 4096 / 消息上限 16MB / 推流鉴权关 / 排空上限 30s）
+    pub fn new(addr: impl Into<String>) -> Self {
+        Self {
+            addr: addr.into(),
+            config: RtmpConfig::default(),
+            shutdown_signal: None,
+            shutdown_grace: Duration::from_secs(30),
+            serving: false,
+        }
+    }
+
+    /// 配置（收 Fn 可重复调，与 [`crate::HttpServer::configure`] 同构）；
+    /// serving 中不可改
+    pub fn configure(&mut self, callback: impl Fn(&mut RtmpConfig)) -> anyhow::Result<()> {
+        if self.serving {
+            anyhow::bail!("server configuration cannot be changed while serving");
+        }
+        callback(&mut self.config);
+        Ok(())
+    }
+
+    /// 注册一次性 shutdown 信号（对齐 [`crate::HttpServer::shutdown_signal`]：
+    /// 重复注册报错）；`serve` 收到信号后进入 grace 排空并正常返回
+    pub fn shutdown_signal(&mut self) -> anyhow::Result<oneshot::Sender<()>> {
+        if self.shutdown_signal.is_some() {
+            anyhow::bail!("signal already set");
+        }
+        let (tx, rx) = oneshot::channel();
+        self.shutdown_signal = Some(rx);
+        Ok(tx)
+    }
+
+    /// 设置优雅关闭排空等待上限（超时强制终止残留连接）
+    pub fn set_shutdown_grace(&mut self, grace: Duration) {
+        self.shutdown_grace = grace;
+    }
+
+    /// bind + accept 循环 + select shutdown 信号，bind 失败返回 Err；注册
+    /// shutdown 信号时退出即正常返回（排空已连连接），否则永不返回
+    pub async fn serve(&mut self, hub: MediaHub) -> anyhow::Result<()> {
+        if self.serving {
+            anyhow::bail!("server is already serving");
+        }
+        // 便捷鉴权一致性：开关开启而无 secret，启动即报错（而非运行期静默放行）
+        if self.config.require_publish_auth && self.config.auth_secret.is_none() {
+            anyhow::bail!("require_publish_auth is enabled but auth_secret is not configured");
+        }
+        let listener = TcpListener::bind(&self.addr).await?;
+        self.serving = true;
+        let shutdown = self.shutdown_signal.take();
+        let grace = self.shutdown_grace;
+        let config = self.config.clone();
+        // 连接任务表（id → JoinHandle）：max_connections 计数 + 排空时统一收尸
+        let conns = Arc::new(Mutex::new(HashMap::<u64, JoinHandle<()>>::new()));
+        let (drain_tx, drain_rx) = watch::channel(false);
+        // shutdown 臂：无信号永久挂起（accept 循环永不返回语义）；oneshot
+        // 的 Future 只实现于 owned Receiver，故一次性 move 进独立 future
+        let mut shutdown_fut = std::pin::pin!(async move {
+            match shutdown {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        });
+        let mut next_conn_id = 0u64;
+        loop {
+            let accept = listener.accept();
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_fut => break,
+                pair = accept => match pair {
+                    Ok((stream, peer)) => {
+                        if lock_table(&conns).len() >= config.max_connections {
+                            // 超限直接断（不读不写，对端表现为连接立即关闭）
+                            drop(stream);
+                            continue;
+                        }
+                        let id = next_conn_id;
+                        next_conn_id += 1;
+                        let hub = hub.clone();
+                        let config = config.clone();
+                        let drain_rx = drain_rx.clone();
+                        let table = Arc::clone(&conns);
+                        let handle = tokio::spawn(async move {
+                            let _guard = ConnGuard { id, table };
+                            handle_connection(stream, peer, hub, config, drain_rx).await;
+                        });
+                        // spawn 与 insert 之间任务若已跑完（极端时序），
+                        // 排空时对已完成句柄 await 同样立即返回，无死等风险
+                        lock_table(&conns).insert(id, handle);
+                    }
+                    Err(_) => continue,
+                },
+            }
+        }
+
+        // ---- 优雅排空：广播 drain（各连接读循环随即收尾），等待至多
+        // grace 后强制终止残留任务 ----
+        let _ = drain_tx.send(true);
+        drop(listener);
+        let mut handles: Vec<JoinHandle<()>> = {
+            let mut table = lock_table(&conns);
+            table.drain().map(|(_, h)| h).collect()
+        };
+        if !handles.is_empty() {
+            let wait = async {
+                for h in handles.iter_mut() {
+                    let _ = h.await;
+                }
+            };
+            let _ = tokio::time::timeout(grace, wait).await;
+            // 超时未排空的残留连接强制终止（尽力优雅的兜底）
+            for h in handles {
+                h.abort();
+            }
+        }
+        self.serving = false;
+        Ok(())
+    }
+}
+
+/// 连接任务表锁毒化时取回内部数据继续工作（临界区内只有无 panic 风险的
+/// 表操作）
+type ConnTable = HashMap<u64, JoinHandle<()>>;
+
+fn lock_table(table: &Mutex<ConnTable>) -> MutexGuard<'_, ConnTable> {
+    table.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// 连接计数守护（任务结束自动自摘出表）
+struct ConnGuard {
+    id: u64,
+    table: Arc<Mutex<ConnTable>>,
+}
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        lock_table(&self.table).remove(&self.id);
     }
 }
 
@@ -76,6 +245,24 @@ impl Drop for ConnGuard {
 enum Control {
     Continue,
     Close,
+}
+
+/// RTMP 独立 TCP 监听（旧自由函数形态，deprecated 薄别名）：转发
+/// [`RtmpServer::serve`]，引导迁移至类型化三件套 `RtmpServer::new(addr)`
+/// + `serve(hub)`。
+#[deprecated(note = "use `RtmpServer::new(addr).serve(hub)` instead")]
+pub async fn serve(addr: &str, hub: MediaHub) -> anyhow::Result<()> {
+    RtmpServer::new(addr).serve(hub).await
+}
+
+/// 带配置形态的 RTMP 独立 TCP 监听（旧自由函数形态，deprecated 薄别名）：
+/// 转发 [`RtmpServer::serve`]，引导迁移至 `RtmpServer::new(addr)` +
+/// `configure`（收 Fn 可重复调，细粒度配置不再依赖自由函数传参）。
+#[deprecated(note = "use `RtmpServer::new(addr)` + `configure` instead")]
+pub async fn serve_with_config(addr: &str, hub: MediaHub, config: RtmpConfig) -> anyhow::Result<()> {
+    let mut server = RtmpServer::new(addr);
+    server.config = config;
+    server.serve(hub).await
 }
 
 /// 每连接业务状态（协议核之外的 async 侧持有物）
@@ -91,54 +278,18 @@ struct ConnState {
     out_tx: mpsc::Sender<Vec<u8>>,
     /// 对端地址（hub 鉴权上下文用）
     remote: SocketAddr,
+    /// 推流便捷鉴权密钥（require_publish_auth 开启时 Some；None = 跳过
+    /// server 级校验，径走 hub 钩子）
+    publish_auth_secret: Option<String>,
 }
 
-/// RTMP 独立 TCP 监听（默认配置：读超时 30s / 最大连接 1024 / chunk 上限
-/// 4096 / 消息上限 16MB）。bind 失败返回 Err；其余情况永不返回。
-pub async fn serve(addr: &str, hub: MediaHub) -> anyhow::Result<()> {
-    serve_with_config(addr, hub, RtmpServerConfig::default()).await
-}
-
-/// 带配置形态的 RTMP 独立 TCP 监听
-pub async fn serve_with_config(
-    addr: &str,
-    hub: MediaHub,
-    config: RtmpServerConfig,
-) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
-    let conns = Arc::new(AtomicUsize::new(0));
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
-        if conns.load(Ordering::Relaxed) >= config.max_connections {
-            // 超限直接断（不读不写，对端表现为连接立即关闭）
-            drop(stream);
-            continue;
-        }
-        conns.fetch_add(1, Ordering::Relaxed);
-        let hub = hub.clone();
-        let conns = conns.clone();
-        let config = config.clone();
-        tokio::spawn(async move {
-            let _guard = ConnGuard(conns);
-            handle_connection(stream, peer, hub, config).await;
-        });
-    }
-}
-
-/// 锁毒化时取回内部数据继续工作（临界区内只有无 panic 风险的编解码）
-fn lock_session(session: &Mutex<RtmpSession>) -> MutexGuard<'_, RtmpSession> {
-    session.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// 单连接处理：读循环 + 事件泵 + 清理
+/// 单连接处理：读循环（select 排空信号）+ 事件泵 + 清理
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
     hub: MediaHub,
-    config: RtmpServerConfig,
+    config: RtmpConfig,
+    mut drain: watch::Receiver<bool>,
 ) {
     stream.set_nodelay(true).ok();
     let session = Arc::new(Mutex::new(RtmpSession::with_limits(
@@ -164,14 +315,27 @@ async fn handle_connection(
         pump: None,
         out_tx: out_tx.clone(),
         remote: peer,
+        publish_auth_secret: if config.require_publish_auth {
+            config.auth_secret
+        } else {
+            None
+        },
     };
     let read_timeout = Duration::from_secs(config.read_timeout_secs.max(1));
     let mut buf = vec![0u8; READ_BUFFER_SIZE];
     loop {
-        let n = match tokio::time::timeout(read_timeout, rd.read(&mut buf)).await {
-            // 对端关闭 / IO 错误 / 读超时 → 断开
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(n)) => n,
+        // server 优雅关闭广播到达即收尾（biased：drain 优先于读，排空
+        // 不等对端下一个字节）；send(false) 理论不发生，同样按收尾处理
+        let n = tokio::select! {
+            biased;
+            _ = drain.changed() => break,
+            read = tokio::time::timeout(read_timeout, rd.read(&mut buf)) => {
+                // 对端关闭 / IO 错误 / 读超时 → 断开
+                match read {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                }
+            }
         };
         let events = {
             let mut s = lock_session(&session);
@@ -213,6 +377,11 @@ async fn handle_connection(
     let _ = writer.await;
 }
 
+/// 锁毒化时取回内部数据继续工作（临界区内只有无 panic 风险的编解码）
+fn lock_session(session: &Mutex<RtmpSession>) -> MutexGuard<'_, RtmpSession> {
+    session.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// 事件处理：协议核事件 → async 业务裁决（hub publish/subscribe 等）
 async fn process_event(
     state: &mut ConnState,
@@ -245,6 +414,23 @@ async fn process_event(
             let mut req = MediaRequest::publish(path, MediaProtocol::Rtmp);
             req.url_params = url_params;
             req.remote_addr = Some(state.remote);
+            // server 便捷鉴权（URL 签名）先于 hub 钩子裁决；拒绝形态与
+            // hub 拒绝分支一致：onStatus Rejected 后断连
+            if let Some(secret) = state.publish_auth_secret.as_deref() {
+                if let Err(rej) = crate::media::verify_url(&req.url_params, secret, &req.path, None)
+                {
+                    {
+                        let mut s = lock_session(session);
+                        s.respond_publish_status(
+                            transaction_id,
+                            "NetStream.Publish.Rejected",
+                            &rej.reason,
+                        );
+                        s.close(&format!("publish rejected: {rej}"));
+                    }
+                    return Control::Close;
+                }
+            }
             match state.hub.publish(&req).await {
                 Ok(publisher) => {
                     {

@@ -42,6 +42,12 @@ pub mod graphql;
 #[cfg(feature = "webfinger")]
 pub mod webfinger;
 
+/// DNS 查询统一模块（feature = "dns"）：服务端 `#[potato::dns_query]`
+/// DoH 端点宏 + 客户端 `dns_query!`（`dns://` 标准 DNS 与 `http(s)://`
+/// DoH 同入口）
+#[cfg(feature = "dns")]
+pub mod dns;
+
 /// AI 基础协议层（feature = "ai"）：四种直连 LLM 协议客户端、服务端
 /// SSE/NDJSON 流发射器与 Chat Completions 透传中继
 #[cfg(feature = "ai")]

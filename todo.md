@@ -1,8 +1,8 @@
 # potato 协议扩充调研（protocol.md）
 
-调研日期：2026-12-02。目的：盘点 potato 尚未支持、但可经「引入第三方库」或「直接手写代码」扩充的基于 HTTP 的协议，供主人勾选取舍。（AI 演绎，待主人检查）
+调研日期：2026-12-02；最近核对 2026-12-07（已实现条目随落实移除，正本口径见 design.md 对应节——已移除：JSON-RPC/WebFinger/HLS 及 0.5.2 的 GraphQL、`ai` feature 的 OpenAI 兼容协议层）。（AI 演绎，待主人检查）
 
-每条字段：**是什么** → **实现方式**（依赖库 / 手写要点，含服务端/客户端侧向）→ **依托设施**（potato 现有哪块能力）→ **规模与建议**（小/中/大 = 工程量；高/中/低 = 优先级建议）。crate 名称/版本/活跃度均经 crates.io 实地核实（2026-12-02）。
+每条字段：**是什么** → **实现方式**（依赖库 / 手写要点，含服务端/客户端侧向）→ **依托设施**（potato 现有哪块能力）→ **规模与建议**（小/中/大 = 工程量；高/中/低 = 优先级建议）。crate 名称/版本/活跃度均经 crates.io 实地核实（2026-12-02 / 新增条目 2026-12-07）。
 
 ## 一、地基类（HTTP 核心能力补全，多项协议的前置条件）
 
@@ -12,12 +12,6 @@
 - 规模：小（库解锁后）。建议：中——被动等待上游。
 
 ## 二、RPC / 数据交换类
-
-### 5. GraphQL over HTTP
-- 是什么：单一端点查询语言，POST/GET + `application/json`，服务端主流为 async-graphql。
-- 实现：依赖 `async-graphql`（7.2.1，8.0 在 rc，2026-12 核实极活跃）——核心层框架无关，`async_graphql::http` 模块自带 `receive_body`/查询串解析/graphql-transport-ws 帧协议助手，axum/poem 集成只是薄适配，嵌入 potato 顺理成章；客户端 `graphql-client`（0.16.1，成熟，codegen 模式无传输绑定）。
-- 依托：SSE/WS（可顺带支持 Subscription）。
-- 规模：中。建议：中-高——现代 API 生态主力，但引入较重的依赖树需主人权衡。
 
 ### 6. XML-RPC
 - 是什么：XML 信封的 RPC 前辈（WordPress pingback、部分遗留系统仍在用）。
@@ -47,9 +41,10 @@
 
 ## 三、RFC 标准类
 
-### 11. DoH（DNS over HTTPS，RFC 8484 + JSON API）
+### 11. DoH（DNS over HTTPS，RFC 8484 + JSON API）——wire/DoH/标准 DNS 已落实（2026-12-07，见 design.md「DNS 查询统一」节），余项：Google/Cloudflare 风格 JSON 端点
 - 是什么：DNS 查询走 HTTPS（`application/dns-message` wire 格式 POST/GET + Google/Cloudflare 风格 JSON 端点）。
-- 实现：DNS wire 编解码依赖 `hickory-proto`（hickory-server 0.26.4 家族，2026-11 活跃）；注意 hickory-server 的 DoH 是其自建 h2/TLS 监听形态（hickory-net）非 handler trait，不可嵌入——正确做法是拿 hickory-proto 做报文编解码、RFC 8484 的 HTTP 包装手写（一个 POST/GET handler + content-type 判别，极薄）。DoH JSON API 无现成嵌入库（doh-proxy 同样自带 TLS 只能参考），手写极简。
+- 已落实：`dns` feature 自研 wire 编解码（未引 hickory-proto，覆盖 A/AAAA/CNAME/NS/PTR/TXT/MX/SRV/Raw）；`#[potato::dns_query]` 宏标注端点 + `potato::dns_query`/`dns_query_records` 客户端（dns:// 与 http(s):// 同入口）+ `DnsServer` 三件套（UDP+TCP 标准监听），三形态共用同一 handler。
+- 余项：DoH JSON API（`application/dns-json`，无现成嵌入库，手写极简）。
 - 依托：普通路由、TLS。
 - 规模：小-中。建议：高——隐私 DNS 需求大，实现面窄。
 
@@ -127,7 +122,7 @@
 ### 25. Nostr（NIP-01 relay / NIP-96 HTTP 文件存储 / NIP-05 身份）
 - 是什么：去中心化社交协议——WS relay（JSON 事件流）、HTTP 文件上传、WebFinger 式身份发现。
 - 实现：事件编解码/Schnorr 签名依赖 `nostr`/`nostr-sdk`（0.45.7，2026-11 活跃）；relay server 构建库已并入 nostr-sdk（独立 nostr-relay-builder 已 RUSTSEC-2026-0237 停维），WS relay 端点挂 potato 自己写；**NIP-96（HTTP 文件存储）在 nostr crate 的 NIP 模块中不存在，服务端需完全手写**（nip94 仅有元数据形态）。
-- 依托：WebSocket（relay）、tus/Range（NIP-96 上传可借用）、WebFinger（NIP-05）。
+- 依托：WebSocket（relay）、tus/Range（NIP-96 上传可借用）、WebFinger（NIP-05，已落实，potato `webfinger` feature）。
 - 规模：中。建议：中。
 
 ### 26. AT Protocol（Bluesky）
@@ -151,16 +146,16 @@
 - 实现：手写，极简。
 - 规模：小。建议：低。
 
+### 43. Webmention（W3C）
+- 是什么：IndieWeb 互聊协议（A 页面提及 B → POST 通知 B 端点，B 异步校验 source 页面确有链接后处理），与 Micropub/WebSub 同族。
+- 实现：手写，极薄（接收端点 POST source/target + 源页面抓取校验 + 处理队列；发送端 = 通知对方 endpoint 发现）。
+- 依托：普通路由、客户端抓取（页面校验用）。
+- 规模：小。建议：低-中。
+
 ### 30. CloudEvents（CNCF）HTTP Binding
 - 是什么：事件信封标准（binary/content-mode 两种 HTTP 绑定），跨系统事件互操作。
 - 实现：`cloudevents-sdk`（0.9.0，官方 SDK，发版慢但可用）核心含 Event 类型 + HTTP Protocol Binding + JSON 格式，框架集成全走 feature 与框架解耦良好，自定义框架直接用核心 HTTP binding 手动桥接；或纯手写（一组约定头 + JSON 载荷）。
 - 规模：小。建议：中。
-
-### 31. OpenAI 兼容推理 API（事实标准）
-- 是什么：LLM 推理服务事实标准（`/v1/chat/completions` + SSE 流式 + `/v1/models` 等），vLLM/llama.cpp/Ollama/各类网关全部兼容此形态。
-- 实现：手写（SSE 已有，DTO 用 `async-openai` 类型 crate 或手写 serde 结构）。
-- 依托：SSE、serde_json、路由。
-- 规模：小-中。建议：高——AI 时代部署面最广的"协议"。
 
 ## 六、运维 / 基础设施类
 
@@ -178,13 +173,13 @@
 
 ### 34. OCI Distribution Spec（自建容器镜像仓库）
 - 是什么：docker/k8s 拉取镜像的 registry HTTP API v2（manifest/blob/分块上传），docker/k3s/kind 可直连。
-- 实现：类型层用 `oci-spec`（0.10.0，youki-dev 维护，活跃，含 image/runtime/distribution 三模块，成熟）；server 侧路由/registry 实现库不存在，端点按 spec 手写，blob 存储接 tus 同款 Storage trait 思路。
+- 实现：类型层用 `oci-spec`（0.10.0，youki-dev 维护，活跃，含 image/runtime/distribution 三模块，成熟）；server 侧路由/registry 实现库不存在，端点按 spec 手写，blob 存储参照已落地的 tus `TusStorage` trait 形态。
 - 依托：tus 的存储抽象经验、Range（blob 分块）、ETag。
 - 规模：中-大。建议：中-高——自托管基础设施刚需。
 
 ### 35. S3 兼容 API
 - 是什么：AWS S3 REST API（SigV4 验签 + 对象/桶操作 + 分块上传），rclone/minio/boto/所有云工具的通用方言。
-- 实现：关键发现——`s3s`（0.17.0，2026-09 活跃，近 90 天下载 110 万级）是 hyper service 形态的 S3 兼容 server 框架（操作路由 + smithy 生成类型 + `s3s-sigv4`/`s3s-sigv2` 验签 + `s3s-fs` 参考实现），嵌入只需适配层；`aws-sigv4`（1.6.6，可独立于全 SDK）仅有签名 API 无服务端验签，只适合做备选。分块上传+Range+ETag 是前置（Range/ETag 已入基线）。
+- 实现：关键发现——`s3s`（0.17.0，2026-09 活跃，近 90 天下载 110 万级）是 hyper service 形态的 S3 兼容 server 框架（操作路由 + smithy 生成类型 + `s3s-sigv4`/`s3s-sigv2` 验签 + `s3s-fs` 参考实现），嵌入只需适配层；`aws-sigv4`（1.6.6，可独立于全 SDK）仅有签名 API 无服务端验签，只适合做备选。前置全部满足：Range/ETag/multipart/tus 断点续传已入基线，media 的 URL 签名（HMAC secure_link 语义）可作 SigV4 验签参照。
 - 依托：Range（地基）、ETag、multipart、signatures 经验。
 - 规模：中-大（有 s3s 兜底）。建议：高（价值最大）——主人定优先级。
 
@@ -201,7 +196,7 @@
 
 ### 38. OIDC Provider 端点族（OAuth 2.0 / OpenID Connect 发行侧）
 - 是什么：自建 SSO 的发行端点（authorize/token/jwks/userinfo/revoke/introspection/discovery）。
-- 实现：**server 侧生态基本空白**（核实：`oauth2` 5.0.0/`openidconnect` 4.1.0 均只有 client；`oxide-auth` 0.6.1 是半停滞的 OAuth2 server 框架且无 OIDC）——手写发行端点，JWT 依赖已在（jsonwebtoken）、JWKS 即 JSON；PKCE/client 凭据流简单，完整规范面较大。
+- 实现：**server 侧生态基本空白**（核实：`oauth2` 5.0.0/`openidconnect` 4.1.0 均只有 client；`oxide-auth` 0.6.1 是半停滞的 OAuth2 server 框架且无 OIDC）——手写发行端点，JWT 已在（自研 `potato::jwt`，见 design.md 加密后端节）、JWKS 即 JSON；PKCE/client 凭据流简单，完整规范面较大。
 - 依托：JWT、signatures、ACME 的密钥管理经验。
 - 规模：中。建议：高——potato 做应用框架的自然延伸。
 
@@ -216,6 +211,18 @@
 - 实现：手写（REST 约定 + 锁语义）。
 - 规模：小-中。建议：中-低（自托管办公套件场景实用）。
 
+### 44. SAML 2.0 Web Browser SSO（IdP/SP 两侧 binding）
+- 是什么：企业 SSO 另一支柱（与第 38 项 OIDC 同场景成对，Okta/Auth0/AzureAD 均双支持）——HTTP-Redirect binding（deflate+base64 URL 参数）与 HTTP-POST binding（XML 信封 + XMLSig 签名）+ metadata 交换；教育机构老牌 CAS（ticket 校验，纯 HTTP 极薄）属同场景轻量替代。
+- 实现：手写为主。Rust 生态 `samael`（0.0.22，2026-07 更新，下载百万级）是唯一可用库但 0.0.x API 不稳且**依赖 openssl C 绑定**（XMLSig 走 openssl，与 potato aws-lc/ring 纯 Rust 线冲突）；纯 Rust XMLSig 生态薄（`bergshamra-core`/`bergshamra-xml` 新库 2026-12 活跃可观察）。Redirect binding 手写极薄（deflate+base64），POST binding 的签名验证是主要工程量。
+- 依托：ACME 的 XML 经验（x509-parser）、signatures feature 签名体系经验、路由。
+- 规模：中-大（POST binding 全量）。建议：中-低（企业对接需求出现时再做）。
+
+### 45. 包管理 registry API（Cargo sparse index / PyPI PEP 503 / npm / Helm ChartMuseum）
+- 是什么：语言包管理器 registry 的 HTTP 形态（自托管镜像仓/私有源刚需）——Cargo sparse index（静态 JSON 文件 + 特定 Content-Type/头约定）、PEP 503 simple（静态 HTML 锚点页）、npm registry（REST + tarball 发布语义）、Helm ChartMuseum（REST + tgz）。
+- 实现：手写。Cargo sparse 与 PEP 503 本质是静态文件服务+约定头，极薄（potato 自身就是 Cargo 用户可直接自举）；npm/Helm 语义较厚（上传/认证/迭代版本元数据）。
+- 依托：静态路由、Range（tarball 下载）、tus（大包上传可借用）、signatures（认证）。
+- 规模：小-中。建议：中。
+
 ## 七、媒体类
 
 ### 42. Icecast Source 协议
@@ -226,7 +233,8 @@
 
 ## 八、简注：评估过但不列为目标的
 
-- **RTSP/RTP**：类 HTTP 语法但传输语义不同，非 HTTP 协议；直播路线 potato 已走 WebRTC/WHIP。
+- **RTSP/RTP 服务器侧**：类 HTTP 语法但传输语义不同，非 HTTP 协议；RTSP 拉流代理（相机转投）已随 media feature 落地（design.md 流媒体节），面向相机推流的 RTSP listener 未做，有需求再议。
+- **SRT**：UDP 流媒体传输协议（非 HTTP），srt-rs 约六年零维护，已拍板不排期、保持观察（design.md 流媒体节）。
 - **原生 MQTT / AMQP / CoAP**：非 HTTP 传输（MQTT-over-WS 已单独列出）。
 - **Chromecast CASTV2**：自定义 TLS 帧协议，仅握手沾 HTTP。
 - **UPnP/DLNA、AirPlay/RAOP**：SOAP 型控制面 + vendor/逆向协议，工程量与受众不匹配，NAS 场景有需求再议。
@@ -235,12 +243,11 @@
 - **SockJS**：WebSocket 普及后已无增量价值。
 - **RSS/Atom/JSON Feed**：内容格式而非协议，静态服务即可承载。
 - **NTP-HTTP / Roughtime**：无主流标准形态。
-- **GraphQL Subscription over WS**：不是独立协议，随第 5 项顺带。
 
 ## 九、优先级速览（建议，待主人定夺）
 
 | 优先级 | 协议 |
 |---|---|
-| 高 | DoH（11）、OpenAI 兼容 API（31）、OTLP（32）、OIDC Provider（38）、CalDAV/CardDAV（18/19，dav-server 已内置支持） |
-| 中 | GraphQL（5）、WebPush（13）、WebSub（14）、Socket.IO（21）、STOMP（22）、Nostr（25）、AT Protocol（26）、ActivityPub（27，AGPL 许可证需先定夺）、CloudEvents（30）、Prometheus Remote Write（33）、OCI Distribution（34）、SCIM（37）、WebAuthn（39）、gRPC-JSON transcoding（8） |
-| 低 | XML-RPC（6）、SOAP（7）、OData（9）、xDS（10）、OHTTP（15）、OCSP（16）、EST（17）、JMAP（20）、MQTT over WS（23）、SignalR（24）、Matrix AppService（28）、Micropub（29）、IPP（36）、WOPI（40）、Icecast（42）、RFC 9220（2，待上游） |
+| 高 | DoH（11）、OTLP（32）、OIDC Provider（38）、CalDAV/CardDAV（18/19，dav-server 已内置支持） |
+| 中 | WebPush（13）、WebSub（14）、Socket.IO（21）、STOMP（22）、Nostr（25）、AT Protocol（26）、ActivityPub（27，AGPL 许可证需先定夺）、CloudEvents（30）、Prometheus Remote Write（33）、OCI Distribution（34）、SCIM（37）、WebAuthn（39）、gRPC-JSON transcoding（8）、包管理 registry（45） |
+| 低 | XML-RPC（6）、SOAP（7）、OData（9）、xDS（10）、OHTTP（15）、OCSP（16）、EST（17）、JMAP（20）、MQTT over WS（23）、SignalR（24）、Matrix AppService（28）、Micropub（29）、Webmention（43）、SAML 2.0（44）、IPP（36）、WOPI（40）、Icecast（42）、RFC 9220（2，待上游） |

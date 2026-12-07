@@ -73,6 +73,11 @@ impl EmbeddedZstdEntry {
         self.origin_len
     }
 
+    /// 解压后是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.origin_len == 0
+    }
+
     /// ETag（以压缩字节哈希计算，304 协商无需解压）。
     pub fn etag(&self) -> &str {
         &self.etag

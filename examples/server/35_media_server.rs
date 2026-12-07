@@ -47,7 +47,8 @@ async fn main() -> anyhow::Result<()> {
 
     // RTMP 独立 TCP 监听（1935），与 HTTP 端口无关；app/stream 即 hub path
     tokio::spawn(async move {
-        if let Err(e) = potato::media::rtmp::serve("0.0.0.0:1935", hub).await {
+        let mut rtmp = potato::RtmpServer::new("0.0.0.0:1935");
+        if let Err(e) = rtmp.serve(hub).await {
             eprintln!("rtmp server error: {e}");
         }
     });

@@ -1,7 +1,7 @@
 #![cfg(feature = "rtmp")]
-//! RTMP 推流客户端端到端集成测试：`RtmpPushClient` 对本地 `serve` 起的
-//! RTMP 服务全链路推流——伪 FLV（文件头 + AVC/AAC 序列头 + 帧序列）经
-//! connect → connect_app → publish → send_media 推入 hub，hub 侧订阅
+//! RTMP 推流客户端端到端集成测试：`RtmpPushClient` 对本地 `RtmpServer`
+//! 起的 RTMP 服务全链路推流——伪 FLV（文件头 + AVC/AAC 序列头 + 帧序列）
+//! 经 connect → connect_app → publish → send_media 推入 hub，hub 侧订阅
 //! 断言 MediaPacket（Annex B / keyframe / 时间戳）；finish 后订阅端流
 //! ended；实时节流模式与 publish 鉴权拒绝路径。
 //!
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use potato::client::rtmp::RtmpPushClient;
 use potato::media::flv::{flv_header, FlvTag};
-use potato::media::rtmp::serve;
+use potato::media::rtmp::RtmpServer;
 use potato::media::{
     annex_b_to_length_prefixed, build_avcc, length_prefixed_to_annex_b, AuthReject, MediaHub,
     MediaProtocol, MediaRequest,
@@ -94,12 +94,13 @@ fn standard_tags() -> Vec<FlvTag> {
     ]
 }
 
-/// 起服务器（spawn serve；bind 失败由连接重试暴露）；返回 rtmp:// 形态 URL
-/// （RtmpPushClient::connect 的入参契约）
+/// 起服务器（spawn RtmpServer::serve；bind 失败由连接重试暴露）；返回
+/// rtmp:// 形态 URL（RtmpPushClient::connect 的入参契约）
 async fn start_server(hub: MediaHub) -> String {
     let addr = format!("rtmp://127.0.0.1:{}", get_test_port());
     let listen_addr = addr.trim_start_matches("rtmp://").to_string();
-    tokio::spawn(async move { serve(&listen_addr, hub).await });
+    let mut server = RtmpServer::new(&listen_addr);
+    tokio::spawn(async move { server.serve(hub).await });
     addr
 }
 

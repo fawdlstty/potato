@@ -1797,6 +1797,221 @@ pub fn http_post(attr: TokenStream, input: TokenStream) -> TokenStream {
     lite_http_handler(attr.into(), input.into(), "POST").into()
 }
 
+/// DoH 端点标注（feature = "std"，RFC 8484）：写了即自动注册进路由表
+/// （GET `?dns=`/POST 双形态共用同一 wrapper，inventory 提交 GET+POST 两
+/// 条 RequestHandlerFlag），wire 编解码、ID 回显、NXDOMAIN、Cache-Control
+/// 由 `potato::dns` 库内处理，handler 只描述"域名 → 记录"映射：
+///
+/// ```ignore
+/// #[potato::dns_query("/dns-query")]
+/// async fn dns_query(host: &str) -> Option<&'static str> {
+///     match host { "my.test" => Some("192.0.2.10"), _ => None }
+/// }
+/// ```
+///
+/// 参数注入按类型驱动（与顺序无关）：`&str` 注入查询域名（统一小写）；
+/// 再声明 `potato::dns::RecordType` 形参即注入查询类型。返回类型支持
+/// `Option<&'static str>`（文本 IP，零分配）/ `Option<String>` /
+/// `Option<IpAddr>` / `Option<Vec<potato::dns::DohRecord>>`（标准协议
+/// 形态）及其 `Result` 包装（`None` = NXDOMAIN，`Err` = SERVFAIL）。
+/// 同时生成 `{fn}_resolver(host, rtype) -> DohAnswer` 便捷入口，供
+/// `DnsServer::serve`（标准 DNS 53 端口监听）复用同一 handler。
+#[cfg(feature = "std")]
+#[proc_macro_attribute]
+pub fn dns_query(attr: TokenStream, input: TokenStream) -> TokenStream {
+    dns_query_macro(attr, input)
+}
+
+/// [`dns_query`] 属性宏展开主体。
+fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
+    let root_fn = syn::parse_macro_input!(input as syn::ItemFn);
+    if root_fn
+        .sig
+        .inputs
+        .iter()
+        .any(|arg| matches!(arg, syn::FnArg::Receiver(_)))
+    {
+        panic!("#[dns_query] does not support controller methods (&self)");
+    }
+    let route_path = parse_route_path_attr(attr.into());
+    if route_path.is_empty() {
+        panic!("`path` argument is required, e.g. #[potato::dns_query(\"/dns-query\")]");
+    }
+    if !route_path.starts_with('/') {
+        panic!("route path must start with '/'");
+    }
+
+    // 参数注入（按类型驱动，与顺序无关）：&str -> 查询域名；RecordType -> 查询类型
+    let mut call_args = Vec::new();
+    let mut resolver_args = Vec::new();
+    let mut has_host = false;
+    for arg in root_fn.sig.inputs.iter() {
+        let syn::FnArg::Typed(arg) = arg else {
+            continue;
+        };
+        let ty = arg.ty.to_token_stream().to_string().type_simplify();
+        let ty_normalized = ty.replace("& ", "&");
+        if ty_normalized == "&str" {
+            has_host = true;
+            call_args.push(quote! { &query.name });
+            resolver_args.push(quote! { &name });
+        } else if ty.contains("RecordType") {
+            call_args.push(quote! { query.rtype });
+            resolver_args.push(quote! { rtype });
+        } else {
+            panic!(
+                "#[dns_query] unsupported parameter type `{}` (expect `&str` or `potato::dns::RecordType`)",
+                ty
+            );
+        }
+    }
+    if !has_host {
+        panic!("#[dns_query] requires a `&str` parameter receiving the queried host name");
+    }
+
+    // 返回类型分派（编译期字符串匹配，None = NXDOMAIN / Err = SERVFAIL）
+    let ret_str = match &root_fn.sig.output {
+        syn::ReturnType::Default => "()".to_string(),
+        syn::ReturnType::Type(_, ty) => ty.to_token_stream().to_string().type_simplify(),
+    };
+    let is_result = strip_result_shell(&ret_str).is_some();
+    let inner = strip_result_shell(&ret_str).unwrap_or(ret_str.as_str());
+    // type_simplify 不消除 & 与 'static 间的空格（syn 渲染形态 "& 'static str"）
+    let inner_normalized = inner.replace("& ", "&");
+    let conv: Ident = if inner_normalized == "Option<&'static str>" {
+        Ident::new("answer_from_ip_text", Span::call_site())
+    } else if inner == "Option<String>" {
+        Ident::new("answer_from_ip_string", Span::call_site())
+    } else if inner == "Option<IpAddr>" || inner == "Option<std::net::IpAddr>" {
+        Ident::new("answer_from_ip_addr", Span::call_site())
+    } else if inner.starts_with("Option<Vec<") && inner.contains("DohRecord") && inner.ends_with(">>")
+    {
+        Ident::new("answer_from_records", Span::call_site())
+    } else {
+        panic!(
+            "#[dns_query] unsupported return type `{}` (expect `Option<&'static str>` / `Option<String>` / `Option<IpAddr>` / `Option<Vec<DohRecord>>` and their `Result` wrappers)",
+            inner
+        );
+    };
+
+    let fn_ident = &root_fn.sig.ident;
+    let await_tok = if root_fn.sig.asyncness.is_some() {
+        quote! { .await }
+    } else {
+        quote! {}
+    };
+    let call = quote! { #fn_ident(#(#call_args),*)#await_tok };
+    let answer_expr = if is_result {
+        quote! {
+            match #call {
+                Ok(v) => potato::dns::#conv(v),
+                Err(_) => potato::dns::DohAnswer::ServFail,
+            }
+        }
+    } else {
+        quote! { potato::dns::#conv(#call) }
+    };
+    let resolver_call = quote! { #fn_ident(#(#resolver_args),*)#await_tok };
+    let resolver_answer = if is_result {
+        quote! {
+            match #resolver_call {
+                Ok(v) => potato::dns::#conv(v),
+                Err(_) => potato::dns::DohAnswer::ServFail,
+            }
+        }
+    } else {
+        quote! { potato::dns::#conv(#resolver_call) }
+    };
+
+    let wrapper_ident = format_ident!("__potato_dns_wrapper_{}", fn_ident);
+    let resolver_ident = format_ident!("{}_resolver", fn_ident);
+    quote! {
+        #root_fn
+
+        #[doc(hidden)]
+        fn #wrapper_ident(
+            req: &mut potato::HttpRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = potato::HttpResponse> + Send + '_>>
+        {
+            Box::pin(async move {
+                let query = match potato::dns::parse_doh_request(req).await {
+                    Ok(query) => query,
+                    Err(res) => return res,
+                };
+                let answer = #answer_expr;
+                potato::dns::build_doh_response(&query, answer)
+            })
+        }
+
+        /// DoH 端点对应的标准 DNS 解析入口（host 统一小写；`DnsServer::serve`
+        /// 经 [`potato::dns::to_resolver`] 复用）。
+        pub fn #resolver_ident(
+            host: &str,
+            rtype: potato::dns::RecordType,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = potato::dns::DohAnswer> + Send>>
+        {
+            let name = host.to_ascii_lowercase();
+            Box::pin(async move { #resolver_answer })
+        }
+
+        potato::inventory::submit! {
+            potato::RequestHandlerFlag::new(
+                potato::HttpMethod::GET,
+                #route_path,
+                potato::HttpHandler::Async(#wrapper_ident),
+                potato::RequestHandlerFlagDoc::new(false, false, "", "", "", ""),
+            )
+        }
+        potato::inventory::submit! {
+            potato::RequestHandlerFlag::new(
+                potato::HttpMethod::POST,
+                #route_path,
+                potato::HttpHandler::Async(#wrapper_ident),
+                potato::RequestHandlerFlagDoc::new(false, false, "", "", "", ""),
+            )
+        }
+    }
+    .into()
+}
+
+/// 剥 `Result<T, E>` 外壳返回 `T`（配对扫描顶层分隔逗号；非二元形态返回
+/// None）。
+fn strip_result_shell(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix("Result<")?;
+    if !inner.ends_with('>') {
+        return None;
+    }
+    let bytes = inner.as_bytes();
+    let mut depth = 1usize; // Result 的开括号已剥，视作深度 1
+    let mut split = None;
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                split = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let i = match split {
+        Some(i) => i,
+        // 无顶层逗号 = 单参数 Result<T>（错误类型缺省，如 anyhow::Result<T>）；
+        // 此时扫描终点即 inner 末尾的 '>'（Result 收尾括号），剥掉后返回
+        None => {
+            debug_assert!(inner.ends_with('>'));
+            return Some(inner[..inner.len() - 1].trim());
+        }
+    };
+    Some(inner[..i].trim())
+}
+
 #[cfg(feature = "std")]
 #[proc_macro_attribute]
 pub fn http_put(attr: TokenStream, input: TokenStream) -> TokenStream {
@@ -2771,7 +2986,7 @@ pub fn embed_dir_zstd(input: TokenStream) -> TokenStream {
             } else if p.is_file() {
                 let rel = p
                     .strip_prefix(&root)
-                    .unwrap_or_else(|_| p.as_path())
+                    .unwrap_or(p.as_path())
                     .to_str()
                     .expect("embed_dir_zstd!: 路径含非 UTF-8 字符")
                     .replace('\\', "/");

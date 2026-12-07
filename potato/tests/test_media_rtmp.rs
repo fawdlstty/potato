@@ -6,8 +6,8 @@
 //! 64KB 大消息跨 chunk、SetChunkSize 双向协商、max_connections 上限。
 //!
 //! 客户端基于本库 ChunkEncoder/ChunkDecoder/amf0 构造（协议核公开 API），
-//! 服务端经 `media::rtmp::serve` 自由函数挂载（`HttpServer::serve_rtmp`
-//! 由主会话接线，本测试直接打 TCP 端口）。
+//! 服务端经类型化三件套 `media::rtmp::RtmpServer` 挂载（本测试直接打
+//! TCP 端口）。
 //!
 //! 端口一律 127.0.0.1:24xxx（1024-32767 空隙段，CI 端口守卫要求）。
 
@@ -18,13 +18,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use potato::media::rtmp::{
-    Amf0Value, AmfCommand, ChunkDecoder, ChunkEncoder, RtmpMessage, RtmpServerConfig, serve,
-    serve_with_config, MSG_AUDIO, MSG_COMMAND_AMF0, MSG_DATA_AMF0, MSG_SET_CHUNK_SIZE,
-    MSG_USER_CONTROL, MSG_VIDEO, decode_command_message, decode_data, encode_command,
+    Amf0Value, AmfCommand, ChunkDecoder, ChunkEncoder, RtmpConfig, RtmpMessage, RtmpServer,
+    MSG_AUDIO, MSG_COMMAND_AMF0, MSG_DATA_AMF0, MSG_SET_CHUNK_SIZE, MSG_USER_CONTROL, MSG_VIDEO,
+    decode_command_message, decode_data, encode_command,
 };
 use potato::media::{
     annex_b_to_length_prefixed, build_avcc, length_prefixed_to_annex_b, AuthReject,
-    MediaHub, MediaProtocol, MediaRequest, verify_url,
+    MediaHub, MediaProtocol, MediaRequest, sign_url, verify_url,
 };
 
 static PORT_COUNTER: AtomicU16 = AtomicU16::new(24600);
@@ -86,10 +86,13 @@ struct TestClient {
 
 impl TestClient {
     /// 连接 + simple 握手（重试等服务端 bind 完成）
+    /// 单次重试套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+    /// SYN 会被静默丢弃直到 OS 级超时，不设上限会把重试拖到 ~130s
     async fn connect(addr: &str) -> Self {
         let mut stream = None;
         for _ in 0..200 {
-            if let Ok(s) = TcpStream::connect(addr).await {
+            let attempt = TcpStream::connect(addr);
+            if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(200), attempt).await {
                 stream = Some(s);
                 break;
             }
@@ -235,11 +238,11 @@ async fn timeout_read(stream: &mut TcpStream, buf: &mut [u8], exact: bool) {
     let _ = exact;
 }
 
-/// 起服务器（spawn serve；bind 失败由连接重试暴露）
+/// 起服务器（spawn RtmpServer::serve；bind 失败由连接重试暴露）
 async fn start_server(hub: MediaHub) -> String {
     let addr = format!("127.0.0.1:{}", get_test_port());
-    let listen_addr = addr.clone();
-    tokio::spawn(async move { serve(&listen_addr, hub).await });
+    let mut server = RtmpServer::new(&addr);
+    tokio::spawn(async move { server.serve(hub).await });
     addr
 }
 
@@ -783,17 +786,19 @@ async fn set_chunk_size_bidirectional() {
 async fn max_connections_limit_drops_excess() {
     let hub = MediaHub::new();
     let addr = format!("127.0.0.1:{}", get_test_port());
-    let config = RtmpServerConfig {
-        read_timeout_secs: 5,
-        max_connections: 1,
-        ..RtmpServerConfig::default()
-    };
-    let listen_addr = addr.clone();
-    tokio::spawn(async move { serve_with_config(&listen_addr, hub, config).await });
+    let mut server = RtmpServer::new(&addr);
+    server
+        .configure(|config| {
+            config.read_timeout_secs = 5;
+            config.max_connections = 1;
+        })
+        .unwrap();
+    tokio::spawn(async move { server.serve(hub).await });
     // 第一条连接：完整握手可用（重试等服务端 bind 完成）
     let mut first = None;
     for _ in 0..200 {
-        if let Ok(s) = TcpStream::connect(&addr).await {
+        let attempt = TcpStream::connect(&addr);
+        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(200), attempt).await {
             first = Some(s);
             break;
         }
@@ -830,4 +835,104 @@ async fn max_connections_limit_drops_excess() {
         .expect("first conn alive")
         .expect("read announce");
     assert!(n > 0, "first connection must keep working");
+}
+
+// ============================================================
+// 7. require_publish_auth：无签名 publish 拒绝断连，合法签名放行
+// ============================================================
+#[tokio::test]
+async fn publish_auth_required_rejects_unsigned_and_accepts_signed() {
+    let hub = MediaHub::new();
+    let addr = format!("127.0.0.1:{}", get_test_port());
+    let mut server = RtmpServer::new(&addr);
+    server
+        .configure(|config| {
+            config.require_publish_auth = true;
+            config.auth_secret = Some("s3cret".to_string());
+        })
+        .unwrap();
+    tokio::spawn(async move { server.serve(hub).await });
+
+    // 无签名 → onStatus Publish.Rejected + 断连（server 便捷校验先于 hub）
+    let mut c = TestClient::connect(&addr).await;
+    let mut props = std::collections::HashMap::new();
+    props.insert("app".to_string(), Amf0Value::Utf8String("live".to_string()));
+    props.insert(
+        "tcUrl".to_string(),
+        Amf0Value::Utf8String("rtmp://127.0.0.1/live".to_string()),
+    );
+    c.send_command("connect", 1.0, &[Amf0Value::Object(props)], 0).await;
+    let (_, _) = c.wait_command("_result").await;
+    c.send_command("createStream", 2.0, &[Amf0Value::Null], 0).await;
+    let (cmd, _) = c.wait_command("_result").await;
+    let sid = cmd.values[1].clone().get_number().expect("stream id") as u32;
+    c.send_command(
+        "publish",
+        3.0,
+        &[Amf0Value::Null, Amf0Value::Utf8String("unsigned".to_string())],
+        sid,
+    )
+    .await;
+    let (cmd, _) = c.wait_command("onStatus").await;
+    assert_eq!(
+        obj_str(&cmd, 1, "code").as_deref(),
+        Some("NetStream.Publish.Rejected")
+    );
+    assert!(c.read_eof().await, "rejected publish must close connection");
+
+    // 合法签名（sign_url 签发，path = "live/signed"）→ Publish.Start
+    let mut c = TestClient::connect(&addr).await;
+    let mut props = std::collections::HashMap::new();
+    props.insert("app".to_string(), Amf0Value::Utf8String("live".to_string()));
+    props.insert(
+        "tcUrl".to_string(),
+        Amf0Value::Utf8String("rtmp://127.0.0.1/live".to_string()),
+    );
+    c.send_command("connect", 1.0, &[Amf0Value::Object(props)], 0).await;
+    let (_, _) = c.wait_command("_result").await;
+    c.send_command("createStream", 2.0, &[Amf0Value::Null], 0).await;
+    let (cmd, _) = c.wait_command("_result").await;
+    let sid = cmd.values[1].clone().get_number().expect("stream id") as u32;
+    let auth = sign_url("s3cret", "live/signed", Duration::from_secs(60), None);
+    c.send_command(
+        "publish",
+        3.0,
+        &[Amf0Value::Null, Amf0Value::Utf8String(format!("signed?{auth}"))],
+        sid,
+    )
+    .await;
+    let (cmd, _) = c.wait_command("onStatus").await;
+    assert_eq!(
+        obj_str(&cmd, 1, "code").as_deref(),
+        Some("NetStream.Publish.Start")
+    );
+}
+
+// ============================================================
+// 8. deprecated 薄别名 serve / serve_with_config：转发 RtmpServer::serve
+// ============================================================
+#[tokio::test]
+#[allow(deprecated)]
+async fn deprecated_free_fn_aliases_forward_to_rtmp_server() {
+    use potato::media::rtmp::{serve, serve_with_config};
+
+    // serve（默认配置）
+    let hub = MediaHub::new();
+    let addr = format!("127.0.0.1:{}", get_test_port());
+    let listen_addr = addr.clone();
+    tokio::spawn(async move { serve(&listen_addr, hub).await });
+    let mut c = TestClient::connect(&addr).await;
+    publish_and_push(&mut c, "alias1").await;
+
+    // serve_with_config（自定义配置）
+    let hub = MediaHub::new();
+    let addr = format!("127.0.0.1:{}", get_test_port());
+    let listen_addr = addr.clone();
+    let config = RtmpConfig {
+        read_timeout_secs: 5,
+        ..RtmpConfig::default()
+    };
+    tokio::spawn(async move { serve_with_config(&listen_addr, hub, config).await });
+    let mut c = TestClient::connect(&addr).await;
+    publish_and_push(&mut c, "alias2").await;
 }

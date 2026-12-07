@@ -104,15 +104,24 @@ async fn read_all_ignore_tls_close_notify(
 }
 
 /// 反复尝试 TCP 连接直到服务端监听就绪（per-core worker 异步绑定）
+/// 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+/// SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
 #[cfg(feature = "tls")]
 async fn wait_tcp_ready(addr: &str) -> anyhow::Result<tokio::net::TcpStream> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        match tokio::net::TcpStream::connect(addr).await {
-            Ok(s) => return Ok(s),
-            Err(e) => {
+        let attempt = tokio::net::TcpStream::connect(addr);
+        match tokio::time::timeout(Duration::from_millis(200), attempt).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(e.into());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!("server not ready within 5s: {addr}");
                 }
                 sleep(Duration::from_millis(50)).await;
             }

@@ -9,8 +9,10 @@
 //! - [`session`]：连接级协议核（「同步协议核 + 显式事件队列」：网络字节
 //!   进 → [`session::SessionEvent`] 出，async 业务效果由调用方执行后经
 //!   respond_* / publish_tag / play_packet 回喂）；
-//! - [`server`]：独立 TCP 监听 + 每连接 tokio 任务（bind + accept 循环，
-//!   `HttpServer::serve_rtmp` 由主会话以本模块 serve 自由函数接线）。
+//! - [`server`]：独立 TCP 监听 + 每连接 tokio 任务（类型化三件套
+//!   [`server::RtmpServer`]：configure / shutdown_signal /
+//!   set_shutdown_grace / serve，退出时连接排空；旧 serve 自由函数为
+//!   deprecated 薄别名）。
 //!
 //! 媒体面与 [`crate::media::flv`] 完全对齐：RTMP 音/视频消息体 = FLV tag
 //! body，发布侧经 `flv_tag_to_packet` 入 hub（序列头由本模块按 flv.rs

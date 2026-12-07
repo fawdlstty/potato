@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
-use potato::media::auth::MediaProtocol;
+use potato::media::auth::{AuthReject, MediaAction, MediaProtocol};
 use potato::media::vod::{RecordConfig, RecordEvent, Recorder, VodEndpointHandler, VodSource};
 use potato::media::{build_avcc, Codec, CodecConfig, MediaHub, MediaPacket, Publisher, TrackKind};
 use potato::{HttpMethod, HttpRequest, HttpResponseBody};
@@ -613,6 +613,132 @@ async fn hls_vod_playlist_session_type() {
     assert!(!text.contains("EXT-X-MAP"), "session 型无独立 init 段");
     assert!(text.contains("#EXT-X-ENDLIST\n"));
     assert!(text.contains(&format!("#EXTINF:0.780,\n{}\n", rec.meta.segments[0].file)));
+}
+
+// ============================================================
+// 4. with_auth：可选鉴权钩子（拒绝 403/410、放行参数透传、回落不耗鉴权）
+// ============================================================
+#[tokio::test]
+async fn endpoint_with_auth_rejects_and_passes() {
+    let root = TempRoot::new("endpoint_auth");
+    let source = VodSource::local_fs(root.path());
+    record_segment_fixture(&source, "live/s1").await;
+
+    // ---- 拒绝：forbidden → 403 + reason 文本（path 取请求 path 参数）----
+    let handler = VodEndpointHandler::with_auth(
+        source.clone(),
+        "/vod",
+        Arc::new(|mreq| {
+            Box::pin(async move {
+                Err(AuthReject::forbidden(format!("no token for {}", mreq.path)))
+            })
+        }),
+    );
+    let res = call(&handler, request("/vod/list", &[("path", "live/s1")])).await;
+    assert_eq!(res.http_code, 403);
+    assert_eq!(
+        String::from_utf8_lossy(&body_bytes(&res)),
+        "no token for live/s1"
+    );
+
+    // ---- 过期：expired → 410 ----
+    let handler = VodEndpointHandler::with_auth(
+        source.clone(),
+        "/vod",
+        Arc::new(|_mreq| Box::pin(async move { Err(AuthReject::expired("url expired")) })),
+    );
+    let res = call(
+        &handler,
+        request(
+            "/vod/get",
+            &[("path", "live/s1"), ("start", "0"), ("duration", "200")],
+        ),
+    )
+    .await;
+    assert_eq!(res.http_code, 410);
+    assert_eq!(String::from_utf8_lossy(&body_bytes(&res)), "url expired");
+
+    // ---- 放行：200 + 钩子收到的 MediaRequest 形态（play/Vod、path、
+    // url_params 全量透传、remote_addr）----
+    let seen: Arc<Mutex<Vec<potato::media::MediaRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_hook = Arc::clone(&seen);
+    let handler = VodEndpointHandler::with_auth(
+        source.clone(),
+        "/vod",
+        Arc::new(move |mreq| {
+            let seen_hook = Arc::clone(&seen_hook);
+            Box::pin(async move {
+                seen_hook
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(mreq);
+                Ok(())
+            })
+        }),
+    );
+    let res = call(
+        &handler,
+        request("/vod/list", &[("path", "live/s1"), ("token", "abc")]),
+    )
+    .await;
+    assert_eq!(res.http_code, 200, "放行后正常出 timespans");
+    let seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+    assert_eq!(seen.len(), 1);
+    let mreq = &seen[0];
+    assert_eq!(mreq.action, MediaAction::Play);
+    assert_eq!(mreq.protocol, MediaProtocol::Vod);
+    assert_eq!(mreq.path, "live/s1");
+    assert_eq!(
+        mreq.url_params.get("path").map(String::as_str),
+        Some("live/s1")
+    );
+    assert_eq!(mreq.url_params.get("token").map(String::as_str), Some("abc"));
+    assert_eq!(
+        mreq.remote_addr,
+        Some("127.0.0.1:24500".parse().expect("addr"))
+    );
+}
+
+#[tokio::test]
+async fn endpoint_with_auth_skipped_on_fallthrough() {
+    let root = TempRoot::new("endpoint_auth_fallthrough");
+    let source = VodSource::local_fs(root.path());
+    let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&denied);
+    let handler = VodEndpointHandler::with_auth(
+        source,
+        "/vod",
+        Arc::new(move |_mreq| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move { Err(AuthReject::forbidden("denied")) })
+        }),
+    );
+
+    // 非 GET / 未知路由 / 挂载外：回落 None，鉴权未被调用
+    let mut req = request("/vod/other", &[]);
+    req.method = HttpMethod::POST;
+    assert!(
+        handler.handle_request(&mut req).await.is_none(),
+        "非 GET 回落"
+    );
+    let mut req = request("/vod/other", &[]);
+    assert!(
+        handler.handle_request(&mut req).await.is_none(),
+        "未知路由回落"
+    );
+    let mut req = request("/vodx/list", &[]);
+    assert!(
+        handler.handle_request(&mut req).await.is_none(),
+        "挂载外回落"
+    );
+    assert!(
+        !denied.load(std::sync::atomic::Ordering::Relaxed),
+        "回落路径不消耗鉴权"
+    );
+
+    // 已知路由仍走鉴权：拒绝按 status 透出
+    let res = call(&handler, request("/vod/hls", &[("session", "x")])).await;
+    assert_eq!(res.http_code, 403);
 }
 
 // ============================================================

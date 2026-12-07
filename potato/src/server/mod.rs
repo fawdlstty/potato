@@ -314,6 +314,16 @@ impl CorsConfig {
 }
 
 impl PipeContext {
+    /// 是否注册了 WebTransport 挂载（MoQ 内部转 use_webtransport，同被
+    /// 覆盖）：运行时仅 h3 承载，非 h3 入口下静默不可用——供 serve_*
+    /// 入口前置告警（interfaces.md 差距 #7 显式化）。
+    #[cfg(feature = "webtransport")]
+    pub fn has_webtransport_routes(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PipeContextItem::WebTransport(_)))
+    }
+
     pub(crate) fn cors_config(&self) -> Option<&CorsConfig> {
         self.items.iter().find_map(|item| match item {
             PipeContextItem::Cors(config) => Some(config),
@@ -2496,6 +2506,34 @@ impl PipeContext {
         });
     }
 
+    /// 注册 WHIP 推流端点（feature `media` + `webrtc`，room 形态 legacy）：
+    /// `POST {path}` 携 SDP offer 建推流会话、`DELETE {path}/{session_id}`
+    /// 销毁，推拉流经进程级单例房间（[`crate::webrtc`] 模块文档的 room
+    /// 形态口径，含 VP8 转发）与 WebSocket 信令 SFU 衔接。挂载 path 在
+    /// 此处指定（覆盖处理器默认 `/whip`）；其余语义同 [`Self::use_whip`]。
+    /// 新部署建议用 hub 形态（[`Self::use_whip`]）。
+    #[cfg(all(feature = "media", feature = "webrtc"))]
+    pub fn use_whip_room(&mut self, url_path: impl Into<String>) {
+        let handler = crate::webrtc::WhipWhepHandler::with_mount(url_path, true);
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 WHEP 拉流端点（feature `media` + `webrtc`，room 形态 legacy）：
+    /// `POST {path}` 携 SDP offer 订阅房间内发布者、`DELETE
+    /// {path}/{session_id}` 销毁。挂载 path 在此处指定（覆盖处理器默认
+    /// `/whep`）；其余语义同 [`Self::use_whip_room`]。
+    #[cfg(all(feature = "media", feature = "webrtc"))]
+    pub fn use_whep_room(&mut self, url_path: impl Into<String>) {
+        let handler = crate::webrtc::WhipWhepHandler::with_mount(url_path, false);
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
     /// 注册 HLS 拉流端点（feature `hls`）：`GET {path}/{app}/{stream}.m3u8`
     /// 播放列表（fMP4 切片，LL-HLS 阻塞 reload 随
     /// [`crate::media::hls::HlsConfig`] 开关）、`/{app}/{stream}/init.mp4`
@@ -2528,6 +2566,34 @@ impl PipeContext {
         source: crate::media::vod::VodSource,
     ) {
         let handler = crate::media::vod::VodEndpointHandler::new(source, url_path);
+        self.use_custom_async(move |req| {
+            let handler = std::sync::Arc::clone(&handler);
+            Box::pin(async move { handler.handle_request(req).await })
+        });
+    }
+
+    /// 注册 DVR 点播端点（feature `vod`，带可选鉴权钩子）：路由与响应
+    /// 语义同 [`Self::use_vod`]；额外在方法与挂载路由判定后、业务处理前
+    /// 过 `auth_hook`（形态照 [`crate::media::MediaHub::play_auth`] 异步
+    /// 钩子，见 [`crate::media::vod::VodAuthHook`]：play 语义
+    /// [`crate::media::MediaRequest`]、protocol Vod，`list`/`get` 的
+    /// path 字段取请求 `path` query 参数，query 全量进 url_params），
+    /// 拒绝按 AuthReject.status 原样透出（403 无效 / 410 过期）。
+    #[cfg(feature = "vod")]
+    pub fn use_vod_with_auth<F, Fut>(
+        &mut self,
+        url_path: impl Into<String>,
+        source: crate::media::vod::VodSource,
+        auth_hook: F,
+    ) where
+        F: Fn(crate::media::MediaRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), crate::media::AuthReject>> + Send + 'static,
+    {
+        let handler = crate::media::vod::VodEndpointHandler::with_auth(
+            source,
+            url_path,
+            std::sync::Arc::new(move |mreq| Box::pin(auth_hook(mreq))),
+        );
         self.use_custom_async(move |req| {
             let handler = std::sync::Arc::clone(&handler);
             Box::pin(async move { handler.handle_request(req).await })
@@ -3649,7 +3715,20 @@ impl HttpServer {
         Ok(tx)
     }
 
+    /// 非 h3 入口前置告警：挂载了 WebTransport/MoQ 但本入口（h1/h2）
+    /// 无法承载，运行时将静默不可用（差距 #7 显式化）。
+    #[cfg(feature = "webtransport")]
+    fn warn_webtransport_entry(&self, entry: &str) {
+        if self.pipe_ctx.has_webtransport_routes() {
+            eprintln!(
+                "[potato] warning: WebTransport/MoQ routes are mounted but `{entry}` cannot carry them (h3-only); use serve_http3[_without_encrypt] instead"
+            );
+        }
+    }
+
     pub async fn serve_http(&mut self) -> anyhow::Result<()> {
+        #[cfg(feature = "webtransport")]
+        self.warn_webtransport_entry("serve_http");
         self.serving = true;
         let shutdown_signal = self.shutdown_signal.take();
         let grace = self.shutdown_grace;
@@ -3660,24 +3739,10 @@ impl HttpServer {
         result
     }
 
-    /// RTMP 独立 TCP 监听（feature `rtmp`）：端口即挂载点（非 HTTP path
-    /// 体系），`rtmp://host/{app}/{stream}` 的 app/stream 即 hub path；推流/
-    /// 拉流分别过 hub 的 publish_auth/play_auth 钩子（tcUrl/stream 的 query
-    /// 参数进 url_params）。RTMP 不依赖本 server 的任何 HTTP 配置；与
-    /// [`Self::serve_http`] 并存时用 `tokio::spawn` 分开驱动（或直接调
-    /// [`crate::media::rtmp::serve`] 自由函数），细粒度配置走
-    /// [`crate::media::rtmp::serve_with_config`]。
-    #[cfg(feature = "rtmp")]
-    pub async fn serve_rtmp(
-        &self,
-        addr: impl AsRef<str>,
-        hub: crate::media::MediaHub,
-    ) -> anyhow::Result<()> {
-        crate::media::rtmp::serve(addr.as_ref(), hub).await
-    }
-
     #[cfg(feature = "tls")]
     pub async fn serve_https(&mut self, cert_file: &str, key_file: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "webtransport")]
+        self.warn_webtransport_entry("serve_https");
         self.serving = true;
         let shutdown_signal = self.shutdown_signal.take();
         let grace = self.shutdown_grace;
@@ -3695,6 +3760,8 @@ impl HttpServer {
 
     #[cfg(feature = "http2")]
     pub async fn serve_http2(&mut self, cert_file: &str, key_file: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "webtransport")]
+        self.warn_webtransport_entry("serve_http2");
         self.serving = true;
         let shutdown_signal = self.shutdown_signal.take();
         let pipe_ctx = Arc::clone(&self.pipe_ctx);
@@ -3718,6 +3785,8 @@ impl HttpServer {
     /// 服务。停机语义与其他 serve_* 一致。
     #[cfg(feature = "http2")]
     pub async fn serve_http2_without_encrypt(&mut self) -> anyhow::Result<()> {
+        #[cfg(feature = "webtransport")]
+        self.warn_webtransport_entry("serve_http2_without_encrypt");
         self.serving = true;
         let shutdown_signal = self.shutdown_signal.take();
         let pipe_ctx = Arc::clone(&self.pipe_ctx);

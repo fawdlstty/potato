@@ -338,7 +338,13 @@ async fn wait_server_ready(addr: &str) -> anyhow::Result<()> {
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("server not ready within 5s: {addr}");
         }
-        if TcpStream::connect(addr).await.is_ok() {
+        // 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+        // SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
+        let attempt = TcpStream::connect(addr);
+        if timeout(Duration::from_millis(200), attempt)
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

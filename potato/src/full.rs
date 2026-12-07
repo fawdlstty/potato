@@ -1,14 +1,14 @@
 #[cfg(feature = "acme")]
 #[path = "acme/mod.rs"]
 pub mod acme;
-/// zstd 内嵌静态资源（feature `embed-zstd`）：构建期压缩 + 运行时惰性解压
-#[cfg(feature = "embed-zstd")]
-#[path = "embed_zstd.rs"]
-pub mod embed_zstd;
 #[path = "client/mod.rs"]
 pub mod client;
 #[path = "crypto.rs"]
 pub mod crypto;
+/// zstd 内嵌静态资源（feature `embed-zstd`）：构建期压缩 + 运行时惰性解压
+#[cfg(feature = "embed-zstd")]
+#[path = "embed_zstd.rs"]
+pub mod embed_zstd;
 #[path = "global_config.rs"]
 pub mod global_config;
 #[path = "server/mod.rs"]
@@ -24,15 +24,22 @@ pub mod webrtc;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 
+/// DNS 查询统一入口与类型重导出（feature `dns`）：客户端 `dns_query` /
+/// `dns_query_records`（与服务端 `#[potato::dns_query]` 同词）、独立监听
+/// 三件套 `DnsServer`/`DnsConfig`
+#[cfg(feature = "dns")]
+pub use crate::dns::{dns_query, dns_query_records, DnsConfig, DnsServer};
+/// RTMP 类型化服务器三件套（feature `rtmp`）：`RtmpServer`（new /
+/// configure / shutdown_signal / set_shutdown_grace / serve，退出时连接
+/// 排空）的 crate 根别名（完整面经 `potato::media::rtmp`）
+#[cfg(feature = "rtmp")]
+pub use crate::media::rtmp::RtmpServer;
 pub use client::*;
 #[cfg(feature = "embed-zstd")]
 pub use embed_zstd::*;
 pub use global_config::*;
 pub use hipstr;
 pub use inventory;
-/// 内部 JWT HS256 实现（`jsonwebtoken` 依赖替代品，aws-lc / ring 双后端
-/// 通用）：`encode_hs256` / `decode_hs256` / `JwtValidation`
-pub use utils::jwt;
 pub use potato_macro::*;
 pub use regex;
 pub use rust_embed;
@@ -40,6 +47,9 @@ pub use serde;
 pub use serde_json;
 pub use server::CorsConfig;
 pub use server::*;
+/// 内部 JWT HS256 实现（`jsonwebtoken` 依赖替代品，aws-lc / ring 双后端
+/// 通用）：`encode_hs256` / `decode_hs256` / `JwtValidation`
+pub use utils::jwt;
 pub use utils::refstr::Headers;
 
 #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
@@ -49,6 +59,8 @@ pub use utils::jemalloc_helper::*;
 pub use webrtc::*;
 
 use crate::ssformat;
+use crate::utils::chunked::{parse_chunked_size, read_chunked_line_end, read_chunked_payload};
+use crate::utils::header_store::{RequestHeaders, ResponseHeaders};
 use anyhow::anyhow;
 use base64::Engine;
 use chrono::Utc;
@@ -57,8 +69,6 @@ use hipstr::{HipByt, HipStr};
 use http::uri::Scheme;
 use http::Uri;
 use rust_embed::Embed;
-use crate::utils::chunked::{parse_chunked_size, read_chunked_line_end, read_chunked_payload};
-use crate::utils::header_store::{RequestHeaders, ResponseHeaders};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::cell::{Cell, UnsafeCell};
@@ -514,9 +524,8 @@ impl SessionCache {
             .await
             .map_err(|e| SessionCacheError::InternalError(e.to_string()))?;
         let validation = crate::utils::jwt::JwtValidation::default();
-        let claims: SessionClaims =
-            crate::utils::jwt::decode_hs256(&secret, token, &validation)
-                .map_err(|e| SessionCacheError::InvalidToken(format!("Token decode failed: {e}")))?;
+        let claims: SessionClaims = crate::utils::jwt::decode_hs256(&secret, token, &validation)
+            .map_err(|e| SessionCacheError::InvalidToken(format!("Token decode failed: {e}")))?;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -652,7 +661,9 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|part| part == needle)
+    haystack
+        .windows(needle.len())
+        .position(|part| part == needle)
 }
 
 /// Split a multipart body on its boundary delimiters.
@@ -690,7 +701,11 @@ fn split_multipart_at_boundary<'a>(data: &'a [u8], boundary: &[u8]) -> Vec<&'a [
 /// Reject header values carrying CR/LF/NUL to prevent response splitting.
 /// Returns a sanitized copy only when the input actually contains control bytes.
 pub(crate) fn sanitize_header_str(value: &str) -> std::borrow::Cow<'_, str> {
-    if value.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n' || b == 0) {
+    if value
+        .as_bytes()
+        .iter()
+        .any(|&b| b == b'\r' || b == b'\n' || b == 0)
+    {
         std::borrow::Cow::Owned(
             value
                 .chars()
@@ -757,7 +772,14 @@ macro_rules! push_response_headers {
         let __headers = &$headers;
         let __multi_headers = &$multi_headers;
         if $fast && __headers.len() == 6 && __multi_headers.is_empty() {
-            if let (Some(date), Some(server), Some(connection), Some(content_type), Some(pragma), Some(cache_control)) = (
+            if let (
+                Some(date),
+                Some(server),
+                Some(connection),
+                Some(content_type),
+                Some(pragma),
+                Some(cache_control),
+            ) = (
                 __headers.get("Date"),
                 __headers.get("Server"),
                 __headers.get("Connection"),
@@ -1256,14 +1278,10 @@ impl Websocket {
                         .iter()
                         .any(|candidate| candidate.trim() == chosen)
                     {
-                        Err(anyhow!(
-                            "server selected unexpected subprotocol: {chosen}"
-                        ))?;
+                        Err(anyhow!("server selected unexpected subprotocol: {chosen}"))?;
                     }
                 }
-                None => Err(anyhow!(
-                    "server did not select any requested subprotocol"
-                ))?,
+                None => Err(anyhow!("server did not select any requested subprotocol"))?,
             }
         }
         let deflate = want_deflate
@@ -1303,6 +1321,9 @@ impl Websocket {
     /// fork 出一个共享底层连接、只发送不接收的会话句柄（graphql-transport-ws
     /// 订阅泵用：泵任务只写帧，读侧仍归主循环独占，帧解析无竞争）。rbuf
     /// 恒为空（fork 只写，读缓冲语义仅主会话持有）。
+    /// 唯一调用点在 graphql/ws.rs 订阅泵，随 graphql feature 门控，避免
+    /// 未启用 graphql 的构建报 dead_code。
+    #[cfg(feature = "graphql")]
     pub(crate) fn fork(&self) -> Self {
         Self {
             stream: Arc::clone(&self.stream),
@@ -1353,9 +1374,7 @@ impl Websocket {
         let mut stream = self.stream.lock().await;
         let buf = {
             let mut buf = [0u8; 2];
-            buf.copy_from_slice(
-                &Self::read_exact_buffered(&mut self.rbuf, &mut stream, 2).await?,
-            );
+            buf.copy_from_slice(&Self::read_exact_buffered(&mut self.rbuf, &mut stream, 2).await?);
             buf
         };
         let opcode = buf[0] & 0b0000_1111;
@@ -1640,11 +1659,8 @@ impl Websocket {
 
     /// 带状态码的 close 握手（RFC 6455 §5.5.1 载荷 = 2 字节 BE 码 + reason）
     pub async fn send_close_with_code(&mut self, code: u16, reason: &str) -> anyhow::Result<()> {
-        self.send_impl(WsFrameImpl::Close(Some((
-            code,
-            reason.as_bytes().to_vec(),
-        ))))
-        .await
+        self.send_impl(WsFrameImpl::Close(Some((code, reason.as_bytes().to_vec()))))
+            .await
     }
 }
 
@@ -1720,7 +1736,10 @@ fn ws_deflate_message(input: &[u8]) -> Vec<u8> {
     let status = compressor
         .compress(input, &mut out, FlushCompress::Sync)
         .expect("deflate with fresh compressor and compressBound-sized output cannot fail");
-    debug_assert!(matches!(status, Status::Ok | Status::StreamEnd | Status::BufError));
+    debug_assert!(matches!(
+        status,
+        Status::Ok | Status::StreamEnd | Status::BufError
+    ));
     out.truncate(compressor.total_out() as usize);
     out
 }
@@ -2055,12 +2074,7 @@ impl HttpRequest {
                 self.url_query = target[p + 1..]
                     .split('&')
                     .map(|s| s.split_once('=').unwrap_or((s, "")))
-                    .map(|(a, b)| {
-                        (
-                            HipStr::from(a.url_decode()),
-                            HipStr::from(b.url_decode()),
-                        )
-                    })
+                    .map(|(a, b)| (HipStr::from(a.url_decode()), HipStr::from(b.url_decode())))
                     .collect();
             }
             None => {
@@ -2300,7 +2314,9 @@ impl HttpRequest {
     pub fn basic_auth_credentials(&self) -> Option<(String, String)> {
         let value = self.get_header_key(HeaderItem::Authorization)?;
         let rest = strip_ascii_scheme(value, "basic")?;
-        let decoded = base64::engine::general_purpose::STANDARD.decode(rest).ok()?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(rest)
+            .ok()?;
         let decoded = String::from_utf8(decoded).ok()?;
         let (user, pass) = decoded.split_once(':')?;
         Some((user.to_string(), pass.to_string()))
@@ -2370,11 +2386,7 @@ impl HttpRequest {
         hdr_len: usize,
         allowed_trailers: &HashSet<String>,
         max_body_bytes: Option<usize>,
-    ) -> anyhow::Result<(
-        HipByt<'static>,
-        RequestHeaders,
-        usize,
-    )> {
+    ) -> anyhow::Result<(HipByt<'static>, RequestHeaders, usize)> {
         let mut cursor = hdr_len;
         let mut body = Vec::new();
         let mut trailers = RequestHeaders::with_capacity(4);
@@ -2449,13 +2461,19 @@ impl HttpRequest {
         {
             return false;
         }
-        if self.get_header("Sec-WebSocket-Version").map(|val| val != "13") != Some(false) {
+        if self
+            .get_header("Sec-WebSocket-Version")
+            .map(|val| val != "13")
+            != Some(false)
+        {
             return false;
         }
         match self.get_header("Sec-WebSocket-Key") {
             Some(val) => {
                 val.len() == 24
-                    && val.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+                    && val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
             }
             None => false,
         }
@@ -2526,11 +2544,9 @@ impl HttpRequest {
         // h1 循环以单引用 Arc 附流（501 回落路径用 take 取回），此处
         // 剥 Arc 与内部互斥体还原 owned 流交调用方拆半部；引用计数异常
         // 即拒绝接管
-        Ok(
-            Arc::try_unwrap(stream)
-                .map_err(|_| anyhow!("tunnel stream handle is shared"))?
-                .into_inner(),
-        )
+        Ok(Arc::try_unwrap(stream)
+            .map_err(|_| anyhow!("tunnel stream handle is shared"))?
+            .into_inner())
     }
 
     /// CONNECT 正向代理一键语义：连目标 + 200 响应 + 双向泵字节直到任一
@@ -2600,9 +2616,12 @@ impl HttpRequest {
             // 空游标时解析必然 Partial（httparse 对空输入不产出请
             // 求行），跳过解析直接读一轮。
             if cursor.len() > cursor.pos() {
-                if let Some(hdr_len) =
-                    HttpRequest::from_headers_part_with_limits_into(cursor.slice_from_pos(), max_header_bytes, req, slots)?
-                {
+                if let Some(hdr_len) = HttpRequest::from_headers_part_with_limits_into(
+                    cursor.slice_from_pos(),
+                    max_header_bytes,
+                    req,
+                    slots,
+                )? {
                     break hdr_len;
                 }
             }
@@ -2687,8 +2706,7 @@ impl HttpRequest {
             }
             if content_length > 0 {
                 let body_start = cursor.pos() + hdr_len;
-                req.body =
-                    HipByt::from(&cursor.buf()[body_start..body_start + content_length]);
+                req.body = HipByt::from(&cursor.buf()[body_start..body_start + content_length]);
             }
             content_length
         };
@@ -2885,10 +2903,9 @@ impl HttpRequest {
         // 所有（写不读），解析器归还后即不可达。与 ResponseBatcher::flush
         // 的 IoSlice transmute 同款先例。
         let slots: &mut [httparse::Header<'_>] = unsafe {
-            std::mem::transmute::<
-                &mut [httparse::Header<'static>],
-                &mut [httparse::Header<'_>],
-            >(slots)
+            std::mem::transmute::<&mut [httparse::Header<'static>], &mut [httparse::Header<'_>]>(
+                slots,
+            )
         };
         let mut heap_headers: Vec<httparse::Header<'_>>;
         let headers: &mut [httparse::Header<'_>] = if max_header_count <= slots.len() {
@@ -3042,7 +3059,9 @@ impl HttpRequest {
                         .map(|part| part.trim())
                         .filter(|part| !part.is_empty());
                     req.cache_transfer_encoding = match codings.next() {
-                        Some(c) if c.eq_ignore_ascii_case("chunked") && codings.next().is_none() => {
+                        Some(c)
+                            if c.eq_ignore_ascii_case("chunked") && codings.next().is_none() =>
+                        {
                             Some(true)
                         }
                         _ => None,
@@ -3098,7 +3117,8 @@ impl HttpRequest {
                     // last-wins 与头表一致
                     req.cache_accept_encoding =
                         Some(Self::negotiate_accept_encoding(normalized_header_value));
-                    req.headers.insert(key, HipStr::from(normalized_header_value));
+                    req.headers
+                        .insert(key, HipStr::from(normalized_header_value));
                 }
                 SpecialHeader::Connection => {
                     // 解析期缓存（from_str 判别 + Close 兜底，与 getter 一致），
@@ -3107,10 +3127,12 @@ impl HttpRequest {
                         HttpConnection::from_str(normalized_header_value)
                             .unwrap_or(HttpConnection::Close),
                     );
-                    req.headers.insert(key, HipStr::from(normalized_header_value));
+                    req.headers
+                        .insert(key, HipStr::from(normalized_header_value));
                 }
                 SpecialHeader::Other => {
-                    req.headers.insert(key, HipStr::from(normalized_header_value));
+                    req.headers
+                        .insert(key, HipStr::from(normalized_header_value));
                 }
             }
         }
@@ -3262,9 +3284,8 @@ impl HttpRequest {
         let use_chunked = self
             .get_header_key(HeaderItem::Transfer_Encoding)
             .map(|encodings| {
-                transfer_encoding_tokens(encodings).any(|coding| {
-                    coding.eq_ignore_ascii_case("chunked")
-                })
+                transfer_encoding_tokens(encodings)
+                    .any(|coding| coding.eq_ignore_ascii_case("chunked"))
             })
             .unwrap_or(false);
 
@@ -3744,9 +3765,7 @@ impl HttpResponse {
     make_resp_by_text!(xml, "application/xml");
     make_resp_by_binary!(png, "image/png");
 
-    fn default_headers(
-        cnt_type: impl Into<Cow<'static, str>>,
-    ) -> ResponseHeaders {
+    fn default_headers(cnt_type: impl Into<Cow<'static, str>>) -> ResponseHeaders {
         // ultraspeed 模式（opt-in，须在服务开始前设置）：跳过全部默认附加
         // 头，仅保留协议必需的 Connection（Content-Length 由序列化层统一
         // 补齐）。用户显式 add_header 的头不受影响。
@@ -4142,7 +4161,10 @@ impl HttpResponse {
         if codings.is_empty() {
             anyhow::bail!("empty Transfer-Encoding header");
         }
-        if codings.iter().any(|coding| coding.eq_ignore_ascii_case("chunked")) {
+        if codings
+            .iter()
+            .any(|coding| coding.eq_ignore_ascii_case("chunked"))
+        {
             if codings
                 .last()
                 .is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
@@ -4161,11 +4183,7 @@ impl HttpResponse {
         stream: &mut HttpStream,
         hdr_len: usize,
         allowed_trailers: &HashSet<String>,
-    ) -> anyhow::Result<(
-        Vec<u8>,
-        ResponseHeaders,
-        usize,
-    )> {
+    ) -> anyhow::Result<(Vec<u8>, ResponseHeaders, usize)> {
         let mut cursor = hdr_len;
         let mut body = Vec::new();
         let mut trailers = ResponseHeaders::with_capacity(4);
@@ -4273,7 +4291,9 @@ impl HttpResponse {
                 if self.version == "HTTP/1.1" {
                     ret.extend_from_slice(b"HTTP/1.1 ");
                     let mut tmp = [0u8; 20];
-                    ret.extend_from_slice(u64_ascii_str(self.http_code as u64, &mut tmp).as_bytes());
+                    ret.extend_from_slice(
+                        u64_ascii_str(self.http_code as u64, &mut tmp).as_bytes(),
+                    );
                     ret.extend_from_slice(b" ");
                     ret.extend_from_slice(status_str.as_bytes());
                     ret.extend_from_slice(b"\r\n");
@@ -4284,11 +4304,19 @@ impl HttpResponse {
                 // 保证 as_bytes 与 write_to_stream 线上字节形态一致。
                 // get 内部 std_slot_of (长度,首字节) 预筛 + 槽直达，逐键取值。
                 // 头循环骨架与 write_to_stream 共用 push_response_headers! 宏。
-                push_response_headers!(ret, self.headers, self.multi_headers, true, push_header_kv_bytes);
+                push_response_headers!(
+                    ret,
+                    self.headers,
+                    self.multi_headers,
+                    true,
+                    push_header_kv_bytes
+                );
                 if !suppress_body {
                     ret.extend_from_slice(b"Content-Length: ");
                     let mut tmp = [0u8; 20];
-                    ret.extend_from_slice(u64_ascii_str(payload_ref.len() as u64, &mut tmp).as_bytes());
+                    ret.extend_from_slice(
+                        u64_ascii_str(payload_ref.len() as u64, &mut tmp).as_bytes(),
+                    );
                     ret.extend_from_slice(b"\r\n");
                 }
                 if cmode == CompressMode::Gzip && !suppress_body {
@@ -4315,10 +4343,9 @@ impl HttpResponse {
         if matches!(self.body, HttpResponseBody::Data(_)) {
             let headers = std::mem::take(&mut self.headers);
             recycle_headers(headers);
-            if let HttpResponseBody::Data(vec) = std::mem::replace(
-                &mut self.body,
-                HttpResponseBody::Data(Vec::new()),
-            ) {
+            if let HttpResponseBody::Data(vec) =
+                std::mem::replace(&mut self.body, HttpResponseBody::Data(Vec::new()))
+            {
                 recycle_body_vec(vec);
             }
         }
@@ -4391,7 +4418,13 @@ impl HttpResponse {
                 // 输出对齐，保证两轨线上字节形态一致。头循环骨架共用
                 // push_response_headers! 宏（写入介质为本轨道的 SmallString
                 // write!，保持栈上序列化）。
-                push_response_headers!(ret, self.headers, self.multi_headers, true, write_header_kv_smallstr);
+                push_response_headers!(
+                    ret,
+                    self.headers,
+                    self.multi_headers,
+                    true,
+                    write_header_kv_smallstr
+                );
                 if !suppress_body_by_status {
                     ret.push_str("Content-Length: ");
                     let mut tmp = [0u8; 20];
@@ -4421,7 +4454,13 @@ impl HttpResponse {
                 // （如 HttpResponse::chunked）必须跳过，避免重复头。
                 // 头循环骨架共用宏；$fast=false 不走 6 头快路径重排，
                 // 流式响应按插入序输出。
-                push_response_headers!(ret, self.headers, self.multi_headers, false, write_header_kv_smallstr);
+                push_response_headers!(
+                    ret,
+                    self.headers,
+                    self.multi_headers,
+                    false,
+                    write_header_kv_smallstr
+                );
                 if !suppress_body {
                     ret.push_str("Transfer-Encoding: chunked\r\n");
                 }
@@ -4605,10 +4644,8 @@ impl HttpResponse {
                 req.multi_headers
                     .push((name_std.into(), header_value.to_string().into()));
             } else {
-                req.headers.insert(
-                    name_std.into(),
-                    header_value.to_string().into(),
-                );
+                req.headers
+                    .insert(name_std.into(), header_value.to_string().into());
             }
         }
         if transfer_encoding_seen && content_length_seen.is_some() {
@@ -4662,6 +4699,10 @@ pub fn load_embed<T: Embed>() -> HashMap<String, Cow<'static, [u8]>> {
 /// ```
 #[cfg(feature = "webtransport")]
 #[macro_export]
+#[deprecated(
+    since = "0.5.3",
+    note = "experimental webtransport! macro (wraps the deprecated bare-quinn `WebTransport` client); use `potato::client::webtransport::WebTransportClient` instead (draft-02 session semantics)"
+)]
 macro_rules! webtransport {
     ($url:expr) => {
         $crate::WebTransport::connect($url)
@@ -4909,13 +4950,11 @@ Connection: keep-alive
         let req = parse_req(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
         assert!(req.has_chunked_transfer_encoding().expect("valid TE"));
 
-        let req =
-            parse_req(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked,\r\n\r\n");
+        let req = parse_req(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked,\r\n\r\n");
         assert!(req.has_chunked_transfer_encoding().expect("valid TE"));
 
-        let req = parse_req(
-            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
-        );
+        let req =
+            parse_req(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
         let err = req.has_chunked_transfer_encoding().unwrap_err();
         assert!(err.to_string().contains("unsupported Transfer-Encoding"));
     }
@@ -5024,7 +5063,8 @@ Connection: keep-alive
 
     #[test]
     fn response_parser_rejects_duplicate_transfer_encoding() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n";
         let err = HttpResponse::from_headers_part(raw).unwrap_err();
         assert!(err.to_string().contains("duplicate Transfer-Encoding"));
     }

@@ -13,9 +13,12 @@ mod tests {
 
     async fn connect_with_retry(addr: &str) -> anyhow::Result<tokio::net::TcpStream> {
         for _ in 0..10 {
-            match tokio::net::TcpStream::connect(addr).await {
-                Ok(s) => return Ok(s),
-                Err(_) => sleep(Duration::from_millis(100)).await,
+            // 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+            // SYN 会被静默丢弃直到 OS 级超时，不设上限会把重试拖到 ~130s
+            let attempt = tokio::net::TcpStream::connect(addr);
+            match tokio::time::timeout(Duration::from_millis(200), attempt).await {
+                Ok(Ok(s)) => return Ok(s),
+                _ => sleep(Duration::from_millis(100)).await,
             }
         }
         Err(anyhow::anyhow!("Failed to connect to {}", addr))

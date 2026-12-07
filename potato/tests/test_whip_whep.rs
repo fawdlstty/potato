@@ -84,7 +84,13 @@ async fn wait_server_ready(addr: &str) -> anyhow::Result<()> {
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("server not ready within 5s: {addr}");
         }
-        if TcpStream::connect(addr).await.is_ok() {
+        // 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+        // SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
+        let attempt = TcpStream::connect(addr);
+        if tokio::time::timeout(Duration::from_millis(200), attempt)
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
             return Ok(());
         }
         sleep(Duration::from_millis(50)).await;
@@ -449,4 +455,61 @@ fn handler_construction_semantics() {
     let whep = potato::webrtc::WhipWhepHandler::new(false);
     assert_eq!(whip.session_count(), 0);
     assert_eq!(whep.session_count(), 0);
+}
+
+/// use_whip_room / use_whep_room 钩子接线（feature `media`）：路径首参
+/// 即挂载点，协议形状断言（OPTIONS/PATCH/406/回落）与
+/// path_and_method_semantics 同口径，全部发生在 PeerConnection 创建前，
+/// 不依赖 UDP。
+#[cfg(all(feature = "media", feature = "webrtc"))]
+#[tokio::test]
+async fn room_hooks_mount_semantics() -> anyhow::Result<()> {
+    let port = get_test_port();
+    let addr = format!("127.0.0.1:{port}");
+    let mut srv = potato::HttpServer::new(addr.clone());
+    srv.configure(|ctx| {
+        ctx.use_whip_room("/whip-room");
+        ctx.use_whep_room("/whep-room");
+    })?;
+    let _shutdown = srv.shutdown_signal()?;
+    let addr_for_log = addr.clone();
+    tokio::spawn(async move {
+        if let Err(e) = srv.serve_http().await {
+            eprintln!("[{addr_for_log}] serve_http error: {e}");
+        }
+    });
+    wait_server_ready(&addr).await?;
+
+    // OPTIONS → 200（两个钩子各自挂载生效）
+    let (status, _, _) = http_request(&addr, "OPTIONS", "/whip-room", None, b"").await?;
+    assert_eq!(status, 200, "use_whip_room OPTIONS must be 200");
+    let (status, _, _) = http_request(&addr, "OPTIONS", "/whep-room", None, b"").await?;
+    assert_eq!(status, 200, "use_whep_room OPTIONS must be 200");
+
+    // PATCH（trickle）→ 405
+    let (status, _, _) =
+        http_request(&addr, "PATCH", "/whip-room", Some("application/sdp"), b"a=x").await?;
+    assert_eq!(status, 405, "PATCH (trickle) must be 405");
+
+    // JSON content-type POST → 406（room 形态挂载本体接受单段语义）
+    let (status, _, _) = http_request(
+        &addr,
+        "POST",
+        "/whep-room",
+        Some("application/json"),
+        br#"{"sdp":"v=0"}"#,
+    )
+    .await?;
+    assert_eq!(status, 406, "non-SDP content-type must be 406");
+
+    // 挂载内不支持的方法 → 405
+    let (status, _, _) = http_request(&addr, "GET", "/whip-room", None, b"").await?;
+    assert_eq!(status, 405, "GET on mount root must be 405");
+
+    // 前缀相似路径与挂载外路径不误吞 → 404 回落普通路由
+    let (status, _, _) = http_request(&addr, "OPTIONS", "/whip-roomx", None, b"").await?;
+    assert_eq!(status, 404, "similar-prefix path must not be captured");
+    let (status, _, _) = http_request(&addr, "OPTIONS", "/elsewhere", None, b"").await?;
+    assert_eq!(status, 404, "path outside mounts must fall through");
+    Ok(())
 }

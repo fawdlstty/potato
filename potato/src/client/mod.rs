@@ -2648,6 +2648,7 @@ pub struct SshJumpboxInfo {
 // webtransport 类型已通过 lib.rs 中的 `pub use webtransport::*;` 导出
 
 #[cfg(feature = "webtransport")]
+#[allow(deprecated)] // 实验入口 deprecated（迁移至 client::webtransport::WebTransportClient），re-export 保旧路径可用
 pub use http3::WebTransport;
 
 #[cfg(test)]

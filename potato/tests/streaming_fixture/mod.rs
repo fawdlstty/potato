@@ -28,9 +28,15 @@ fn get_test_port() -> u16 {
 }
 
 /// h2c 就绪探测（端口 accept 即视为就绪）
+/// 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+/// SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
 async fn wait_port(addr: &str) {
     for _ in 0..100 {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+        let attempt = tokio::net::TcpStream::connect(addr);
+        if tokio::time::timeout(std::time::Duration::from_millis(200), attempt)
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -633,12 +633,16 @@ impl SharedH3Client {
 
 /// 实验性 WebTransport 客户端；会话协议尚未完整实现。
 #[cfg(feature = "webtransport")]
+#[deprecated(
+    note = "experimental draft WebTransport client (bare quinn passthrough, incomplete session semantics); use `potato::client::webtransport::WebTransportClient` instead (draft-02 session semantics; `*_raw` methods keep passthrough interop with potato's h3 server)"
+)]
 pub struct WebTransport {
     connection: quinn::Connection,
     driver_handle: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(feature = "webtransport")]
+#[allow(deprecated)] // 本体已 deprecated（迁移至 client::webtransport::WebTransportClient），自身 impl 不告警
 impl Drop for WebTransport {
     fn drop(&mut self) {
         self.driver_handle.abort();
@@ -646,6 +650,7 @@ impl Drop for WebTransport {
 }
 
 #[cfg(feature = "webtransport")]
+#[allow(deprecated)] // 同上：deprecated 类型的自身实现与方法体内部访问
 impl WebTransport {
     /// 连接到 WebTransport 服务器
     pub async fn connect(url: &str) -> anyhow::Result<Self> {

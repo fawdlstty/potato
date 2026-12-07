@@ -124,13 +124,19 @@ mod signaling_end_to_end {
     }
 
     /// 轮询连接直到 listener 就绪
+    /// 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
+    /// SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
     async fn wait_server_ready(addr: &str) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!("server not ready within 5s: {addr}");
             }
-            if TcpStream::connect(addr).await.is_ok() {
+            let attempt = TcpStream::connect(addr);
+            if timeout(Duration::from_millis(200), attempt)
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
                 return Ok(());
             }
             sleep(Duration::from_millis(50)).await;
