@@ -706,25 +706,31 @@ fn answer_to_wire(q: &DohQuery, answer: DohAnswer) -> Vec<u8> {
 
 // ---------- DnsServer（规则二三件套，标准 DNS 53 端口监听） ----------
 
-/// 标准 DNS 解析器：入参（域名，已统一小写）与查询类型，返回统一应答。
-pub type DnsResolver = std::sync::Arc<
+/// 标准 DNS 解析器（内部形态）：入参（域名，已统一小写）与查询类型，
+/// 返回统一应答。handler 经 `#[dns_query]` 标注即注册（[`DnsResolverFlag`]），
+/// 无需手写包装。
+type DnsResolver = std::sync::Arc<
     dyn Fn(&str, RecordType) -> std::pin::Pin<Box<dyn std::future::Future<Output = DohAnswer> + Send>>
         + Send
         + Sync,
 >;
 
-/// 把 `fn(&str, RecordType) -> Pin<Box<dyn Future<Output = DohAnswer> + Send>>`
-/// 形态的自由函数（`#[dns_query]` 宏生成的 `{fn}_resolver` 即此形态）包成
-/// [`DnsResolver`]。
-pub fn to_resolver<F>(f: F) -> DnsResolver
-where
-    F: Fn(&str, RecordType) -> std::pin::Pin<Box<dyn std::future::Future<Output = DohAnswer> + Send>>
-        + Send
-        + Sync
-        + 'static,
-{
-    std::sync::Arc::new(f)
+/// 标准 DNS 解析入口函数形态（宏生成的 `{fn}_resolver` 即此形态，
+/// host 统一小写）。
+pub type DnsResolveFn = fn(
+    &str,
+    RecordType,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = DohAnswer> + Send>>;
+
+/// `#[dns_query]` 标注即注册的标准 DNS 解析条目（inventory）：宏在生成
+/// DoH 端点的同时提交 `{fn}_resolver` 入口，[`DnsServer::serve`] 无参
+/// 自动取用——标准 DNS 与 DoH 复用同一 handler，零包装零噪音。
+pub struct DnsResolverFlag {
+    /// 解析入口（宏生成的 `{fn}_resolver`，host 统一小写）。
+    pub resolve: DnsResolveFn,
 }
+
+crate::inventory::collect!(DnsResolverFlag);
 
 /// [`DnsServer`] 配置（`configure` 内调整）。
 #[derive(Clone, Debug)]
@@ -745,15 +751,14 @@ impl Default for DnsConfig {
 }
 
 /// 标准 DNS 协议服务器（UDP + TCP 同端口监听，RFC 1035）：与 HttpServer
-/// 同构的三件套形态（规则二）。handler 与 DoH 复用同一份——把
-/// `#[dns_query]` 标注的函数名加 `_resolver` 后缀传 [`to_resolver`] 即可；
-/// 也可手写任意 [`DnsResolver`]。UDP 应答不做 TC 截断（现代客户端均带
-/// EDNS0，4KB 缓冲覆盖）。
+/// 同构的三件套形态（规则二）。handler 与 DoH 复用同一份——`#[dns_query]`
+/// 标注即注册，`serve()` 无参自动取用，无需任何包装。UDP 应答不做 TC
+/// 截断（现代客户端均带 EDNS0，4KB 缓冲覆盖）。
 ///
 /// ```ignore
 /// let mut srv = potato::DnsServer::new("0.0.0.0:53");
 /// srv.configure(|cfg| cfg.max_concurrent = 1024)?;
-/// srv.serve(potato::dns::to_resolver(dns_query_resolver)).await
+/// srv.serve().await
 /// ```
 pub struct DnsServer {
     addr: String,
@@ -792,8 +797,16 @@ impl DnsServer {
     }
 
     /// 启动监听（UDP + TCP 同端口），直到收到 shutdown 信号并排空在途
-    /// 查询（上限 `set_shutdown_grace`）。
-    pub async fn serve(&mut self, resolver: DnsResolver) -> anyhow::Result<()> {
+    /// 查询（上限 `set_shutdown_grace`）。handler 取 `#[dns_query]` 标注
+    /// 即注册的解析入口（多条时取第一条）；尚未标注任何 handler 时报错。
+    pub async fn serve(&mut self) -> anyhow::Result<()> {
+        let resolve = match crate::inventory::iter::<DnsResolverFlag>().next() {
+            Some(flag) => flag.resolve,
+            None => anyhow::bail!(
+                "DnsServer::serve: no resolver registered; annotate a handler with #[potato::dns_query] first"
+            ),
+        };
+        let resolver: DnsResolver = std::sync::Arc::new(resolve);
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,

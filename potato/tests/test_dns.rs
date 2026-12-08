@@ -184,9 +184,7 @@ async fn dns_server_udp_roundtrip() {
     let port = next_test_port();
     let mut srv = potato::DnsServer::new(format!("127.0.0.1:{port}"));
     let stop = srv.shutdown_signal().unwrap();
-    let task = tokio::spawn(async move {
-        srv.serve(potato::dns::to_resolver(dns_query_resolver)).await
-    });
+    let task = tokio::spawn(async move { srv.serve().await });
     sleep(Duration::from_millis(150)).await;
 
     // 客户端经 dns:// UDP 往返（复用 #[dns_query] 的宏生成 resolver）
@@ -206,10 +204,7 @@ async fn dns_server_udp_roundtrip() {
 async fn dns_server_tcp_roundtrip() {
     let port = next_test_port();
     let mut srv = potato::DnsServer::new(format!("127.0.0.1:{port}"));
-    let task = tokio::spawn(async move {
-        srv.serve(potato::dns::to_resolver(dns_query_full_resolver))
-            .await
-    });
+    let task = tokio::spawn(async move { srv.serve().await });
     sleep(Duration::from_millis(150)).await;
 
     // TCP 直发 2 字节长度前缀的 A 查询（宽 handler，192.0.2.10）

@@ -1814,8 +1814,8 @@ pub fn http_post(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// `Option<&'static str>`（文本 IP，零分配）/ `Option<String>` /
 /// `Option<IpAddr>` / `Option<Vec<potato::dns::DohRecord>>`（标准协议
 /// 形态）及其 `Result` 包装（`None` = NXDOMAIN，`Err` = SERVFAIL）。
-/// 同时生成 `{fn}_resolver(host, rtype) -> DohAnswer` 便捷入口，供
-/// `DnsServer::serve`（标准 DNS 53 端口监听）复用同一 handler。
+/// 同时标注即注册标准 DNS 解析入口：`DnsServer::serve()`（标准 DNS 53
+/// 端口监听）无参自动复用同一 handler。
 #[cfg(feature = "std")]
 #[proc_macro_attribute]
 pub fn dns_query(attr: TokenStream, input: TokenStream) -> TokenStream {
@@ -1943,8 +1943,8 @@ fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
             })
         }
 
-        /// DoH 端点对应的标准 DNS 解析入口（host 统一小写；`DnsServer::serve`
-        /// 经 [`potato::dns::to_resolver`] 复用）。
+        /// DoH 端点对应的标准 DNS 解析入口（host 统一小写；随本标注经
+        /// inventory 注册，`DnsServer::serve()` 无参自动复用）。
         pub fn #resolver_ident(
             host: &str,
             rtype: potato::dns::RecordType,
@@ -1969,6 +1969,10 @@ fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
                 potato::HttpHandler::Async(#wrapper_ident),
                 potato::RequestHandlerFlagDoc::new(false, false, "", "", "", ""),
             )
+        }
+        // 标注即注册标准 DNS 解析入口：DnsServer::serve() 无参取用
+        potato::inventory::submit! {
+            potato::dns::DnsResolverFlag { resolve: #resolver_ident }
         }
     }
     .into()

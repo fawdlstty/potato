@@ -1,5 +1,5 @@
 //! 标准 DNS 服务器（UDP + TCP 同端口，RFC 1035）：DnsServer 三件套形态，
-//! 与 DoH 复用同一 handler（`#[dns_query]` 宏生成的 `*_resolver`）。
+//! 与 DoH 复用同一 handler（`#[dns_query]` 标注即注册，serve() 无参）。
 //!
 //! 运行：拷进独立工程编译运行（本仓库 examples/ 不挂 cargo）。
 //! 依赖：potato（feature "dns"）、tokio、anyhow。
@@ -33,10 +33,10 @@ async fn main() -> anyhow::Result<()> {
     let mut server = potato::HttpServer::new("0.0.0.0:8080");
     tokio::spawn(async move { server.serve_http().await });
 
-    // 标准 DNS 独立监听（规则二三件套）：同一 handler 经 *_resolver 复用
+    // 标准 DNS 独立监听（规则二三件套）：标注即注册，serve() 无参复用同一 handler
     let mut srv = potato::DnsServer::new("0.0.0.0:5353");
     srv.configure(|cfg| cfg.max_concurrent = 1024)?;
     println!("DNS endpoint: 127.0.0.1:5353 (dig @127.0.0.1 -p 5353 my.test A)");
     // 优雅关闭：let stop = srv.shutdown_signal()?; 信号到达后排空在途查询
-    srv.serve(potato::dns::to_resolver(dns_query_resolver)).await
+    srv.serve().await
 }
