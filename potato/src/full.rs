@@ -3767,12 +3767,12 @@ impl HttpResponse {
 
     fn default_headers(cnt_type: impl Into<Cow<'static, str>>) -> ResponseHeaders {
         // ultraspeed 模式（opt-in，须在服务开始前设置）：跳过全部默认附加
-        // 头，仅保留协议必需的 Connection（Content-Length 由序列化层统一
-        // 补齐）。用户显式 add_header 的头不受影响。
+        // 头，包括 Connection——HTTP/1.1 默认持久连接（RFC 7230）无需回显
+        // keep-alive；Connection: close 由连接循环在非持久连接上单独补写
+        // （close 语义必须显式）。Content-Length 由序列化层统一补齐。
+        // 用户显式 add_header 的头不受影响。
         if crate::global_config::ServerConfig::get_ultraspeed() {
-            let mut headers = take_pooled_headers();
-            headers.insert("Connection".into(), "keep-alive".into());
-            return headers;
+            return take_pooled_headers();
         }
 
         // Date 秒戳读全局缓存（后台线程 250ms 刷新），免每响应一次
@@ -4700,7 +4700,7 @@ pub fn load_embed<T: Embed>() -> HashMap<String, Cow<'static, [u8]>> {
 #[cfg(feature = "webtransport")]
 #[macro_export]
 #[deprecated(
-    since = "0.5.3",
+    since = "0.5.4",
     note = "experimental webtransport! macro (wraps the deprecated bare-quinn `WebTransport` client); use `potato::client::webtransport::WebTransportClient` instead (draft-02 session semantics)"
 )]
 macro_rules! webtransport {
@@ -5103,8 +5103,9 @@ Connection: keep-alive
         assert!(!serialized.contains("Transfer-Encoding:"));
     }
 
-    /// ultraspeed 模式响应形态锚：默认附加头（Date/Server/Content-Type/
-    /// Pragma/Cache-Control）全部不发，仅保留协议必需的 Connection；用户
+    /// ultraspeed 模式响应形态锚：默认附加头（Date/Server/Connection/
+    /// Content-Type/Pragma/Cache-Control）全部不发——HTTP/1.1 默认持久
+    /// 连接无需回显 keep-alive（Connection: close 由连接循环补写）；用户
     /// 显式 add_header 的头照常输出，序列化按插入序输出极简字节形态。
     /// 开关在响应构造后立即还原，最小化对并发测试的可见窗口（并发方依赖
     /// 的唯一构造点断言为 contains 形式，两种形态下均成立）。
@@ -5123,7 +5124,6 @@ Connection: keep-alive
         let out = res.as_bytes(CompressMode::None, None);
         let expected = concat!(
             "HTTP/1.1 200 OK\r\n",
-            "Connection: keep-alive\r\n",
             "X-Explicit: keep\r\n",
             "Content-Length: 13\r\n",
             "\r\n",

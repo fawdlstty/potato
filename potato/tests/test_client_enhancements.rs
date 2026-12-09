@@ -35,9 +35,11 @@ fn free_port() -> u16 {
 
 /// 轮询等待端口可连（替代固定 sleep 的就绪探测）
 /// 单次探测套短超时：部分环境（如 WSL mirrored 网络）对未绑定端口的
-/// SYN 会被静默丢弃直到 OS 级超时，不设上限会把探测拖到 ~130s
+/// SYN 会被静默丢弃直到 OS 级重传成功（~31s），单次探测若不设上限会把
+/// 探测拖到 ~130s；总死线给到 65s 覆盖一轮完整停滞，期间探测在停滞解除
+/// 后首轮即可通过
 async fn wait_port_open(port: u16) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(65);
     loop {
         let attempt = TcpStream::connect(("127.0.0.1", port));
         if tokio::time::timeout(Duration::from_millis(200), attempt)
@@ -242,11 +244,18 @@ fn chunk_frame(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// keep-alive 后续读等待上限（原 250ms 不可行：WSL mirrored 网络下
+/// loopback 建连可能被 Windows 侧栈停滞 ~31s（SYN 静默丢弃到 OS 级重传
+/// 成功），多请求测试里同连接下一请求与前请求间隔随上游建连拉长，窗口
+/// 过短会把池化连接误判关闭，客户端按陈旧连接重拨多出 accept）。当前
+/// 多请求调用点全部单会话连接内复用，窗口超时仅兜底串扰场景。
+/// 连接内首请求保持无界等待（客户端建连后必发，停滞期慢到但会到；首读
+/// 套超时会在「停滞 + 部分数据」场景把服务器变成 RST 源，实测把可慢通过
+/// 的用例打成 Connection reset 硬失败）。
+const READ_WAIT: Duration = Duration::from_secs(65);
+
 /// accept 循环：跨连接共服务 total_requests 个请求，每请求经 handle 产出
 /// 响应字节；accepts 计 accepted 连接数。
-/// 连接内首请求无限等（客户端建连后立即发送）；后续 keep-alive 请求只在
-/// 250ms 内等待——测试里多个会话各开新连接（不复用），服务器必须能回头
-/// accept 新连接，否则与客户端互相等死。
 async fn serve_requests(
     listener: TcpListener,
     total_requests: usize,
@@ -265,9 +274,7 @@ async fn serve_requests(
             let outcome = if first_on_conn {
                 Some(read_fut.await)
             } else {
-                tokio::time::timeout(Duration::from_millis(250), read_fut)
-                    .await
-                    .ok()
+                tokio::time::timeout(READ_WAIT, read_fut).await.ok()
             };
             first_on_conn = false;
             let req = match outcome {
@@ -618,7 +625,9 @@ async fn request_timeout_errors_when_server_is_slow() -> anyhow::Result<()> {
     });
 
     let mut session = potato::Session::new();
-    session.set_connect_timeout(Duration::from_secs(2));
+    // 建连超时放宽：WSL mirrored 网络下 loopback 建连可能停滞 ~31s，
+    // 2s 会在停滞期把「建连超时」误判为本测试要验证的「请求超时」
+    session.set_connect_timeout(Duration::from_secs(65));
     session.set_request_timeout(Duration::from_millis(150));
     let err = session
         .get(&format!("http://127.0.0.1:{port}/slow"), vec![])
@@ -714,33 +723,49 @@ async fn sse_stream_parses_fields_comments_and_line_endings() -> anyhow::Result<
     ];
 
     let server = tokio::spawn(async move {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return;
-        };
-        // Windows 上带未读请求数据关连接会触发 RST 丢响应：先读完请求
-        if read_raw_request(&mut stream).await.is_err() {
-            return;
+        // 多连接长驻（限 8 条）：WSL mirrored 网络下 loopback 建连可能瞬时
+        // RST，客户端限次重试时本服务器须能承接重试连接；分块写时序保留
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            // Windows 上带未读请求数据关连接会触发 RST 丢响应：先读完请求
+            if read_raw_request(&mut stream).await.is_err() {
+                continue;
+            }
+            let _ = stream
+                .write_all(&head(
+                    "HTTP/1.1 200 OK",
+                    &[
+                        ("Content-Type", "text/event-stream"),
+                        ("Transfer-Encoding", "chunked"),
+                    ],
+                ))
+                .await;
+            for piece in &pieces {
+                let _ = stream.write_all(&chunk_frame(piece)).await;
+                let _ = stream.flush().await;
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
         }
-        let _ = stream
-            .write_all(&head(
-                "HTTP/1.1 200 OK",
-                &[
-                    ("Content-Type", "text/event-stream"),
-                    ("Transfer-Encoding", "chunked"),
-                ],
-            ))
-            .await;
-        for piece in &pieces {
-            let _ = stream.write_all(&chunk_frame(piece)).await;
-            let _ = stream.flush().await;
-        }
-        let _ = stream.write_all(b"0\r\n\r\n").await;
     });
 
-    let mut session = potato::Session::new();
-    let mut res = session
-        .get(&format!("http://127.0.0.1:{port}/events"), vec![])
-        .await?;
+    let mut res = None;
+    for attempt in 0..8 {
+        let mut session = potato::Session::new();
+        match session
+            .get(&format!("http://127.0.0.1:{port}/events"), vec![])
+            .await
+        {
+            Ok(r) => {
+                res = Some(r);
+                break;
+            }
+            Err(_err) if attempt < 7 => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(err) => return Err(err),
+        }
+    }
+    let mut res = res.expect("sse get must succeed within retries");
     assert!(
         matches!(res.body, HttpResponseBody::Stream(_)),
         "SSE response must be streamed automatically"
@@ -765,7 +790,8 @@ async fn sse_stream_parses_fields_comments_and_line_endings() -> anyhow::Result<
 
     assert_eq!(sse.last_event_id(), Some("42"));
     assert!(sse.next_event().await?.is_none(), "stream must end");
-    server.await.unwrap();
+    // quota 8 大于实际连接数（重试余量），任务不会自然退出，中止收尾
+    server.abort();
     Ok(())
 }
 
@@ -784,6 +810,15 @@ async fn sse_subscriber_reconnects_with_last_event_id() -> anyhow::Result<()> {
             let Ok(req) = read_raw_request(&mut stream).await else {
                 break;
             };
+            // 路径过滤：并行测试下偶发其他测试的迟到连接落在本端口
+            // （端口复用串扰），只服务本订阅端点，其余 404 后丢弃，
+            // 不计数不污染 seen
+            if req_path(&req) != "/sub" {
+                let _ = stream
+                    .write_all(&resp("HTTP/1.1 404 Not Found", &[], b"stray"))
+                    .await;
+                continue;
+            }
             seen_in_server.lock().unwrap().push(req);
             n += 1;
             let event_body: &[u8] = if n == 1 {
@@ -809,7 +844,10 @@ async fn sse_subscriber_reconnects_with_last_event_id() -> anyhow::Result<()> {
 
     let mut sub = SseSubscriber::new(format!("http://127.0.0.1:{port}/sub"))
         .with_retry_delay(Duration::from_millis(20))
-        .with_max_retries(3);
+        // 上限放宽到 2000×20ms=40s：WSL mirrored 网络下单次建连可能被
+        // Windows 侧栈停滞 ~31s（SYN 静默丢弃），传输层失败按订阅语义
+        // 重连即可恢复；正常路径重连间隔仍为 20ms 不变
+        .with_max_retries(2000);
     let e1 = sub.next_event().await?;
     assert_eq!(e1.id.as_deref(), Some("evt-1"));
     assert_eq!(e1.data, "first");
@@ -1161,36 +1199,43 @@ async fn chunked_trailers_are_parsed_into_response() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(async move {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return;
-        };
-        // Windows 上带未读请求数据关连接会触发 RST 丢响应：先读完请求
-        if read_raw_request(&mut stream).await.is_err() {
-            return;
-        }
-        let _ = stream
-            .write_all(&head(
+        // 多连接长驻（限 8 条）：WSL mirrored 网络下 loopback 建连可能瞬时
+        // RST，客户端限次重试时本服务器须能承接重试连接
+        serve_requests(listener, 8, no_accepts(), |_| {
+            let mut out = head(
                 "HTTP/1.1 200 OK",
                 &[
                     ("Transfer-Encoding", "chunked"),
                     ("Trailer", "X-Checksum"),
                 ],
-            ))
-            .await;
-        let _ = stream.write_all(&chunk_frame(b"hello")).await;
-        let _ = stream.write_all(b"0\r\nX-Checksum: deadbeef\r\n\r\n").await;
+            );
+            out.extend_from_slice(&chunk_frame(b"hello"));
+            out.extend_from_slice(b"0\r\nX-Checksum: deadbeef\r\n\r\n");
+            out
+        })
+        .await;
     });
 
-    let mut session = potato::Session::new();
-    let mut res = session
-        .get(&format!("http://127.0.0.1:{port}/trailer"), vec![])
-        .await?;
-    assert_eq!(res.body.data().await, b"hello");
-    assert_eq!(
-        res.trailers.get("X-Checksum").map(|v| &**v),
-        Some("deadbeef")
-    );
-    server.await.unwrap();
+    for attempt in 0..8 {
+        let mut session = potato::Session::new();
+        match session
+            .get(&format!("http://127.0.0.1:{port}/trailer"), vec![])
+            .await
+        {
+            Ok(mut res) => {
+                assert_eq!(res.body.data().await, b"hello");
+                assert_eq!(
+                    res.trailers.get("X-Checksum").map(|v| &**v),
+                    Some("deadbeef")
+                );
+                break;
+            }
+            Err(_err) if attempt < 7 => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(err) => return Err(err),
+        }
+    }
+    // quota 8 大于实际连接数（重试余量），任务不会自然退出，中止收尾
+    server.abort();
     Ok(())
 }
 
@@ -1455,39 +1500,45 @@ async fn https_target_via_connect_proxy_with_basic_auth() -> anyhow::Result<()> 
     let proxy_seen = Arc::new(Mutex::new(Vec::<RawReq>::new()));
     let proxy_seen_in_server = proxy_seen.clone();
     let proxy = tokio::spawn(async move {
-        let Ok((mut client, _)) = proxy_listener.accept().await else {
-            return;
-        };
-        let Ok(req) = read_raw_request(&mut client).await else {
-            return;
-        };
-        proxy_seen_in_server.lock().unwrap().push(req);
-        let _ = client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await;
-        let _ = client.flush().await;
-        let Ok(mut target) = TcpStream::connect(("127.0.0.1", target_port)).await else {
-            return;
-        };
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+        // 多连接长驻（限 8 条）：WSL mirrored 网络下 loopback 建连可能瞬时
+        // RST，客户端流程限次重试时本服务器须能继续接续
+        for _ in 0..8 {
+            let Ok((mut client, _)) = proxy_listener.accept().await else {
+                return;
+            };
+            let Ok(req) = read_raw_request(&mut client).await else {
+                return;
+            };
+            proxy_seen_in_server.lock().unwrap().push(req);
+            let _ = client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await;
+            let _ = client.flush().await;
+            let Ok(mut target) = TcpStream::connect(("127.0.0.1", target_port)).await else {
+                continue;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+        }
     });
 
     let acceptor = self_signed_acceptor()?;
     let target = tokio::spawn(async move {
-        let Ok((tcp, _)) = target_listener.accept().await else {
-            return;
-        };
-        let Ok(mut tls) = acceptor.accept(tcp).await else {
-            return;
-        };
-        if let Ok(req) = read_raw_request(&mut tls).await {
-            let body = if req_path(&req) == "/secure-path" {
-                "behind-tls"
-            } else {
-                "wrong-path"
+        for _ in 0..8 {
+            let Ok((tcp, _)) = target_listener.accept().await else {
+                return;
             };
-            let _ = tls.write_all(&resp("HTTP/1.1 200 OK", &[], body.as_bytes())).await;
-            let _ = tls.flush().await;
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            if let Ok(req) = read_raw_request(&mut tls).await {
+                let body = if req_path(&req) == "/secure-path" {
+                    "behind-tls"
+                } else {
+                    "wrong-path"
+                };
+                let _ = tls.write_all(&resp("HTTP/1.1 200 OK", &[], body.as_bytes())).await;
+                let _ = tls.flush().await;
+            }
         }
     });
 
@@ -1501,22 +1552,36 @@ async fn https_target_via_connect_proxy_with_basic_auth() -> anyhow::Result<()> 
     assert_eq!(cfg.auth, None);
 
     let tls_cfg = potato::ClientTlsConfig::new().with_dangerous_skip_verification();
-    let mut session = potato::Session::new()
-        .with_tls_config(tls_cfg)
-        .with_proxy(&format!("http://alice:secret@127.0.0.1:{proxy_port}"))?;
-    let mut res = session
-        .get(
-            &format!("https://127.0.0.1:{target_port}/secure-path"),
-            vec![],
-        )
-        .await?;
-    assert_eq!(res.http_code, 200);
-    assert_eq!(res.body.data().await, b"behind-tls");
+    // 客户端流程限次重试：WSL mirrored 网络下 loopback 建连可能瞬时 RST
+    // （实测表现为 get 报 Connection reset by peer），重试覆盖传输层瞬态；
+    // 代理与目标服务器为多连接长驻，可承接重试
+    for attempt in 0..8 {
+        let mut session = potato::Session::new()
+            .with_tls_config(tls_cfg.clone())
+            .with_proxy(&format!("http://alice:secret@127.0.0.1:{proxy_port}"))?;
+        match session
+            .get(
+                &format!("https://127.0.0.1:{target_port}/secure-path"),
+                vec![],
+            )
+            .await
+        {
+            Ok(res) => {
+                let mut res = res;
+                assert_eq!(res.http_code, 200);
+                assert_eq!(res.body.data().await, b"behind-tls");
+                break;
+            }
+            // 传输层瞬态（RST/停滞）：换会话重试；服务器为多连接长驻可承接
+            Err(_err) if attempt < 7 => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(err) => return Err(err),
+        }
+    }
 
     // 隧道保持打开（客户端连接未断开），copy_bidirectional 不会自行返回；
-    // CONNECT 报文早已捕获，中止代理任务收尾即可
+    // CONNECT 报文早已捕获，中止两个长驻任务收尾即可
     proxy.abort();
-    target.await.unwrap();
+    target.abort();
     let reqs = proxy_seen.lock().unwrap();
     assert_eq!(
         reqs[0].request_line,
@@ -1540,28 +1605,41 @@ async fn plain_http_target_via_proxy_uses_absolute_url_target() -> anyhow::Resul
     let proxy_seen = Arc::new(Mutex::new(Vec::<RawReq>::new()));
     let proxy_seen_in_server = proxy_seen.clone();
     let proxy = tokio::spawn(async move {
-        serve_requests(proxy_listener, 1, no_accepts(), move |req| {
+        // quota 8：WSL mirrored 网络下建连瞬时 RST 时客户端限次重试，
+        // 本服务器须能承接重试请求（重试请求与首次内容一致，断言取首条）
+        serve_requests(proxy_listener, 8, no_accepts(), move |req| {
             proxy_seen_in_server.lock().unwrap().push(req);
             resp("HTTP/1.1 200 OK", &[], b"via-plain-proxy")
         })
         .await;
     });
 
-    let mut session = potato::Session::new().with_proxy_config(potato::ProxyConfig {
-        host: "127.0.0.1".to_string(),
-        port: proxy_port,
-        auth: None,
-    });
-    let mut res = session
-        .get(
-            &format!("http://127.0.0.1:{target_port}/plain"),
-            vec![],
-        )
-        .await?;
-    assert_eq!(res.http_code, 200);
-    assert_eq!(res.body.data().await, b"via-plain-proxy");
+    for attempt in 0..8 {
+        let mut session = potato::Session::new().with_proxy_config(potato::ProxyConfig {
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            auth: None,
+        });
+        match session
+            .get(
+                &format!("http://127.0.0.1:{target_port}/plain"),
+                vec![],
+            )
+            .await
+        {
+            Ok(res) => {
+                let mut res = res;
+                assert_eq!(res.http_code, 200);
+                assert_eq!(res.body.data().await, b"via-plain-proxy");
+                break;
+            }
+            Err(_err) if attempt < 7 => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(err) => return Err(err),
+        }
+    }
 
-    proxy.await.unwrap();
+    // quota 8 大于实际请求数（重试余量），任务不会自然退出，中止收尾
+    proxy.abort();
     let reqs = proxy_seen.lock().unwrap();
     assert_eq!(
         reqs[0].request_line,

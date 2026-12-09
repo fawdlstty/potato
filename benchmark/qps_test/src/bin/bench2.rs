@@ -180,11 +180,25 @@ fn main() {
     let ip = std::env::var("BENCH_BIND_IP").unwrap_or_else(|_| "127.0.0.1".to_string());
     let addr = format!("{}:{}", ip, port);
 
-    // 预构造 GET 请求字节（HTTP/1.1、Host、keep-alive）
-    let req = Arc::new(
-        format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n\r\n", path, addr)
-            .into_bytes(),
-    );
+    // 预构造请求字节（HTTP/1.1、Host、keep-alive、Accept-Encoding: identity）。
+    // BENCH_METHOD=POST 切 POST 空体 + Content-Type: text/plain，与榜单仓
+    // .load_scripts/user_post.lua 同形（common.configure 的 identity 头同补）；
+    // 默认 GET，与 default.lua 形态一致。
+    let method = std::env::var("BENCH_METHOD").unwrap_or_else(|_| "GET".to_string());
+    let req = Arc::new(match method.as_str() {
+        "POST" => format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\n\
+             Accept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n",
+            path, addr
+        )
+        .into_bytes(),
+        _ => format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\n\
+             Connection: keep-alive\r\n\r\n",
+            path, addr
+        )
+        .into_bytes(),
+    });
 
     let deadline = Instant::now() + Duration::from_secs(secs);
 

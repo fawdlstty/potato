@@ -180,9 +180,20 @@ fn find_line_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// SSE 建连结果：区分传输层故障与 HTTP 层拒绝。传输层故障（TCP/TLS/请求
+/// 超时等 IO 失败）是订阅场景的常态瞬态（弱网/代理重置/负载下端口抖动），
+/// 按 retry 间隔自动重连；HTTP 层拒绝（非 2xx、非 event-stream 响应）是
+/// 服务端明确表态，重连也不会更好，立即报错。
+enum ConnectOutcome {
+    Stream(SseStream),
+    Transport(anyhow::Error),
+    Rejected(anyhow::Error),
+}
+
 /// SSE 订阅会话：自动重连 + Last-Event-ID 回传（Mercure/MCP/A2A 等订阅
-/// 场景的通用入口）。流断开（EOF/错误）后按 retry 间隔自动重连，重连请求
-/// 自动携带 `Last-Event-ID` 头；`retry:` 字段更新等待间隔。
+/// 场景的通用入口）。流断开（EOF/错误）及建连传输层失败后按 retry 间隔
+/// 自动重连，重连请求自动携带 `Last-Event-ID` 头；`retry:` 字段更新等待
+/// 间隔。HTTP 层拒绝（非 2xx / 非 event-stream）立即报错不重试。
 pub struct SseSubscriber {
     url: String,
     headers: Vec<crate::Headers>,
@@ -240,12 +251,21 @@ impl SseSubscriber {
         self.last_event_id.as_deref()
     }
 
-    /// 取下一个事件；断线自动重连（携带 Last-Event-ID），超过重连上限或
-    /// 服务端返回非 SSE 响应时报错
+    /// 取下一个事件；断线与建连传输层失败自动重连（携带 Last-Event-ID），
+    /// 超过重连上限或服务端 HTTP 层拒绝（非 2xx / 非 event-stream）时报错
     pub async fn next_event(&mut self) -> anyhow::Result<SseEvent> {
         loop {
             if self.stream.is_none() {
-                self.connect().await?;
+                match self.connect().await {
+                    ConnectOutcome::Stream(stream) => self.stream = Some(stream),
+                    ConnectOutcome::Transport(err) => {
+                        self.stream = None;
+                        self.backoff().await.map_err(|e| {
+                            anyhow::anyhow!("sse connect failed: {err}; retry failed: {e}")
+                        })?;
+                    }
+                    ConnectOutcome::Rejected(err) => return Err(err),
+                }
             }
             let stream = self.stream.as_mut().expect("stream connected");
             match stream.next_event().await {
@@ -274,7 +294,7 @@ impl SseSubscriber {
         }
     }
 
-    async fn connect(&mut self) -> anyhow::Result<()> {
+    async fn connect(&mut self) -> ConnectOutcome {
         let mut headers = self.headers.clone();
         if let Some(id) = &self.last_event_id {
             headers.push(crate::Headers::Custom((
@@ -287,9 +307,16 @@ impl SseSubscriber {
             "text/event-stream".to_string(),
         )));
         let mut sess = crate::client::Session::new();
-        let mut res = sess.get(&self.url, headers).await?;
+        let mut res = match sess.get(&self.url, headers).await {
+            Ok(res) => res,
+            // TCP/TLS/请求超时等传输层故障：按重连策略恢复
+            Err(err) => return ConnectOutcome::Transport(err),
+        };
         if res.http_code >= 300 {
-            anyhow::bail!("sse subscribe failed with status {}", res.http_code);
+            return ConnectOutcome::Rejected(anyhow::anyhow!(
+                "sse subscribe failed with status {}",
+                res.http_code
+            ));
         }
         let content_type = res.get_header("Content-Type").unwrap_or("").to_string();
         if !content_type
@@ -297,10 +324,14 @@ impl SseSubscriber {
             .next()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
         {
-            anyhow::bail!("sse subscribe got non-event-stream content-type: {content_type}");
+            return ConnectOutcome::Rejected(anyhow::anyhow!(
+                "sse subscribe got non-event-stream content-type: {content_type}"
+            ));
         }
-        self.stream = Some(SseStream::from_response(&mut res)?);
-        Ok(())
+        match SseStream::from_response(&mut res) {
+            Ok(stream) => ConnectOutcome::Stream(stream),
+            Err(err) => ConnectOutcome::Rejected(err),
+        }
     }
 
     async fn backoff(&mut self) -> anyhow::Result<()> {

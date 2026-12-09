@@ -3611,11 +3611,14 @@ impl HttpServer {
     }
 
     /// 开关 ultraspeed 模式（opt-in 极简头模式）：开启后本服务产生的响应
-    /// 不再附带任何默认附加头（Date/Server/Content-Type/Pragma/
-    /// Cache-Control），仅保留协议必需的 Connection，响应形态为
-    /// 「状态行 + Connection + Content-Length + body」，用于对字节量敏感
-    /// 的极致吞吐场景。用户在 handler 里显式 `add_header`/`append_header`
-    /// 的头不受影响，照常输出。
+    /// 不再附带任何默认附加头（Date/Server/Connection/Content-Type/
+    /// Pragma/Cache-Control 全部不发），响应形态为「状态行 +
+    /// Content-Length + body」，用于对字节量敏感的极致吞吐场景。
+    /// HTTP/1.1 默认持久连接（RFC 7230），keep-alive 无需回显头；
+    /// Connection: close 由连接循环在非持久连接上单独补写。HTTP/1.0
+    /// keep-alive 客户端因收不到 keep-alive 头会按非持久处理（功能降级
+    /// 非错误）。用户在 handler 里显式 `add_header`/`append_header` 的头
+    /// 不受影响，照常输出。
     ///
     /// 设置须发生在 [`HttpServer::serve_http`] 等服务开始之前：响应构造与
     /// 静态模板快路径按首次构建时刻的开关状态固化字节形态，运行中途翻转
@@ -4286,11 +4289,13 @@ impl HttpServer {
         crate::grpc::startup_prepare();
         let pipe_ctx = Arc::clone(&self.pipe_ctx);
 
-        // 每核 current-thread 拓扑（默认启用）：环境变量
-        // POTATO_PER_CORE=0 显式关闭。N 个工作线程各持独立 current-thread
-        // runtime 与 SO_REUSEPORT 监听，连接终身单线程亲和（无工作窃取与
-        // 跨线程唤醒）。平台不支持 SO_REUSEPORT 时静默回退共享监听拓扑。
-        if Self::per_core_enabled() && Self::reuseport_supported() {
+        // 每核 current-thread 拓扑（plain h1 默认关闭，见
+        // per_core_enabled_with_default）：环境变量 POTATO_PER_CORE 显式
+        // 覆盖（=0 关闭，其余值含 =1 开启）。N 个工作线程各持独立
+        // current-thread runtime 与 SO_REUSEPORT 监听，连接终身单线程亲和
+        // （无工作窃取与跨线程唤醒）。平台不支持 SO_REUSEPORT 时静默回退
+        // 共享监听拓扑。
+        if Self::per_core_enabled_with_default(false) && Self::reuseport_supported() {
             let handle_conn: PerCoreConnHandler = Arc::new(|pipe_ctx, client_addr, stream| {
                 Self::spawn_http1_connection(pipe_ctx, client_addr, HttpStream::from_tcp(stream));
             });
@@ -4301,7 +4306,7 @@ impl HttpServer {
         // 分发到各 worker current-thread runtime（连接终身单线程），拓扑
         // 形态与 Linux per-core 等价；POTATO_PER_CORE=0 回退共享监听拓扑。
         #[cfg(windows)]
-        if Self::per_core_enabled() {
+        if Self::per_core_enabled_with_default(false) {
             let handle_conn: PerCoreConnHandler = Arc::new(|pipe_ctx, client_addr, stream| {
                 Self::spawn_http1_connection(pipe_ctx, client_addr, HttpStream::from_tcp(stream));
             });
@@ -4324,16 +4329,22 @@ impl HttpServer {
     }
 
     fn per_core_enabled() -> bool {
-        // 显式开关最高优先级：POTATO_PER_CORE=0 关闭，其余设置值（含 =1）
-        // 开启（测试套件显式开启以验证拓扑行为）。
+        Self::per_core_enabled_with_default(!cfg!(debug_assertions))
+    }
+
+    /// 每核拓扑开关：POTATO_PER_CORE 显式设置优先（=0 关闭，其余值含 =1
+    /// 开启）；未设置时取调用方按协议入口给的默认值。默认值分化依据
+    /// （2026-12-09 同机同客户端 ABBA 对照）：plain h1 闭环负载（zrk 类）
+    /// 下共享监听拓扑 CPU 效率更优（d1 CPU/req 8.4 vs 9.9µs、d8 2.3 vs
+    /// 2.6µs）——SO_REUSEPORT 内核哈希连接分配忙闲不均（20 worker 最忙/
+    /// 最闲 3.8 倍，共享拓扑 1.9 倍），故 plain h1（serve_http）默认关闭；
+    /// TLS/h2 入口维持 release 默认启用（握手与长连接 worker 亲和的既有
+    /// ABBA 优势 TLS d1 +32~36%/d8 +13% 保持）。
+    fn per_core_enabled_with_default(default_enabled: bool) -> bool {
         if let Some(v) = std::env::var_os("POTATO_PER_CORE") {
             return v != *std::ffi::OsStr::new("0");
         }
-        // 默认值按构建 profile：release 启用每核拓扑，
-        // debug 构建（含 cargo test 默认 profile）回退共享监听拓扑——测试
-        // 进程并行起几十个服务器，每服务器 N worker 线程会放大到上千线程
-        // 且就绪窗口随 N 变长，共享拓扑才是测试环境的稳定默认。
-        !cfg!(debug_assertions)
+        default_enabled
     }
 
     fn per_core_worker_count() -> usize {
@@ -4968,7 +4979,7 @@ mod ultraspeed_template_tests {
         assert!(!text.contains("Content-Type: "));
         assert!(!text.contains("Pragma"));
         assert!(!text.contains("Cache-Control"));
-        assert!(text.contains("Connection: keep-alive\r\n"));
+        assert!(!text.contains("Connection: "));
         assert!(text.contains("Content-Length: 8\r\n"));
         assert!(text.ends_with("\r\n\r\ntpl-body"));
 

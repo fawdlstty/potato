@@ -9,5 +9,15 @@ edition = "2021"
 potato = { path = "../../potato" }
 tokio = { version = "1.53.1", features = ["full"] }
 anyhow = "1"
+socket2 = "0.6"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+
+[features]
+# 转发 potato 的分阶段计时（READ_PARSE/DISPATCH/WRITE µs/req，2s 周期 stderr 转储）
+bench-phases = ["potato/bench-phases"]
+# 转发 potato 的 jemalloc 全局分配器（ABBA 对照用）
+jemalloc = ["potato/jemalloc"]
 
 [profile.release]
