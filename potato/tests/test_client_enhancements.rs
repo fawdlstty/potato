@@ -679,6 +679,9 @@ async fn auto_decompress_gzip_and_raw_passthrough() -> anyhow::Result<()> {
     );
 
     // 关闭自动解压：拿到原始 gzip 字节，头原样保留
+    // 显式释放旧会话：遮蔽重绑定不会触发 Drop，旧 socket 保持打开会让
+    // 测试服务器的 keep-alive 读既等不到数据也等不到 EOF，只能等满窗口
+    drop(session);
     let mut session = potato::Session::new().without_auto_decompress();
     let mut res = session
         .get(&format!("http://127.0.0.1:{port}/gz"), vec![])
