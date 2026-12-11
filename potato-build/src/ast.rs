@@ -91,6 +91,43 @@ pub struct Rpc {
     pub output: String,
     pub client_stream: bool,
     pub server_stream: bool,
+    /// `google.api.http` 绑定（主选择器在前，`additional_bindings` 依序
+    /// 追加）；空 = 未注解，不生成 REST 转码路由。
+    pub http: Vec<HttpRule>,
+}
+
+/// `google.api.http` 注解的单条 HTTP 绑定。
+#[derive(Debug, Clone)]
+pub struct HttpRule {
+    pub method: HttpBindingMethod,
+    /// URI 模板（`/v1/users/{user_id}` 形态，可含 `{var=*}`/`{var=**}`/
+    /// `{a.b}` 嵌套绑定与 `:verb` 后缀）。
+    pub template: String,
+    /// 请求体映射：None = 无 body（字段走 query）；`Some("*")` = 整消息；
+    /// `Some(name)` = 指定字段（点分段嵌套）。
+    pub body: Option<String>,
+}
+
+/// google.api.http 支持的 HTTP 动词（custom 动词不支持，解析期拒绝）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpBindingMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpBindingMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpBindingMethod::Get => "GET",
+            HttpBindingMethod::Post => "POST",
+            HttpBindingMethod::Put => "PUT",
+            HttpBindingMethod::Patch => "PATCH",
+            HttpBindingMethod::Delete => "DELETE",
+        }
+    }
 }
 
 /// well-known 类型映射（运行时原生类型，不生成代码）。

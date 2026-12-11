@@ -123,6 +123,8 @@ pub struct RpcGen {
     /// 打散请求的原始消息 idx（ReqShape::Fields 或 client-streaming 整消息
     /// 入参为普通消息时必填，供流式元素类型定位）。
     pub req_msg_idx: Option<usize>,
+    /// `google.api.http` 绑定（主 + additional_bindings 依序）；空 = 未注解。
+    pub http: Vec<HttpRule>,
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +457,7 @@ impl Resolver {
                 server_stream: rpc.server_stream,
                 client_stream: rpc.client_stream,
                 req_msg_idx,
+                http: rpc.http.clone(),
             });
         }
         Ok(ServiceGen {

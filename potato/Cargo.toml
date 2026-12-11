@@ -1,6 +1,6 @@
 [package]
 name = "potato"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -32,7 +32,7 @@ httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "pkcs8"], optional = true }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "rand_core"], optional = true }
-potato-macro = { version = "0.5.4", path = "../potato-macro" }
+potato-macro = { version = "0.5.5", path = "../potato-macro" }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic"], optional = true }
 ring = { version = "0.17", optional = true }
 linkme = { version = "0.3.37" }
@@ -102,7 +102,7 @@ libc = "0.2"
 windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_IO"] }
 
 [build-dependencies]
-potato-build = { version = "0.5.4", path = "../potato-build" }
+potato-build = { version = "0.5.5", path = "../potato-build" }
 
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"] }
@@ -179,7 +179,8 @@ metrics = ["std"]
 jsonrpc = ["std"]
 graphql = ["std", "websocket"]
 webfinger = ["std"]
-dns = ["std"]
+dns = ["std", "tls"]
+doq = ["dns", "dep:quinn"]
 ai = ["std"]
 mcp = ["std", "jsonrpc"]
 a2a = ["std", "jsonrpc"]
@@ -199,6 +200,8 @@ embed-zstd = ["std", "potato-macro/zstd-embed", "dep:ruzstd"]
 ssh = ["std", "dep:russh"]
 tls = ["std", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:tokio-rustls", "dep:webpki-roots"]
 webdav = ["std", "dep:bytes", "dep:dav-server", "dep:futures-util", "dep:webpki-roots"]
+caldav = ["webdav", "dav-server/caldav"]
+carddav = ["webdav", "dav-server/carddav"]
 acme = ["std", "tls", "dep:instant-acme", "dep:x509-parser"]
 webrtc = ["std", "dep:webrtc", "dep:rtc", "dep:uuid", "dep:bytes", "tls"]
 media = ["std"]
@@ -207,6 +210,7 @@ hls = ["media", "dep:mp4", "dep:m3u8-rs"]
 vod = ["media", "dep:mp4"]
 rtmp = ["media", "dep:rml_amf0"]
 rtsp-pull = ["media", "dep:rtsp-types"]
+rtsp-server = ["rtsp-pull"]
 moq = ["webtransport"]
 full = [
     "std",
@@ -221,6 +225,8 @@ full = [
     "masque",
     "webtransport",
     "webdav",
+    "caldav",
+    "carddav",
     "acme",
     "webrtc",
     "metrics",
@@ -228,6 +234,7 @@ full = [
     "graphql",
     "webfinger",
     "dns",
+    "doq",
     "ai",
     "mcp",
     "a2a",
@@ -240,5 +247,6 @@ full = [
     "vod",
     "rtmp",
     "rtsp-pull",
+    "rtsp-server",
     "moq",
 ]

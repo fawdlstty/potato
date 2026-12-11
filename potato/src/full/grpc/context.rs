@@ -13,6 +13,8 @@ pub enum Transport {
     GrpcWebH1,
     /// gRPC-Web over HTTP/2
     GrpcWebH2,
+    /// gRPC-JSON 转码（google.api.http 注解的 REST+JSON 形态）
+    Rest,
 }
 
 #[derive(Debug, Clone)]

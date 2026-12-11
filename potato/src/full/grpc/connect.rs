@@ -84,8 +84,9 @@ fn route_connect(req: &HttpRequest) -> Option<(ConnectInfo, GrpcDispatchRef)> {
 }
 
 /// gRPC 状态码 → Connect 规范 snake_case 错误码名（EndStreamResponse 与
-/// unary 错误体共用；未知码回落 unknown）。
-fn connect_code_name(code: u32) -> &'static str {
+/// unary 错误体共用；未知码回落 unknown）。pub(crate)：转码 REST 错误体
+/// 复用同一码名表。
+pub(crate) fn connect_code_name(code: u32) -> &'static str {
     match code {
         Status::OK => "ok",
         Status::CANCELLED => "canceled",

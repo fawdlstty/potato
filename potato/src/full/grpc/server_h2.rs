@@ -45,6 +45,13 @@ pub(crate) async fn try_handle_h2(
     {
         return outcome.map(|()| H2GrpcOutcome::Handled);
     }
+    // gRPC-JSON 转码拦截（POST-only 的 grpc/connect 判定之前；转码可承载
+    // 任意方法，路径模板命中即接管，未命中交还下方 gRPC / 普通管线）
+    if super::transcode::try_handle_h2(&mut req_head, &mut respond, req, &pipe_ctx, client_addr)
+        .await?
+    {
+        return Ok(H2GrpcOutcome::Handled);
+    }
     let Some((info, dispatch)) = route_request(req, true) else {
         return Ok(H2GrpcOutcome::Fallback(Box::new((req_head, respond))));
     };
@@ -130,12 +137,34 @@ pub(crate) async fn try_handle_h2(
     };
     let ctx = GrpcContext::new(Some(client_addr), snapshot_headers(req), transport);
 
-    let decode_b64 = |payload: &[u8]| -> Option<Vec<u8>> {
-        crate::full::grpc::base64_decode(std::str::from_utf8(payload).ok()?)
+    // gRPC-Web text 请求体归一为原始帧字节（整帧序列编码主形态 + 逐帧载荷
+    // 编码兼容形态，见 normalize_text_body）；归一失败 = 协议层畸形，回
+    // trailers-only INTERNAL（此前直接在 base64 文本上按帧解析，规范主形态
+    // 必然 malformed）。归一后载荷已是原始字节，二级逐帧解码传 None（与 h1
+    // 同构，避免把恰好是合法 base64 的载荷二次解码）。
+    let frames_body: Vec<u8>;
+    let body_ref: &[u8] = if info.text {
+        match super::server_common::normalize_text_body(&body) {
+            Some(decoded) => {
+                frames_body = decoded;
+                &frames_body
+            }
+            None => {
+                send_trailers_only(
+                    &mut respond,
+                    &info,
+                    &Status::internal("malformed grpc-web-text body: not valid base64 frames"),
+                    &cors_headers,
+                )?;
+                return Ok(H2GrpcOutcome::Handled);
+            }
+        }
+    } else {
+        &body
     };
 
     let response =
-        dispatch_request(dispatch, &req.url_path, &info, &body, request_encoding, ctx, decode_b64).await;
+        dispatch_request(dispatch, &req.url_path, &info, body_ref, request_encoding, ctx, |_| None).await;
 
     let compress = accepts_gzip(req.get_header("grpc-accept-encoding"));
     write_response(&mut respond, &info, response, compress, &cors_headers).await?;
@@ -198,8 +227,8 @@ async fn handle_client_streaming_h2(
     let (tx, rx) = tokio::sync::mpsc::channel::<super::status::Result<Vec<u8>>>(16);
 
     if info.text {
-        // gRPC-Web text：帧序整体 base64 编码，帧边界无法在编码流上识别
-        // ——先整体读完（request_timeout 窗口）再解码馈送（与 h1 同源）
+        // gRPC-Web text：请求体归一为原始帧字节后整批馈送（整帧序列编码
+        // 主形态 + 逐帧载荷编码兼容形态，与 unary/h1 同一套 normalize 语义）
         let mut body = req_head.into_body();
         let read_all = async {
             let mut buf = Vec::new();
@@ -227,10 +256,17 @@ async fn handle_client_streaming_h2(
                 );
             }
         };
-        let decoded = std::str::from_utf8(&raw)
-            .ok()
-            .and_then(crate::full::grpc::base64_decode)
-            .unwrap_or(raw);
+        let decoded = match super::server_common::normalize_text_body(&raw) {
+            Some(decoded) => decoded,
+            None => {
+                return send_trailers_only(
+                    respond,
+                    &info,
+                    &Status::internal("malformed grpc-web-text body: not valid base64 frames"),
+                    cors_headers,
+                );
+            }
+        };
         let frames = match wire::parse_frames(&decoded) {
             Ok(frames) => frames,
             Err(e) => {

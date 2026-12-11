@@ -2,15 +2,17 @@
 //! server（手写 DESCRIBE/SETUP/PLAY 应答 + interleaved `$` 帧）验证——
 //!
 //! - 信令往返：puller 的 DESCRIBE/SETUP/PLAY 应答被正确解析（进入
-//!   playing 状态，hub 侧 rtsp 协议发布中）；
-//! - interleaved RTP → hub：单 NAL IDR 与 FU-A 分片重组为 Annex B
+//!   playing 状态，进程总线侧 rtsp 协议发布中）；
+//! - interleaved RTP → 总线：单 NAL IDR 与 FU-A 分片重组为 Annex B
 //!   MediaPacket（keyframe 标记、`00 00 00 01` 起始码、毫秒时间戳首包
 //!   归零）；
-//! - STAP-A 多 NAL 拆包：聚合包内 IDR + 非 IDR 拆为一个 hub 帧；
+//! - STAP-A 多 NAL 拆包：聚合包内 IDR + 非 IDR 拆为一帧；
 //! - sprop-parameter-sets → avcC（CodecConfig.config 断言）；
-//! - 假 server 断开 → hub 侧流 ended；句柄显式 stop 同样 ended。
+//! - 假 server 断开 → 总线侧流 ended；句柄显式 stop 同样 ended。
 //!
 //! 端口一律 127.0.0.1:24xxx（1024-32767 空隙段，CI 端口守卫要求）。
+//! 进程总线为单例：并行用例共用同一总线，流 path 逐用例唯一
+//! （"live/rp-*"），流表断言一律按 path 过滤。
 #![cfg(feature = "rtsp-pull")]
 
 use std::collections::HashMap;
@@ -18,9 +20,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use potato::media::rtsp_pull::{PullState, RtspPuller};
-use potato::media::{
-    build_avcc, Codec, MediaHub, MediaProtocol, MediaRequest,
-};
+use potato::media::{build_avcc, Codec, MediaProtocol, MediaRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -194,12 +194,22 @@ fn stap_a(nals: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// 起 puller（默认空鉴权参数）
-async fn start_puller(hub: &MediaHub, port: u16) -> RtspPuller {
+/// 起 puller（默认空鉴权参数；path 各用例唯一——进程总线单例，并行
+/// 用例共用同一总线）
+async fn start_puller(path: &str, port: u16) -> RtspPuller {
     let url = format!("rtsp://127.0.0.1:{port}/live");
-    RtspPuller::start(&url, hub, "app/stream", HashMap::new())
+    RtspPuller::start(&url, path, HashMap::new())
         .await
         .expect("start puller")
+}
+
+/// 流表断言取样：进程总线流表含并行用例的流，一律按 path 过滤
+async fn streams_of(path: &str) -> Vec<potato::media::StreamInfo> {
+    potato::media::streams()
+        .await
+        .into_iter()
+        .filter(|i| i.path == path)
+        .collect()
 }
 
 // ============================================================
@@ -207,7 +217,6 @@ async fn start_puller(hub: &MediaHub, port: u16) -> RtspPuller {
 // ============================================================
 #[tokio::test]
 async fn signal_roundtrip_reaches_playing() {
-    let hub = MediaHub::new();
     let port = get_test_port();
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     let server = tokio::spawn(async move {
@@ -216,18 +225,18 @@ async fn signal_roundtrip_reaches_playing() {
         reqs
     });
 
-    let puller = start_puller(&hub, port).await;
+    let puller = start_puller("live/rp-a", port).await;
     assert!(
         puller.wait_playing(Duration::from_secs(5)).await,
         "信令三步应让 puller 进入 playing"
     );
     assert_eq!(puller.state(), PullState::Playing);
-    // hub 侧：rtsp 协议发布中
-    let infos = hub.streams().await;
-    assert_eq!(infos.len(), 1, "hub 流表应有该流");
-    assert!(infos[0].publishing);
-    assert_eq!(infos[0].protocol, "rtsp");
-    assert_eq!(infos[0].path, "app/stream");
+    // 总线侧：rtsp 协议发布中
+    let mut infos = streams_of("live/rp-a").await;
+    assert_eq!(infos.len(), 1, "总线流表应有该流");
+    let info = infos.remove(0);
+    assert!(info.publishing);
+    assert_eq!(info.protocol, "rtsp");
 
     puller.stop();
     let reqs = server.await.expect("server task");
@@ -249,7 +258,6 @@ async fn signal_roundtrip_reaches_playing() {
 // ============================================================
 #[tokio::test]
 async fn interleaved_rtp_feeds_hub() {
-    let hub = MediaHub::new();
     let port = get_test_port();
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
@@ -276,10 +284,9 @@ async fn interleaved_rtp_feeds_hub() {
         hold_open(&mut sock).await;
     });
 
-    let puller = start_puller(&hub, port).await;
+    let puller = start_puller("live/rp-b", port).await;
     assert!(puller.wait_playing(Duration::from_secs(5)).await);
-    let mut sub = hub
-        .subscribe(&MediaRequest::play("app/stream", MediaProtocol::Rtsp))
+    let mut sub = potato::media::subscribe(&MediaRequest::play("live/rp-b", MediaProtocol::Rtsp))
         .await
         .expect("subscribe");
     let _ = go_tx.send(());
@@ -317,7 +324,6 @@ async fn interleaved_rtp_feeds_hub() {
 // ============================================================
 #[tokio::test]
 async fn stap_a_multi_nal_split() {
-    let hub = MediaHub::new();
     let port = get_test_port();
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
@@ -336,10 +342,9 @@ async fn stap_a_multi_nal_split() {
         hold_open(&mut sock).await;
     });
 
-    let puller = start_puller(&hub, port).await;
+    let puller = start_puller("live/rp-c", port).await;
     assert!(puller.wait_playing(Duration::from_secs(5)).await);
-    let mut sub = hub
-        .subscribe(&MediaRequest::play("app/stream", MediaProtocol::Rtsp))
+    let mut sub = potato::media::subscribe(&MediaRequest::play("live/rp-c", MediaProtocol::Rtsp))
         .await
         .expect("subscribe");
     let _ = go_tx.send(());
@@ -366,7 +371,6 @@ async fn stap_a_multi_nal_split() {
 // ============================================================
 #[tokio::test]
 async fn server_disconnect_ends_stream() {
-    let hub = MediaHub::new();
     let port = get_test_port();
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
@@ -383,10 +387,9 @@ async fn server_disconnect_ends_stream() {
         drop(sock);
     });
 
-    let puller = start_puller(&hub, port).await;
+    let puller = start_puller("live/rp-d", port).await;
     assert!(puller.wait_playing(Duration::from_secs(5)).await);
-    let mut sub = hub
-        .subscribe(&MediaRequest::play("app/stream", MediaProtocol::Rtsp))
+    let mut sub = potato::media::subscribe(&MediaRequest::play("live/rp-d", MediaProtocol::Rtsp))
         .await
         .expect("subscribe");
     let _ = go_tx.send(());
@@ -406,7 +409,6 @@ async fn server_disconnect_ends_stream() {
 // ============================================================
 #[tokio::test]
 async fn explicit_stop_ends_stream() {
-    let hub = MediaHub::new();
     let port = get_test_port();
     let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
     let server = tokio::spawn(async move {
@@ -414,10 +416,9 @@ async fn explicit_stop_ends_stream() {
         hold_open(&mut sock).await;
     });
 
-    let puller = start_puller(&hub, port).await;
+    let puller = start_puller("live/rp-e", port).await;
     assert!(puller.wait_playing(Duration::from_secs(5)).await);
-    let mut sub = hub
-        .subscribe(&MediaRequest::play("app/stream", MediaProtocol::Rtsp))
+    let mut sub = potato::media::subscribe(&MediaRequest::play("live/rp-e", MediaProtocol::Rtsp))
         .await
         .expect("subscribe");
     puller.stop();

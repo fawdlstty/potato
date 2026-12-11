@@ -574,6 +574,9 @@ fn h2_method_to_http_method(method: &http::Method) -> anyhow::Result<HttpMethod>
         "OPTIONS" => HttpMethod::OPTIONS,
         "PROPFIND" => HttpMethod::PROPFIND,
         "PROPPATCH" => HttpMethod::PROPPATCH,
+        "REPORT" => HttpMethod::REPORT,
+        "MKCALENDAR" => HttpMethod::MKCALENDAR,
+        "MKADDRESSBOOK" => HttpMethod::MKADDRESSBOOK,
         "TRACE" => HttpMethod::TRACE,
         _ => anyhow::bail!("Unsupported HTTP method: {method}"),
     })
@@ -1570,13 +1573,22 @@ impl PipeContext {
     }
 
     pub fn new() -> Self {
-        Self {
+        // hls 关闭时唯一 mut 使用（http_live 装配段）被剔除，压 unused_mut
+        #[allow(unused_mut)]
+        let mut ctx = Self {
             items: vec![PipeContextItem::Handlers],
             disable_compress: false,
             connections: ConnectionScope::default(),
             early_hint_bytes: None,
             vhosts: Vec::new(),
+        };
+        // #[http_live] 声明式直播挂载（feature `hls`）：编译期 inventory
+        // 登记，这里自动装配成管线项（写了即挂载，configure 零手挂）
+        #[cfg(feature = "hls")]
+        for item in crate::media::hls::http_live_items() {
+            ctx.items.push(PipeContextItem::Custom(item));
         }
+        ctx
     }
 
     pub fn empty() -> Self {
@@ -2342,6 +2354,14 @@ impl PipeContext {
         self.items.push(PipeContextItem::EmbeddedRoute(ret));
     }
 
+    /// 挂载 WebDAV（本地文件系统后端）。`url_path` 为 URL 前缀，
+    /// `local_path` 为落盘根目录。
+    ///
+    /// 启用 `caldav`/`carddav` feature 后，`/calendars/`、`/addressbooks/`
+    /// 前缀下的集合分别按日历/通讯录集合语义工作（MKCALENDAR/
+    /// MKADDRESSBOOK/REPORT 可用）。注意：memfs 后端会自动创建这两个
+    /// 根目录，localfs 不会——需先在 `local_path` 下手工建好 `calendars/`
+    /// 与 `addressbooks/` 目录，否则建集合因父目录缺失回 409。
     #[cfg(feature = "webdav")]
     pub fn use_webdav_localfs(
         &mut self,
@@ -2361,6 +2381,7 @@ impl PipeContext {
             .push(PipeContextItem::Webdav((url_path.into(), dav_server)));
     }
 
+    /// 挂载 WebDAV（内存文件系统后端）
     #[cfg(feature = "webdav")]
     pub fn use_webdav_memfs(&mut self, url_path: impl Into<String>) {
         let dav_server = dav_server::DavHandler::builder()
@@ -2446,60 +2467,35 @@ impl PipeContext {
     /// 挂载 path 在此处指定（红线二）；控制面鉴权不在本方法内置，复用全局
     /// `use_preprocess` 钩子按需拦截。
     #[cfg(feature = "media")]
-    pub fn use_media_api(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
-        let handler = crate::media::MediaApiHandler::new(hub, url_path.into());
+    pub fn use_media_api(&mut self, url_path: impl Into<String>) {
+        let handler = crate::media::MediaApiHandler::new(url_path);
         self.use_custom_async(move |req| {
             let handler = std::sync::Arc::clone(&handler);
             Box::pin(async move { handler.handle_request(req).await })
         });
     }
 
-    /// 注册 HTTP-FLV 拉流端点（feature `flv`）：`GET {path}/{app}/{stream}.flv`
-    /// 返回无限 chunked FLV 流（Content-Type `video/x-flv` + CORS `*`，flv.js
-    /// 直连）。挂载 path 在此处指定（红线二）；鉴权走 hub 的 play_auth 钩子
-    /// （403/410 原样透出），URL query 参数透传给钩子。
-    #[cfg(feature = "flv")]
-    pub fn use_http_flv(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
-        let handler = crate::media::flv::HttpFlvHandler::new(hub, url_path.into());
-        self.use_custom_async(move |req| {
-            let handler = std::sync::Arc::clone(&handler);
-            Box::pin(async move { handler.handle_request(req).await })
-        });
-    }
-
-    /// 注册 WS-FLV 拉流端点（feature `flv`）：`WS {path}/{app}/{stream}` 升级
-    /// 后以 binary 帧推同一份 FLV 字节流（flv.js 原生支持）。挂载 path 在此处
-    /// 指定；鉴权与 query 透传语义同 [`Self::use_http_flv`]。
-    #[cfg(feature = "flv")]
-    pub fn use_ws_flv(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
-        let handler = crate::media::flv::WsFlvHandler::new(hub, url_path.into());
-        self.use_custom_async(move |req| {
-            let handler = std::sync::Arc::clone(&handler);
-            Box::pin(async move { handler.handle_request(req).await })
-        });
-    }
-
-    /// 注册 WHIP 推流端点（feature `media` + `webrtc`，hub 形态）：
+    /// 注册 WHIP 推流端点（feature `media` + `webrtc`，总线形态）：
     /// `POST {path}/{app}/{stream}` 携 SDP offer 建 WebRTC 上行，RTP 解包
-    /// 注入 hub（鉴权走 publish_auth 钩子，AuthReject 原样透出 403/410）；
-    /// `DELETE {path}/{app}/{stream}/{session_id}` 结束会话。挂载 path 在
-    /// 此处指定（红线二）；URL query 参数透传给钩子。
+    /// 注入进程媒体总线（鉴权走流级 publish_auth 钩子，AuthReject 原样
+    /// 透出 403/410）；`DELETE {path}/{app}/{stream}/{session_id}` 结束
+    /// 会话。挂载 path 在此处指定（红线二）；URL query 参数透传给钩子。
     #[cfg(all(feature = "media", feature = "webrtc"))]
-    pub fn use_whip(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
-        let handler = crate::webrtc::WhipWhepHandler::with_hub(url_path, true, hub);
+    pub fn use_whip(&mut self, url_path: impl Into<String>) {
+        let handler = crate::webrtc::WhipWhepHandler::with_hub(url_path, true);
         self.use_custom_async(move |req| {
             let handler = std::sync::Arc::clone(&handler);
             Box::pin(async move { handler.handle_request(req).await })
         });
     }
 
-    /// 注册 WHEP 拉流端点（feature `media` + `webrtc`，hub 形态）：
-    /// `POST {path}/{app}/{stream}` 携 SDP offer 建 WebRTC 下行（hub 包
+    /// 注册 WHEP 拉流端点（feature `media` + `webrtc`，总线形态）：
+    /// `POST {path}/{app}/{stream}` 携 SDP offer 建 WebRTC 下行（总线包
     /// 打包 RTP 推送；无可传编码时按产品口径回 415——AAC 不转码，提示
     /// 走 HTTP-FLV/HLS）。其余鉴权与路径语义同 [`Self::use_whip`]。
     #[cfg(all(feature = "media", feature = "webrtc"))]
-    pub fn use_whep(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
-        let handler = crate::webrtc::WhipWhepHandler::with_hub(url_path, false, hub);
+    pub fn use_whep(&mut self, url_path: impl Into<String>) {
+        let handler = crate::webrtc::WhipWhepHandler::with_hub(url_path, false);
         self.use_custom_async(move |req| {
             let handler = std::sync::Arc::clone(&handler);
             Box::pin(async move { handler.handle_request(req).await })
@@ -2528,26 +2524,6 @@ impl PipeContext {
     #[cfg(all(feature = "media", feature = "webrtc"))]
     pub fn use_whep_room(&mut self, url_path: impl Into<String>) {
         let handler = crate::webrtc::WhipWhepHandler::with_mount(url_path, false);
-        self.use_custom_async(move |req| {
-            let handler = std::sync::Arc::clone(&handler);
-            Box::pin(async move { handler.handle_request(req).await })
-        });
-    }
-
-    /// 注册 HLS 拉流端点（feature `hls`）：`GET {path}/{app}/{stream}.m3u8`
-    /// 播放列表（fMP4 切片，LL-HLS 阻塞 reload 随
-    /// [`crate::media::hls::HlsConfig`] 开关）、`/{app}/{stream}/init.mp4`
-    /// 初始化段、`/seg{N}.m4s` 媒体段。鉴权走 hub 的 play_auth 钩子
-    /// （403/410 原样透出），URL query 参数透传给钩子；响应统一带
-    /// CORS `*`。
-    #[cfg(feature = "hls")]
-    pub fn use_hls(
-        &mut self,
-        url_path: impl Into<String>,
-        hub: crate::media::MediaHub,
-        config: crate::media::hls::HlsConfig,
-    ) {
-        let handler = crate::media::hls::HlsEndpointHandler::new(hub, url_path, config);
         self.use_custom_async(move |req| {
             let handler = std::sync::Arc::clone(&handler);
             Box::pin(async move { handler.handle_request(req).await })
@@ -2602,17 +2578,14 @@ impl PipeContext {
 
     /// 注册 MoQ 会话端点（feature `moq`，实验，拍板⑥不进生产路径）：
     /// WebTransport 会话经自研最小子集（potato-to-potato 定位，draft
-    /// 兼容性局限见 [`crate::media::moq`]）衔接 hub（协议 Moq）。挂载
-    /// path 与 [`Self::use_webtransport`] 同语义；会话 URL query 不透出
-    /// （WebTransportSession 不携带请求头），hub 钩子收到的 url_params
-    /// 为空，鉴权按流路径裁决。
+    /// 兼容性局限见 [`crate::media::moq`]）衔接进程媒体总线（协议 Moq）。
+    /// 挂载 path 与 [`Self::use_webtransport`] 同语义；会话 URL query 不
+    /// 透出（WebTransportSession 不携带请求头），总线钩子收到的
+    /// url_params 为空，鉴权按流路径裁决。
     #[cfg(all(feature = "media", feature = "moq"))]
-    pub fn use_moq(&mut self, url_path: impl Into<String>, hub: crate::media::MediaHub) {
-        self.use_webtransport(url_path, move |session| {
-            let hub = hub.clone();
-            async move {
-                let _ = crate::media::moq::MoqSession::serve(session, &hub).await;
-            }
+    pub fn use_moq(&mut self, url_path: impl Into<String>) {
+        self.use_webtransport(url_path, move |session| async move {
+            let _ = crate::media::moq::MoqSession::serve(session).await;
         });
     }
 

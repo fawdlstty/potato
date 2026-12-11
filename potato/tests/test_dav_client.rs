@@ -83,7 +83,9 @@ async fn dav_client_basic_roundtrip() -> anyhow::Result<()> {
     assert_eq!(body, b"hello dav".to_vec());
 
     // PROPFIND Depth 1：207 + 根集合与直接子级（dav-server 的 href 为去挂载
-    // 前缀形态，带尾斜杠；Depth 1 只列直接子级，不含 col1 内部文件）
+    // 前缀形态，带尾斜杠；Depth 1 只列直接子级，不含 col1 内部文件）。
+    // caldav/carddav feature 下 memfs 启动自动建 /calendars 与 /addressbooks
+    // 两个集合根，条目数随之 +2
     let ms = dav.propfind("", DavDepth::One, None).await?;
     assert!(
         ms.items
@@ -92,10 +94,11 @@ async fn dav_client_basic_roundtrip() -> anyhow::Result<()> {
         "collection entry expected in {:?}",
         ms.items.iter().map(|i| &i.href).collect::<Vec<_>>()
     );
+    let extra_roots = usize::from(cfg!(feature = "caldav")) + usize::from(cfg!(feature = "carddav"));
     assert_eq!(
         ms.items.len(),
-        2,
-        "depth 1 root must list root + col1 only: {:?}",
+        2 + extra_roots,
+        "depth 1 root must list root + col1 (+ caldav/carddav roots): {:?}",
         ms.items.iter().map(|i| &i.href).collect::<Vec<_>>()
     );
 

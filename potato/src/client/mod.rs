@@ -47,7 +47,9 @@ fn is_sse_response(res: &HttpResponse) -> bool {
     is_sse && has_chunked
 }
 
-/// HttpMethod 映射为 http::Method（未知值回落 GET，h2/h3 客户端共用）
+/// HttpMethod 映射为 http::Method（标准方法直映射，WebDAV 系扩展方法
+/// （REPORT/MKCALENDAR/MKADDRESSBOOK 等）按名字构造，未知值回落 GET；
+/// h2/h3 客户端共用）
 #[cfg(any(feature = "http2", feature = "http3"))]
 fn http_method_of(method: &HttpMethod) -> http::Method {
     match method {
@@ -60,7 +62,8 @@ fn http_method_of(method: &HttpMethod) -> http::Method {
         HttpMethod::PATCH => http::Method::PATCH,
         HttpMethod::CONNECT => http::Method::CONNECT,
         HttpMethod::TRACE => http::Method::TRACE,
-        _ => http::Method::GET,
+        _ => http::Method::from_bytes(method.to_string().as_bytes())
+            .unwrap_or(http::Method::GET),
     }
 }
 
@@ -1807,6 +1810,19 @@ pub mod hls;
 /// FLV 文件/内存流推流
 #[cfg(feature = "rtmp")]
 pub mod rtmp;
+/// RTMP 拉流客户端（feature = "rtmp"）：play → 逐 MediaPacket / 总线
+/// 桥接（RtmpPuller）
+#[cfg(feature = "rtmp")]
+pub mod rtmp_play;
+/// 通用拉流面（feature = "rtmp" / "flv" / "rtsp-pull" 任一）：`pull(url)`
+/// 单函数 scheme 自动分流（RTMP play / RTSP / HTTP-FLV / WS-FLV），统一
+/// 收 MediaPacket 与轨表
+#[cfg(any(feature = "rtmp", feature = "flv", feature = "rtsp-pull"))]
+pub mod pull;
+/// `pull` 自由函数提到 client 模块面（`potato::client::pull(url)`——模块
+/// `pull` 与函数 `pull` 分属类型/值命名空间，同名共存）
+#[cfg(any(feature = "rtmp", feature = "flv", feature = "rtsp-pull"))]
+pub use pull::pull;
 
 /// 无会话便捷入口族生成（每次新建会话，h1/h2/h3 共用）
 macro_rules! define_client_method {

@@ -1,6 +1,7 @@
 #![cfg(feature = "vod")]
 //! DVR 录像与点播集成测试：`Recorder` + `VodEndpointHandler` 直调 +
-//! hub 直推（无网络端口，与 test_media_hls 同模式）。覆盖：
+//! `potato::push` 直推进程总线（无网络端口，与 test_media_hls 同模式）。
+//! 覆盖：
 //! 1. session 型：伪 H264+AAC → mp4 crate Mp4Writer 落盘 → Mp4Reader
 //!    读回断言（codec / 样本数 / 时长 / 样本字节）+ on_record 事件 +
 //!    路径模板 {app}/{stream}/{date} 目录展开；
@@ -19,7 +20,7 @@ use tokio::time::timeout;
 
 use potato::media::auth::{AuthReject, MediaAction, MediaProtocol};
 use potato::media::vod::{RecordConfig, RecordEvent, Recorder, VodEndpointHandler, VodSource};
-use potato::media::{build_avcc, Codec, CodecConfig, MediaHub, MediaPacket, Publisher, TrackKind};
+use potato::media::{build_avcc, Codec, CodecConfig, MediaPacket, Publisher, TrackKind};
 use potato::{HttpMethod, HttpRequest, HttpResponseBody};
 
 /// 常见 baseline 档 SPS（同 fmp4/packet 样例，1280x720）
@@ -167,21 +168,19 @@ fn mp4_read_file(path: &Path) -> mp4::Mp4Reader<std::io::BufReader<std::fs::File
 #[tokio::test]
 async fn session_record_mp4_readback() {
     let root = TempRoot::new("session");
-    let hub = MediaHub::new();
-    let publisher = hub
-        .publish(&potato::media::MediaRequest::publish(
-            "live/s1",
-            MediaProtocol::Rtmp,
-        ))
-        .await
-        .expect("publish ok");
+    let publisher = potato::push(&potato::media::MediaRequest::publish(
+        "live/vs1",
+        MediaProtocol::Rtmp,
+    ))
+    .await
+    .expect("publish ok");
     let video_id = publisher.add_track(h264_config()).await;
     let audio_id = publisher.add_track(aac_config()).await;
     assert_eq!(video_id, 1, "video registered first");
     assert_eq!(audio_id, 2);
 
     let source = VodSource::local_fs(root.path());
-    let job = Recorder::start(&hub, "live/s1", &source, RecordConfig::session())
+    let job = Recorder::start("live/vs1", &source, RecordConfig::session())
         .await
         .expect("recorder start");
     let log = event_log();
@@ -201,7 +200,7 @@ async fn session_record_mp4_readback() {
 
     // ---- meta 与落盘布局（路径模板 {app}/{stream}/{date} 展开）----
     assert!(meta.finished);
-    assert_eq!(meta.path, "live/s1");
+    assert_eq!(meta.path, "live/vs1");
     assert_eq!(meta.start_ms, 0, "首包 ts 0");
     assert_eq!(meta.end_ms, 780, "末包 ts 780");
     assert_eq!(meta.segments.len(), 1, "session 型单条目");
@@ -209,7 +208,7 @@ async fn session_record_mp4_readback() {
 
     let entries = std::fs::read_dir(&session_dir).expect("session dir exists").count();
     assert_eq!(entries, 2, "目录内恰好 mp4 + meta.json 两个文件");
-    // 模板展开：root/live/s1/{Y-m-d}（日期形态在 vod.rs 单测覆盖）
+    // 模板展开：root/live/vs1/{Y-m-d}（日期形态在 vod.rs 单测覆盖）
     let rel = session_dir
         .strip_prefix(root.path())
         .expect("under root")
@@ -218,7 +217,7 @@ async fn session_record_mp4_readback() {
         .collect::<Vec<_>>();
     assert_eq!(rel.len(), 3, "模板展开出 3 层：{{app}}/{{stream}}/{{date}}");
     assert_eq!(rel[0], "live");
-    assert_eq!(rel[1], "s1");
+    assert_eq!(rel[1], "vs1");
     assert_eq!(rel[2].len(), 10, "date 形态 Y-m-d（10 字符）");
     assert_eq!(&rel[2][4..5], "-");
     assert_eq!(&rel[2][7..8], "-");
@@ -269,7 +268,7 @@ async fn session_record_mp4_readback() {
     assert_eq!(events.len(), 1, "session 型恰好一个收尾事件");
     let ev = &events[0];
     assert!(ev.finished);
-    assert_eq!(ev.stream_path, "live/s1");
+    assert_eq!(ev.stream_path, "live/vs1");
     assert_eq!(ev.start_ms, 0);
     assert_eq!(ev.end_ms, 780);
     assert_eq!(ev.duration_ms, 780);
@@ -284,20 +283,18 @@ async fn session_record_mp4_readback() {
 #[tokio::test]
 async fn segment_record_files_readback() {
     let root = TempRoot::new("segment");
-    let hub = MediaHub::new();
-    let publisher = hub
-        .publish(&potato::media::MediaRequest::publish(
-            "live/s1",
-            MediaProtocol::Rtmp,
-        ))
-        .await
-        .expect("publish ok");
+    let publisher = potato::push(&potato::media::MediaRequest::publish(
+        "live/vg1",
+        MediaProtocol::Rtmp,
+    ))
+    .await
+    .expect("publish ok");
     let video_id = publisher.add_track(h264_config()).await;
     let audio_id = publisher.add_track(aac_config()).await;
 
     let source = VodSource::local_fs(root.path());
     // 目标 200ms：切点 = ts 200/400/600 关键帧（等关键帧），finish 冲尾段
-    let job = Recorder::start(&hub, "live/s1", &source, RecordConfig::segment(0.2))
+    let job = Recorder::start("live/vg1", &source, RecordConfig::segment(0.2))
         .await
         .expect("recorder start");
     let log = event_log();
@@ -378,7 +375,7 @@ async fn segment_record_files_readback() {
     }
 
     // VodSource.sessions 扫描：按 meta.path 归属
-    let sessions = source.sessions("live/s1").expect("sessions");
+    let sessions = source.sessions("live/vg1").expect("sessions");
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].meta, meta);
 }
@@ -391,16 +388,16 @@ async fn endpoint_list_get_hls() {
     let root = TempRoot::new("endpoint");
     let source = VodSource::local_fs(root.path());
 
-    // --- 造两份录像：segment 型 live/s1 + session 型 live/s2 ---
-    record_segment_fixture(&source, "live/s1").await;
-    record_session_fixture(&source, "live/s2").await;
+    // --- 造两份录像：segment 型 live/ve1 + session 型 live/ve2 ---
+    record_segment_fixture(&source, "live/ve1").await;
+    record_session_fixture(&source, "live/ve2").await;
 
     let handler = VodEndpointHandler::new(source.clone(), "/vod");
 
     // ---- /list：timespans JSON 形态 ----
     let res = call(
         &handler,
-        request("/vod/list", &[("path", "live/s1")]),
+        request("/vod/list", &[("path", "live/ve1")]),
     )
     .await;
     assert_eq!(res.http_code, 200);
@@ -411,13 +408,13 @@ async fn endpoint_list_get_hls() {
     let spans = json["timespans"].as_array().expect("timespans array");
     assert_eq!(spans.len(), 1);
     let s0 = &spans[0];
-    assert_eq!(s0["path"], "live/s1");
+    assert_eq!(s0["path"], "live/ve1");
     assert!(s0["finished"].as_bool().expect("finished"));
     assert_eq!(s0["start_ms"], 0);
     assert_eq!(s0["end_ms"], 780);
     assert_eq!(s0["segments"].as_array().expect("segments").len(), 4);
     let session_rel = s0["session"].as_str().expect("session rel").to_string();
-    assert!(session_rel.starts_with("live/s1/"), "session 目录形如 live/s1/{{date}}");
+    assert!(session_rel.starts_with("live/ve1/"), "session 目录形如 live/ve1/{{date}}");
     assert_eq!(session_rel.split('/').count(), 3, "{{app}}/{{stream}}/{{date}} 三层");
 
     // list 窗口过滤：窗口在录像之外 → 空
@@ -425,7 +422,7 @@ async fn endpoint_list_get_hls() {
         &handler,
         request(
             "/vod/list",
-            &[("path", "live/s1"), ("start", "1000"), ("end", "2000")],
+            &[("path", "live/ve1"), ("start", "1000"), ("end", "2000")],
         ),
     )
     .await;
@@ -437,22 +434,22 @@ async fn endpoint_list_get_hls() {
         &handler,
         request(
             "/vod/list",
-            &[("path", "live/s1"), ("start", "700"), ("end", "800")],
+            &[("path", "live/ve1"), ("start", "700"), ("end", "800")],
         ),
     )
     .await;
     let json: serde_json::Value = serde_json::from_slice(&body_bytes(&res)).expect("json");
     assert_eq!(json["timespans"].as_array().expect("arr").len(), 1, "相交保留");
 
-    // 多流隔离：live/s2 的 list 只含 session 型条目
-    let res = call(&handler, request("/vod/list", &[("path", "live/s2")])).await;
+    // 多流隔离：live/ve2 的 list 只含 session 型条目
+    let res = call(&handler, request("/vod/list", &[("path", "live/ve2")])).await;
     let json: serde_json::Value = serde_json::from_slice(&body_bytes(&res)).expect("json");
     let spans = json["timespans"].as_array().expect("arr");
     assert_eq!(spans.len(), 1);
     assert!(spans[0]["init_file"].is_null(), "session 型无 init_file");
 
     // ---- /get：segment 型窗口裁剪（init + 相交段按序拼接）----
-    let seg_meta = source.sessions("live/s1").expect("sessions").remove(0).meta;
+    let seg_meta = source.sessions("live/ve1").expect("sessions").remove(0).meta;
     let init_bytes = std::fs::read(
         root.path()
             .join(&session_rel)
@@ -471,7 +468,7 @@ async fn endpoint_list_get_hls() {
         &handler,
         request(
             "/vod/get",
-            &[("path", "live/s1"), ("start", "0"), ("duration", "200")],
+            &[("path", "live/ve1"), ("start", "0"), ("duration", "200")],
         ),
     )
     .await;
@@ -486,7 +483,7 @@ async fn endpoint_list_get_hls() {
         &handler,
         request(
             "/vod/get",
-            &[("path", "live/s1"), ("start", "200"), ("duration", "400")],
+            &[("path", "live/ve1"), ("start", "200"), ("duration", "400")],
         ),
     )
     .await;
@@ -500,7 +497,7 @@ async fn endpoint_list_get_hls() {
         &handler,
         request(
             "/vod/get",
-            &[("path", "live/s1"), ("start", "0"), ("duration", "10000")],
+            &[("path", "live/ve1"), ("start", "0"), ("duration", "10000")],
         ),
     )
     .await;
@@ -512,14 +509,14 @@ async fn endpoint_list_get_hls() {
     assert_eq!(reader.sample_count(2).expect("ac"), 40, "全量音频帧");
 
     // ---- /get：session 型整文件返回（字节与落盘一致）----
-    let s2_session = source.sessions("live/s2").expect("sessions").remove(0);
+    let s2_session = source.sessions("live/ve2").expect("sessions").remove(0);
     let s2_meta = s2_session.meta.clone();
     let s2_bytes = std::fs::read(s2_session.dir.join(&s2_meta.segments[0].file)).expect("s2 file");
     let res = call(
         &handler,
         request(
             "/vod/get",
-            &[("path", "live/s2"), ("start", "0"), ("duration", "10000")],
+            &[("path", "live/ve2"), ("start", "0"), ("duration", "10000")],
         ),
     )
     .await;
@@ -558,7 +555,7 @@ async fn endpoint_list_get_hls() {
     // ---- 回落与错误路径 ----
     let mut req = request("/vod/other", &[]);
     assert!(handler.handle_request(&mut req).await.is_none(), "未知路由回落");
-    let mut req = request("/vodx/list", &[("path", "live/s1")]);
+    let mut req = request("/vodx/list", &[("path", "live/ve1")]);
     assert!(handler.handle_request(&mut req).await.is_none(), "前缀相似不误吞");
     let mut req = {
         let mut r = request("/vod/list", &[]);
@@ -571,7 +568,7 @@ async fn endpoint_list_get_hls() {
     assert_eq!(res.http_code, 400, "缺 path → 400");
     let res = call(
         &handler,
-        request("/vod/get", &[("path", "live/s1"), ("start", "0")]),
+        request("/vod/get", &[("path", "live/ve1"), ("start", "0")]),
     )
     .await;
     assert_eq!(res.http_code, 400, "缺 duration → 400");
@@ -604,8 +601,8 @@ async fn endpoint_list_get_hls() {
 async fn hls_vod_playlist_session_type() {
     let root = TempRoot::new("hls_session");
     let source = VodSource::local_fs(root.path());
-    record_session_fixture(&source, "live/s1").await;
-    let rec = source.sessions("live/s1").expect("sessions").remove(0);
+    record_session_fixture(&source, "live/vh1").await;
+    let rec = source.sessions("live/vh1").expect("sessions").remove(0);
     let text = rec.meta.hls_playlist();
     assert!(text.starts_with("#EXTM3U\n"));
     assert!(text.contains("#EXT-X-VERSION:7\n"));
@@ -622,7 +619,7 @@ async fn hls_vod_playlist_session_type() {
 async fn endpoint_with_auth_rejects_and_passes() {
     let root = TempRoot::new("endpoint_auth");
     let source = VodSource::local_fs(root.path());
-    record_segment_fixture(&source, "live/s1").await;
+    record_segment_fixture(&source, "live/va1").await;
 
     // ---- 拒绝：forbidden → 403 + reason 文本（path 取请求 path 参数）----
     let handler = VodEndpointHandler::with_auth(
@@ -634,11 +631,11 @@ async fn endpoint_with_auth_rejects_and_passes() {
             })
         }),
     );
-    let res = call(&handler, request("/vod/list", &[("path", "live/s1")])).await;
+    let res = call(&handler, request("/vod/list", &[("path", "live/va1")])).await;
     assert_eq!(res.http_code, 403);
     assert_eq!(
         String::from_utf8_lossy(&body_bytes(&res)),
-        "no token for live/s1"
+        "no token for live/va1"
     );
 
     // ---- 过期：expired → 410 ----
@@ -651,7 +648,7 @@ async fn endpoint_with_auth_rejects_and_passes() {
         &handler,
         request(
             "/vod/get",
-            &[("path", "live/s1"), ("start", "0"), ("duration", "200")],
+            &[("path", "live/va1"), ("start", "0"), ("duration", "200")],
         ),
     )
     .await;
@@ -678,7 +675,7 @@ async fn endpoint_with_auth_rejects_and_passes() {
     );
     let res = call(
         &handler,
-        request("/vod/list", &[("path", "live/s1"), ("token", "abc")]),
+        request("/vod/list", &[("path", "live/va1"), ("token", "abc")]),
     )
     .await;
     assert_eq!(res.http_code, 200, "放行后正常出 timespans");
@@ -687,10 +684,10 @@ async fn endpoint_with_auth_rejects_and_passes() {
     let mreq = &seen[0];
     assert_eq!(mreq.action, MediaAction::Play);
     assert_eq!(mreq.protocol, MediaProtocol::Vod);
-    assert_eq!(mreq.path, "live/s1");
+    assert_eq!(mreq.path, "live/va1");
     assert_eq!(
         mreq.url_params.get("path").map(String::as_str),
-        Some("live/s1")
+        Some("live/va1")
     );
     assert_eq!(mreq.url_params.get("token").map(String::as_str), Some("abc"));
     assert_eq!(
@@ -747,17 +744,15 @@ async fn endpoint_with_auth_skipped_on_fallthrough() {
 
 /// segment 型录像一份（live/{stream}，200ms 切）
 async fn record_segment_fixture(source: &VodSource, stream_path: &str) {
-    let hub = MediaHub::new();
-    let publisher = hub
-        .publish(&potato::media::MediaRequest::publish(
-            stream_path,
-            MediaProtocol::Rtmp,
-        ))
-        .await
-        .expect("publish ok");
+    let publisher = potato::push(&potato::media::MediaRequest::publish(
+        stream_path,
+        MediaProtocol::Rtmp,
+    ))
+    .await
+    .expect("publish ok");
     let video_id = publisher.add_track(h264_config()).await;
     let audio_id = publisher.add_track(aac_config()).await;
-    let job = Recorder::start(&hub, stream_path, source, RecordConfig::segment(0.2))
+    let job = Recorder::start(stream_path, source, RecordConfig::segment(0.2))
         .await
         .expect("recorder start");
     push_stream(&publisher, video_id, audio_id).await;
@@ -770,17 +765,15 @@ async fn record_segment_fixture(source: &VodSource, stream_path: &str) {
 
 /// session 型录像一份（live/{stream}）
 async fn record_session_fixture(source: &VodSource, stream_path: &str) {
-    let hub = MediaHub::new();
-    let publisher = hub
-        .publish(&potato::media::MediaRequest::publish(
-            stream_path,
-            MediaProtocol::Rtmp,
-        ))
-        .await
-        .expect("publish ok");
+    let publisher = potato::push(&potato::media::MediaRequest::publish(
+        stream_path,
+        MediaProtocol::Rtmp,
+    ))
+    .await
+    .expect("publish ok");
     let video_id = publisher.add_track(h264_config()).await;
     let audio_id = publisher.add_track(aac_config()).await;
-    let job = Recorder::start(&hub, stream_path, source, RecordConfig::session())
+    let job = Recorder::start(stream_path, source, RecordConfig::session())
         .await
         .expect("recorder start");
     push_stream(&publisher, video_id, audio_id).await;

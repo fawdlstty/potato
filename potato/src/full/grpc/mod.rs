@@ -27,6 +27,7 @@ pub mod server_h1;
 pub mod server_h2;
 pub mod status;
 pub mod streaming;
+pub mod transcode;
 pub mod web_client;
 pub mod well_known;
 pub mod wire;
@@ -38,6 +39,7 @@ pub use decode_error::DecodeError;
 pub use registry::{BoxGrpcFuture, GrpcDispatch, GrpcResponse, GrpcServiceFlag, MessageCodec};
 pub use status::{Result, Status};
 pub use streaming::{map_decode, Streaming};
+pub use transcode::{FieldDesc, FieldKind, MessageDesc, TranscodingRule};
 pub use web_client::GrpcWebClient;
 pub use well_known::{Any, WellKnown, WellKnownMessage};
 

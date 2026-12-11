@@ -262,6 +262,41 @@ pub(crate) fn decode_stream_frame(
     }
 }
 
+/// gRPC-Web text（base64）请求体归一为原始帧字节。
+///
+/// 线上 text 形态存在两种写法（规范主形态在前）：
+/// 1. 整帧序列编码（grpc-web-js/浏览器主流）：body 整体 base64，帧边界在
+///    解码后才可识别；
+/// 2. 逐帧载荷编码（个别代理实现）：帧头是原始字节、各数据帧 payload 单独
+///    base64。
+///
+/// 归一策略：先试整体解码（命中即规范主形态，载荷保持原始字节，不做逐帧
+/// 二次解码——避免把「恰好是合法 base64 的载荷」（如 string 字段内容）破坏
+/// 掉）；失败则按帧解析、逐帧解码数据帧载荷并重建帧字节（尾帧载荷原样
+/// 保留）。两种形态都不成立时返回 None（调用方按 malformed 处理）。
+pub(crate) fn normalize_text_body(body: &[u8]) -> Option<Vec<u8>> {
+    if let Some(decoded) =
+        crate::full::grpc::base64_decode(std::str::from_utf8(body).ok()?)
+    {
+        return Some(decoded);
+    }
+    // 逐帧载荷编码形态：按帧解析后重建（解析失败即两种形态都不成立）
+    let frames = wire::parse_frames(body).ok()?;
+    let mut out = Vec::with_capacity(body.len());
+    for frame in frames {
+        if frame.flag & wire::FLAG_TRAILERS == 0 {
+            let decoded = crate::full::grpc::base64_decode(
+                std::str::from_utf8(frame.payload).ok()?,
+            )?;
+            wire::write_frame(&mut out, frame.flag, &decoded);
+        } else {
+            // 尾帧（请求方向按规范忽略）原样搬运
+            wire::write_frame(&mut out, frame.flag, frame.payload);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

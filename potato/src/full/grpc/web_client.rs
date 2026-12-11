@@ -38,32 +38,27 @@ impl std::fmt::Debug for GrpcWebClient {
 }
 
 impl GrpcWebClient {
-    /// 连接 gRPC-Web 服务端基址（`http://host:port`，h1 keep-alive）。
-    /// 仅校验 URL，真实建连发生在首次请求。
+    /// 连接 gRPC-Web 服务端基址（`http://host:port` h1 keep-alive，或
+    /// `https://host:port` TLS h1）。仅校验 URL，真实建连发生在首次请求。
     pub fn connect(url: &str) -> Result<Self> {
         let uri: http::Uri = url
             .parse()
             .map_err(|_| Status::invalid_argument(format!("invalid grpc-web url: {url}")))?;
-        match uri.scheme_str() {
-            Some("http") => {}
-            Some("https") => {
-                return Err(Status::invalid_argument(
-                    "grpc-web client requires plain http (TLS h1 not supported)",
-                ))
-            }
+        let scheme = match uri.scheme_str() {
+            Some(s @ ("http" | "https")) => s,
             _ => {
                 return Err(Status::invalid_argument(
-                    "grpc-web url scheme must be http",
+                    "grpc-web url scheme must be http or https",
                 ))
             }
-        }
+        };
         let host = uri
             .host()
             .ok_or_else(|| Status::invalid_argument("grpc-web url missing host"))?;
-        let port = uri.port_u16().unwrap_or(80);
+        let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
         Ok(Self {
             session: tokio::sync::Mutex::new(Session::new()),
-            base_url: format!("http://{host}:{port}"),
+            base_url: format!("{scheme}://{host}:{port}"),
             metadata: Vec::new(),
             frame_text: false,
         })
@@ -263,7 +258,7 @@ mod tests {
     #[test]
     fn grpc_web_client_url_validation() {
         assert!(GrpcWebClient::connect("http://127.0.0.1:37001").is_ok());
-        assert!(GrpcWebClient::connect("https://127.0.0.1:37001").is_err());
+        assert!(GrpcWebClient::connect("https://127.0.0.1:37001").is_ok());
         assert!(GrpcWebClient::connect("ftp://x").is_err());
         assert!(GrpcWebClient::connect("not a url").is_err());
     }

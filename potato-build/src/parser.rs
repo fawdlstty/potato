@@ -593,38 +593,197 @@ impl Parser {
                     let server_stream = self.try_stream_marker();
                     let output = self.eat_type_name()?;
                     self.eat_sym(')')?;
-                    // 函数体：{} 或 ;（内部 option 忽略）
-                    if self.try_eat_sym('{') {
-                        let mut depth = 1usize;
-                        while depth > 0 {
-                            match self.peek() {
-                                Some(Tok::Sym('{')) => {
-                                    depth += 1;
-                                    self.pos += 1;
-                                }
-                                Some(Tok::Sym('}')) => {
-                                    depth -= 1;
-                                    self.pos += 1;
-                                }
-                                Some(_) => self.pos += 1,
-                                None => return Err(self.err("unterminated rpc body")),
-                            }
-                        }
+                    // 函数体：{} 或 ;（内部 option：google.api.http 注解解析，
+                    // 其余宽松跳过）
+                    let http = if self.try_eat_sym('{') {
+                        self.rpc_body_options()?
                     } else {
                         self.eat_sym(';')?;
-                    }
+                        Vec::new()
+                    };
                     rpcs.push(Rpc {
                         name: mname,
                         input,
                         output,
                         client_stream,
                         server_stream,
+                        http,
                     });
                 }
                 _ => return Err(self.err("expected 'rpc' inside service")),
             }
         }
         Ok(Service { name, rpcs })
+    }
+
+    /// rpc 函数体内的 option 语句：`option (google.api.http) = {...};` 解析
+    /// 为 HttpRule 列表（主选择器在前，additional_bindings 依序追加）；
+    /// 其余 option 宽松跳过。函数体的 `}` 由本函数消费。
+    fn rpc_body_options(&mut self) -> PResult<Vec<HttpRule>> {
+        let mut rules = Vec::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.err("unterminated rpc body")),
+                Some(Tok::Sym('}')) => {
+                    self.pos += 1;
+                    return Ok(rules);
+                }
+                Some(Tok::Sym(';')) => {
+                    self.pos += 1;
+                }
+                Some(Tok::Ident(s)) if s == "option" => {
+                    self.pos += 1;
+                    let is_http = self.try_eat_http_annotation_name();
+                    if is_http {
+                        self.eat_sym('=')?;
+                        let rule = self.eat_http_rule_aggregate()?;
+                        self.eat_sym(';')?;
+                        rules.extend(rule);
+                    } else {
+                        self.skip_option_value();
+                        self.eat_sym(';')?;
+                    }
+                }
+                Some(_) => return Err(self.err("unexpected token inside rpc body (only option statements are allowed)")),
+            }
+        }
+    }
+
+    /// 尝试吃掉 option 名 `(google.api.http)`；命中返回 true。其他形态
+    /// （普通名 / 其他自定义注解 / `.field` 字段选择形态）光标不动并返回
+    /// false；字段选择形态 `.get` 之类由调用方按不支持报错。
+    fn try_eat_http_annotation_name(&mut self) -> bool {
+        if !matches!(self.peek(), Some(Tok::Sym('('))) {
+            return false;
+        }
+        // `(google.api.http)` 逐 token 前瞻比对
+        let expect = ["google", "api", "http"];
+        let save = self.pos;
+        self.pos += 1; // (
+        for (i, seg) in expect.iter().enumerate() {
+            if i > 0 && !self.try_eat_sym('.') {
+                self.pos = save;
+                return false;
+            }
+            match self.peek() {
+                Some(Tok::Ident(s)) if s == seg => self.pos += 1,
+                _ => {
+                    self.pos = save;
+                    return false;
+                }
+            }
+        }
+        if self.try_eat_sym(')') {
+            true
+        } else {
+            // `(google.api.http).get = "..." 字段选择形态：明确不支持
+            self.pos = save;
+            false
+        }
+    }
+
+    /// 解析 google.api.http 聚合值 `{ get: "..." body: "*" additional_bindings {...} }`
+    /// （text format：分隔符 `,` 可选）。返回主规则 + additional_bindings
+    /// 依序排列。
+    fn eat_http_rule_aggregate(&mut self) -> PResult<Vec<HttpRule>> {
+        // 无花括号形态（`option (google.api.http).get = "/x";`）已由
+        // try_eat_http_annotation_name 拦在字段选择分支，这里只认聚合体
+        if !matches!(self.peek(), Some(Tok::Sym('{'))) {
+            return Err(self.err(
+                "google.api.http: aggregate value `{ ... }` required (field-selection form `.get = ...` is not supported)",
+            ));
+        }
+        self.eat_sym('{')?;
+        let mut rule = HttpRule {
+            method: HttpBindingMethod::Get,
+            template: String::new(),
+            body: None,
+        };
+        let mut has_selector = false;
+        let mut additional: Vec<HttpRule> = Vec::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.err("unterminated google.api.http aggregate")),
+                Some(Tok::Sym('}')) => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(Tok::Sym(',')) => {
+                    self.pos += 1;
+                }
+                Some(Tok::Sym(';')) => {
+                    self.pos += 1;
+                }
+                Some(Tok::Ident(key)) => {
+                    let key = key.clone();
+                    self.pos += 1;
+                    match key.as_str() {
+                        "get" | "post" | "put" | "patch" | "delete" | "custom" => {
+                            if has_selector {
+                                return Err(self.err(
+                                    "google.api.http: multiple top-level selectors in one rule",
+                                ));
+                            }
+                            self.eat_sym(':')?;
+                            if key == "custom" {
+                                return Err(self.err(
+                                    "google.api.http: custom verb is not supported",
+                                ));
+                            }
+                            rule.method = match key.as_str() {
+                                "get" => HttpBindingMethod::Get,
+                                "post" => HttpBindingMethod::Post,
+                                "put" => HttpBindingMethod::Put,
+                                "patch" => HttpBindingMethod::Patch,
+                                _ => HttpBindingMethod::Delete,
+                            };
+                            rule.template = self.eat_str()?;
+                            has_selector = true;
+                        }
+                        "body" => {
+                            self.eat_sym(':')?;
+                            let v = self.eat_str()?;
+                            if v.is_empty() {
+                                return Err(self.err("google.api.http: empty body value"));
+                            }
+                            rule.body = Some(v);
+                        }
+                        "response_body" => {
+                            // 响应体字段选择：解析并忽略（响应整体 JSON 下发，
+                            // 不做字段裁剪——与 grpc-gateway 默认差异见 design.md）
+                            self.eat_sym(':')?;
+                            let _ = self.eat_str()?;
+                        }
+                        "additional_bindings" => {
+                            let sub = self.eat_http_rule_aggregate()?;
+                            additional.extend(sub);
+                        }
+                        other => {
+                            return Err(self.err(format!(
+                                "google.api.http: unknown field '{other}'"
+                            )));
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(self.err("unexpected token inside google.api.http aggregate"));
+                }
+            }
+        }
+        if !has_selector {
+            return Err(self.err(
+                "google.api.http: rule requires exactly one selector (get/post/put/patch/delete)",
+            ));
+        }
+        if rule.template.is_empty() || !rule.template.starts_with('/') {
+            return Err(self.err(format!(
+                "google.api.http: invalid path template {:?} (must start with '/')",
+                rule.template
+            )));
+        }
+        let mut out = vec![rule];
+        out.extend(additional);
+        Ok(out)
     }
 }
 

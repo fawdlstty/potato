@@ -2,7 +2,7 @@
 //!
 //! rtsp-types sans-io 客户端（DESCRIBE/SETUP/PLAY，TCP interleaved 模式）
 //! 配自研 RFC 6184 H264 depacketize（interleaved `$` 帧取 RTP 载荷并做
-//! NAL 重组 Annex B），注入 [`crate::media::MediaHub`]（协议
+//! NAL 重组 Annex B），注入进程媒体总线（[`super::hub`]，协议
 //! `MediaProtocol::Rtsp`）；SDP sprop-parameter-sets 提参数集。
 //!
 //! 职责分界：
@@ -31,22 +31,22 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::auth::{MediaProtocol, MediaRequest};
-use super::hub::{MediaHub, Publisher};
+use super::hub::Publisher;
 use super::packet::{build_avcc, Codec, CodecConfig, MediaPacket, TrackKind};
 
 /// RTSP 默认端口（RFC 2326 §3.2；url crate 不认 rtsp scheme 默认端口，
 /// 本模块自兜底）
 const DEFAULT_RTSP_PORT: u16 = 554;
-/// RTP 视频时钟 90kHz → 毫秒的除数（90kHz / 1000）
-const RTP_CLOCK_DIV: u64 = 90;
+/// RTP 视频时钟 90kHz → 毫秒的除数（90kHz / 1000；rtsp_server 共用）
+pub(crate) const RTP_CLOCK_DIV: u64 = 90;
 /// TCP interleaved 默认通道（RTP=0 / RTCP=1；服务端应答未带 interleaved
 /// 时的兜底，正常应答以协商结果为准）
-const DEFAULT_INTERLEAVED: (u8, u8) = (0, 1);
+pub(crate) const DEFAULT_INTERLEAVED: (u8, u8) = (0, 1);
 /// 信令单步超时（连接 / DESCRIBE / SETUP / PLAY 各自计）
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 读缓冲上限（信令报文 + 单个 interleaved 帧的合法上界；超界视为对端
 /// 异常，断链）
-const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Annex B 起始码（NAL 重组统一用 4 字节形态）
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
@@ -90,16 +90,15 @@ pub struct RtspPuller {
 impl RtspPuller {
     /// 启动拉流：连接 `url`（`rtsp://host[:port]/path`，默认端口 554），
     /// DESCRIBE → SETUP（TCP interleaved）→ PLAY，把 RTP H264 流重组为
-    /// Annex B 注入 `hub` 的 `path`（"app/stream"，协议
+    /// Annex B 注入进程媒体总线的 `path`（"app/stream"，协议
     /// [`MediaProtocol::Rtsp`]）。
     ///
-    /// `auth_params` 填入 hub 发布请求的 url_params（供 publish_auth
-    /// 钩子鉴权）。hub.publish 被拒绝（同 path 已有发布者 / 钩子拒绝）
+    /// `auth_params` 填入总线发布请求的 url_params（供 publish_auth
+    /// 钩子鉴权）。总线 push 被拒绝（同 path 已有发布者 / 钩子拒绝）
     /// 或 URL 非法时返回 Err；返回 Ok 后信令失败只会令流 ended（观测
     /// [`PullState`]），不回传错误。
     pub async fn start(
         url: &str,
-        hub: &MediaHub,
         path: impl Into<String>,
         auth_params: HashMap<String, String>,
     ) -> Result<RtspPuller> {
@@ -109,10 +108,10 @@ impl RtspPuller {
         }
         let mut req = MediaRequest::publish(path, MediaProtocol::Rtsp);
         req.url_params = auth_params;
-        let publisher = hub
-            .publish(&req)
+        let publisher = super::hub::bus()
+            .push(&req)
             .await
-            .map_err(|e| anyhow!("hub publish rejected: {e}"))?;
+            .map_err(|e| anyhow!("publish rejected: {e}"))?;
         let (state_tx, state_rx) = watch::channel(PullState::Connecting);
         let task = tokio::spawn(run(url, publisher, state_tx));
         Ok(RtspPuller { state_rx, task })
@@ -343,8 +342,8 @@ impl SignalClient {
 }
 
 /// 从缓冲解析一条完整 RTSP 消息：Ok(None) = 数据不足需续读；
-/// Err = 报文损坏（连接级失败）。
-fn parse_step(
+/// Err = 报文损坏（连接级失败）。rtsp_server 读循环共用。
+pub(crate) fn parse_step(
     buf: &[u8],
 ) -> Result<Option<(rtsp_types::Message<Vec<u8>>, usize)>> {
     match rtsp_types::Message::parse(buf) {
@@ -354,20 +353,21 @@ fn parse_step(
     }
 }
 
-/// 媒体注入状态：时间戳 base（首包归零）与 hub 轨道 id（0 = 未注册）
+/// 媒体注入状态：时间戳 base（首包归零）与 hub 轨道 id（0 = 未注册）。
+/// rtsp_server 的 ingest 侧共用同款口径。
 #[derive(Default)]
-struct FeedState {
+pub(crate) struct FeedState {
     /// 首个视频 RTP 包的 timestamp（u32；后续 wrapping_sub 归零）
-    base_ts: Option<u32>,
+    pub(crate) base_ts: Option<u32>,
     /// add_track 返回的轨道 id（0 = 尚未注册，帧丢弃）
-    track_id: u32,
+    pub(crate) track_id: u32,
 }
 
 /// 喂一个 interleaved `$` 帧（裸 RTP 包）：通道匹配 → 解 RTP 头 →
 /// 时间戳折毫秒（首包归零）→ H264 depay → 注册轨道（参数集齐备）/
 /// 注入 MediaPacket（Annex B）。未注册前到达的数据帧丢弃（无参数集
-/// 下游无法解码，透传无意义）。
-async fn feed_interleaved(
+/// 下游无法解码，透传无意义）。rtsp_server 的 ingest 侧共用。
+pub(crate) async fn feed_interleaved(
     publisher: &Publisher,
     depay: &mut H264Depay,
     feed: &mut FeedState,
@@ -407,21 +407,21 @@ async fn feed_interleaved(
     }
 }
 
-/// SDP 解析出的 H264 视频轨信息
-struct SdpVideo {
+/// SDP 解析出的 H264 视频轨信息（rtsp_server 的 ingest ANNOUNCE 侧共用）
+pub(crate) struct SdpVideo {
     /// 媒体级 a=control（None = 无媒体级控制，回落 session 级 / 流 URL）
-    control: Option<String>,
+    pub(crate) control: Option<String>,
     /// sprop-parameter-sets 解出的 SPS（NAL 本体，含 NAL 头字节）
-    sprop_sps: Option<Vec<u8>>,
+    pub(crate) sprop_sps: Option<Vec<u8>>,
     /// sprop-parameter-sets 解出的 PPS（NAL 本体）
-    sprop_pps: Option<Vec<u8>>,
+    pub(crate) sprop_pps: Option<Vec<u8>>,
 }
 
 /// 最小 SDP 解析：定位 `m=video` 段，要求 `a=rtpmap:<pt> H264/<clock>`
 /// 确认 H264 轨道存在；取媒体级 / session 级 `a=control` 与该 PT 的
 /// `a=fmtp` `sprop-parameter-sets`（base64 SPS,PPS）。无 H264 轨返回
 /// None。行式解析容忍 \r\n / \n；不支持多视频轨（取首个）。
-fn parse_sdp_video(sdp: &str) -> Option<SdpVideo> {
+pub(crate) fn parse_sdp_video(sdp: &str) -> Option<SdpVideo> {
     let mut session_control: Option<String> = None;
     let mut control: Option<String> = None;
     let mut sprop_sps: Option<Vec<u8>> = None;
@@ -602,7 +602,7 @@ struct RtpPacket<'a> {
 ///   剥离；其余 NAL 记为数据 NAL，重排为 Annex B（`00 00 00 01` 起始码）
 ///   作为一个媒体帧输出；含 IDR（5）即 keyframe。
 #[derive(Default)]
-struct H264Depay {
+pub(crate) struct H264Depay {
     /// FU-A 重组缓冲（重构出的完整 NAL 本体，含 NAL 头字节）
     fu_buf: Vec<u8>,
     /// FU-A 重组中（已见 S 位首片）
@@ -615,23 +615,23 @@ struct H264Depay {
 }
 
 /// 单次 [`H264Depay::feed`] 的输出
-struct DepayOut {
+pub(crate) struct DepayOut {
     /// 参数集首次齐备 → build_avcc 结果（注册轨道用；仅一次）
-    config: Option<Vec<u8>>,
+    pub(crate) config: Option<Vec<u8>>,
     /// 重组完成的媒体帧（Annex B 载荷，是否含 IDR）
-    frame: Option<(Vec<u8>, bool)>,
+    pub(crate) frame: Option<(Vec<u8>, bool)>,
 }
 
 impl H264Depay {
     /// 预置带外参数集（SDP sprop-parameter-sets；NAL 本体形态）
-    fn set_parameter_sets(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
+    pub(crate) fn set_parameter_sets(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
         self.sps = Some(sps);
         self.pps = Some(pps);
     }
 
     /// 喂一个 RTP 载荷（H264 RTP payload format），出 0/1 个注册事件 +
     /// 0/1 个媒体帧（一个 RTP 包至多重组出一帧）。
-    fn feed(&mut self, payload: &[u8]) -> DepayOut {
+    pub(crate) fn feed(&mut self, payload: &[u8]) -> DepayOut {
         let mut data_nals: Vec<Vec<u8>> = Vec::new();
         let mut finished_nal: Option<Vec<u8>> = None;
         match payload.first().map(|b| b & NAL_TYPE_MASK) {

@@ -31,7 +31,7 @@ mod tests {
         use potato::HttpServer;
         use std::time::Duration;
 
-        let port = 18081;
+        let port = 18086;
         let server_addr = format!("127.0.0.1:{}", port);
 
         // 启动服务器

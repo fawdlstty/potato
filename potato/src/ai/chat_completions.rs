@@ -809,6 +809,7 @@ mod tests {
                 SseAction::Error(message) => panic!("unexpected error: {message}"),
                 SseAction::Ignore => {}
                 SseAction::ToolCallDelta(_)
+                | SseAction::ToolCalls(_)
                 | SseAction::FinishReason(_)
                 | SseAction::Usage(_) => {}
             }

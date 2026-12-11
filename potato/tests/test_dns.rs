@@ -3,7 +3,8 @@
 //!
 //! 覆盖：#[dns_query] 宏标注（窄形态文本 IP / 标准协议形态 DohRecord）、
 //! 客户端 dns_query / dns_query_records（DoH GET 形态）、NXDOMAIN /
-//! NODATA / SERVFAIL 分诊、Cache-Control 头、DnsServer UDP+TCP 往返
+//! NODATA / SERVFAIL 分诊、Cache-Control 头、JSON API 形态
+//! （Google/Cloudflare 风格 `?name=`）、DnsServer UDP+TCP 往返
 //! （宏生成 resolver 复用）、shutdown 信号排空。
 
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -180,6 +181,65 @@ async fn doh_cache_control_on_get() {
 }
 
 #[tokio::test]
+async fn doh_json_api_forms() {
+    let port = next_test_port();
+    let mut server = potato::HttpServer::new(format!("127.0.0.1:{port}"));
+    tokio::spawn(async move { server.serve_http().await });
+    wait_port(port).await;
+
+    // JSON API 命中（Google/Cloudflare 风格 ?name=，无需任何额外标注）
+    let mut res = potato::get!(
+        format!("http://127.0.0.1:{port}/dns-query?name=my.test&type=A"),
+        Accept = "application/dns-json"
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.http_code, 200);
+    let content_type = res
+        .headers
+        .get("Content-Type")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    assert_eq!(content_type, "application/dns-json");
+    let body = res.body.data().await;
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(v["Status"], 0);
+    assert_eq!(v["RD"], true);
+    assert_eq!(v["Question"][0]["name"], "my.test.");
+    assert_eq!(v["Answer"][0]["data"], "192.0.2.10");
+
+    // JSON NXDOMAIN：Status=3 无 Answer 键
+    let mut res = potato::get!(
+        format!("http://127.0.0.1:{port}/dns-query?name=no.test"),
+        Accept = "application/dns-json"
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(res.body.data().await).unwrap();
+    assert_eq!(v["Status"], 3);
+    assert!(v.get("Answer").is_none());
+
+    // type 名称形态（MX 走宽 handler 端点）
+    let mut res = potato::get!(
+        format!("http://127.0.0.1:{port}/dns-query-full?name=my.test&type=MX"),
+        Accept = "application/dns-json"
+    )
+    .await
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(res.body.data().await).unwrap();
+    assert_eq!(v["Answer"][0]["data"], "10 mx1.my.test.");
+
+    // 缺参数 → 400（JSON Accept 语义）
+    let res = potato::get!(
+        format!("http://127.0.0.1:{port}/dns-query"),
+        Accept = "application/dns-json"
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.http_code, 400);
+}
+
+#[tokio::test]
 async fn dns_server_udp_roundtrip() {
     let port = next_test_port();
     let mut srv = potato::DnsServer::new(format!("127.0.0.1:{port}"));
@@ -234,4 +294,104 @@ async fn dns_server_tcp_roundtrip() {
     drop(stream);
     task.abort();
     let _ = task.await;
+}
+
+// ---------- DoT / DoQ（tls:// 与 quic:// 加密承载） ----------
+
+/// 自签证书落盘（SAN 含 localhost 与 127.0.0.1；rcgen 自动识别 IP 形态）。
+fn create_secure_dns_cert_files() -> anyhow::Result<(String, String)> {
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+    ])?;
+    let temp_dir = std::env::temp_dir().join(format!("potato_secure_dns_test_{}", next_test_port()));
+    std::fs::create_dir_all(&temp_dir)?;
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem())?;
+    std::fs::write(&key_path, cert.signing_key.serialize_pem())?;
+    Ok((
+        cert_path.to_string_lossy().into_owned(),
+        key_path.to_string_lossy().into_owned(),
+    ))
+}
+
+/// 测试用客户端 TLS 配置（自签证书场景跳过校验）。
+fn insecure_client_tls() -> potato::client::ClientTlsConfig {
+    potato::client::ClientTlsConfig::new().with_dangerous_skip_verification()
+}
+
+#[tokio::test]
+async fn dot_server_roundtrip() {
+    let (cert, key) = create_secure_dns_cert_files().unwrap();
+    let port = next_test_port();
+    let mut srv = potato::DotServer::new(format!("127.0.0.1:{port}"));
+    let stop = srv.shutdown_signal().unwrap();
+    let task = tokio::spawn(async move { srv.serve(&cert, &key).await });
+    wait_port(port).await;
+
+    // 客户端经 tls:// DoT 往返（复用 #[dns_query] 的宏生成 resolver）
+    let tls = insecure_client_tls();
+    let url = format!("tls://127.0.0.1:{port}");
+    let ip = potato::dns_query_with_tls(&url, "my.test", Some(&tls))
+        .await
+        .unwrap();
+    assert_eq!(ip, Some(std::net::IpAddr::V4("192.0.2.10".parse().unwrap())));
+    // NXDOMAIN 经 DoT 分诊为 None
+    let missing = potato::dns_query_with_tls(&url, "no.test", Some(&tls))
+        .await
+        .unwrap();
+    assert_eq!(missing, None);
+    // 指定记录类型形态（宽 handler 未注册进 inventory 首条，窄 resolver
+    // 对 TXT 查询过滤为 NODATA → Some(空)）
+    let records = potato::dns_query_records_with_tls(&url, "my.test", RecordType::Txt, Some(&tls))
+        .await
+        .unwrap();
+    assert_eq!(records, Some(Vec::new()));
+
+    // 优雅关闭：drop sender 触发 shutdown，serve 返回
+    drop(stop);
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(feature = "doq")]
+#[tokio::test]
+async fn doq_server_roundtrip() {
+    let (cert, key) = create_secure_dns_cert_files().unwrap();
+    let port = next_test_port();
+    let mut srv = potato::DoqServer::new(format!("127.0.0.1:{port}"));
+    let stop = srv.shutdown_signal().unwrap();
+    let task = tokio::spawn(async move { srv.serve(&cert, &key).await });
+    // QUIC 端口是 UDP，TCP 探测不适用：同 DnsServer UDP 测试用短等待
+    sleep(Duration::from_millis(300)).await;
+
+    // 客户端经 quic:// DoQ 往返（每查询一个 stream 事务）
+    let tls = insecure_client_tls();
+    let url = format!("quic://127.0.0.1:{port}");
+    let ip = potato::dns_query_with_tls(&url, "my.test", Some(&tls))
+        .await
+        .unwrap();
+    assert_eq!(ip, Some(std::net::IpAddr::V4("192.0.2.10".parse().unwrap())));
+    // NXDOMAIN 经 DoQ 分诊为 None
+    let missing = potato::dns_query_with_tls(&url, "no.test", Some(&tls))
+        .await
+        .unwrap();
+    assert_eq!(missing, None);
+    // TXT 查询 → 窄 resolver 过滤 NODATA → Some(空)
+    let records = potato::dns_query_records_with_tls(&url, "my.test", RecordType::Txt, Some(&tls))
+        .await
+        .unwrap();
+    assert_eq!(records, Some(Vec::new()));
+
+    // 优雅关闭：drop sender 触发 shutdown，serve 返回
+    drop(stop);
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

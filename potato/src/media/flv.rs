@@ -40,7 +40,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::auth::{AuthReject, MediaProtocol, MediaRequest};
-use super::hub::{MediaHub, Subscriber};
+use super::hub::Subscriber;
 use super::packet::{
     Codec, MediaPacket, TrackInfo, TrackKind, annex_b_to_length_prefixed,
     length_prefixed_to_annex_b,
@@ -53,9 +53,9 @@ use crate::{HttpMethod, HttpRequest, HttpResponse, Websocket};
 // ============================================================
 
 /// FLV tag 类型：音频
-const TAG_AUDIO: u8 = 8;
+pub const TAG_AUDIO: u8 = 8;
 /// FLV tag 类型：视频
-const TAG_VIDEO: u8 = 9;
+pub const TAG_VIDEO: u8 = 9;
 /// FLV tag 类型：script（onMetaData 等 AMF 元数据）
 const TAG_SCRIPT: u8 = 18;
 
@@ -594,6 +594,57 @@ fn demux_audio(track_id: u32, tag: &FlvTag) -> anyhow::Result<Option<MediaPacket
     }
 }
 
+/// tag 形态解析（demux 的逆视角，供 RTMP message / FLV 字节流两端共用的
+/// 判形入口）：返回 `(codec, Some(序列头 body))` 或 `(codec, None)` =
+/// 帧数据；不支持形态（script tag / 序列结束 / 未知 codec / 截断 /
+/// 未知 packet type）返回 `None`（调用方跳过）。经典 AVC 序列头/帧跳过
+/// 5 字节头（codec + packet type + SI24），Enhanced 跳过 flag + FourCC，
+/// AAC 跳过 2 字节头。
+pub fn flv_tag_shape(tag_type: u8, body: &[u8]) -> Option<(Codec, Option<&[u8]>)> {
+    if tag_type == TAG_VIDEO {
+        let b0 = *body.first()?;
+        if b0 & EX_HEADER_FLAG != 0 {
+            // Enhanced-RTMP v1：[flag|FrameType:3|PacketType:4][FourCC:4]...
+            if body.len() < 5 {
+                return None;
+            }
+            let codec = match &body[1..5] {
+                f if f == FOURCC_HEVC => Codec::H265,
+                f if f == FOURCC_AV1 => Codec::Av1,
+                f if f == FOURCC_OPUS => Codec::Opus,
+                _ => return None,
+            };
+            match b0 & 0x0F {
+                PACKET_TYPE_SEQ_START => Some((codec, Some(&body[5..]))),
+                PACKET_TYPE_CODED_FRAMES | PACKET_TYPE_CODED_FRAMES_X => Some((codec, None)),
+                _ => None,
+            }
+        } else {
+            // 经典形态：只认 AVC（与 demux 同口径，其余 codec 跳过）
+            if b0 & 0x0F != CODEC_ID_AVC {
+                return None;
+            }
+            match body.get(1).copied()? {
+                PACKET_TYPE_SEQ_START => Some((Codec::H264, Some(&body[5..]))),
+                PACKET_TYPE_CODED_FRAMES => Some((Codec::H264, None)),
+                _ => None,
+            }
+        }
+    } else if tag_type == TAG_AUDIO {
+        let b0 = *body.first()?;
+        if b0 >> 4 != SOUND_FORMAT_AAC {
+            return None;
+        }
+        match body.get(1).copied()? {
+            PACKET_TYPE_SEQ_START => Some((Codec::Aac, Some(&body[2..]))),
+            PACKET_TYPE_CODED_FRAMES => Some((Codec::Aac, None)),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 // ============================================================
 // 端点共用件
 // ============================================================
@@ -678,7 +729,6 @@ impl FlvPlayError {
 
 /// 订阅 + 等轨道就绪；失败返回 [`FlvPlayError`]（由调用方转 HTTP 响应）
 async fn subscribe_for_play(
-    hub: &MediaHub,
     req: &HttpRequest,
     stream_key: &str,
     protocol: MediaProtocol,
@@ -689,7 +739,7 @@ async fn subscribe_for_play(
             .insert(key.as_str().to_string(), value.as_str().to_string());
     }
     mreq.remote_addr = req.client_addr;
-    let mut sub = hub
+    let mut sub = super::hub::bus()
         .subscribe(&mreq)
         .await
         .map_err(FlvPlayError::Reject)?;
@@ -706,15 +756,13 @@ async fn subscribe_for_play(
 /// HTTP-FLV 拉流端点：`GET {mount}/{app}/{stream}.flv` → 无限 chunked
 /// FLV 流（flv.js `<video>` 直播形态）。
 pub struct HttpFlvHandler {
-    hub: MediaHub,
     mount: String,
 }
 
 impl HttpFlvHandler {
-    /// 构造（mount 归一化同 [`normalize_mount`]）
-    pub fn new(hub: MediaHub, mount: impl Into<String>) -> Arc<Self> {
+    /// 构造（mount 归一化同 [`normalize_mount`]；流取进程媒体总线）
+    pub fn new(mount: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
-            hub,
             mount: normalize_mount(&mount.into()),
         })
     }
@@ -730,9 +778,7 @@ impl HttpFlvHandler {
         if TrackTable::split_stream_path(stream_key).is_err() {
             return None;
         }
-        let sub = match subscribe_for_play(&self.hub, req, stream_key, MediaProtocol::HttpFlv)
-            .await
-        {
+        let sub = match subscribe_for_play(req, stream_key, MediaProtocol::HttpFlv).await {
             Ok(sub) => sub,
             Err(e) => return Some(e.into_response()),
         };
@@ -776,15 +822,13 @@ async fn pump_http_flv(mut sub: Subscriber, tracks: Vec<TrackInfo>, tx: mpsc::Se
 /// WS-FLV 拉流端点：`WS {mount}/{app}/{stream}` 升级后以 binary 帧推 FLV
 /// 字节流（文件头 + tag 流切片；flv.js 原生支持按字节流拼接消费）。
 pub struct WsFlvHandler {
-    hub: MediaHub,
     mount: String,
 }
 
 impl WsFlvHandler {
-    /// 构造（mount 归一化同 [`normalize_mount`]）
-    pub fn new(hub: MediaHub, mount: impl Into<String>) -> Arc<Self> {
+    /// 构造（mount 归一化同 [`normalize_mount`]；流取进程媒体总线）
+    pub fn new(mount: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
-            hub,
             mount: normalize_mount(&mount.into()),
         })
     }
@@ -803,7 +847,7 @@ impl WsFlvHandler {
         if !req.is_websocket() {
             return Some(HttpResponse::text("websocket upgrade required").with_status(400));
         }
-        let sub = match subscribe_for_play(&self.hub, req, rel, MediaProtocol::WsFlv).await {
+        let sub = match subscribe_for_play(req, rel, MediaProtocol::WsFlv).await {
             Ok(sub) => sub,
             Err(e) => return Some(e.into_response()),
         };
@@ -1269,5 +1313,52 @@ mod tests {
         assert_eq!(strip_mount("/live", "/live"), None);
         assert_eq!(strip_mount("/live", "/live/"), Some(""));
         assert_eq!(strip_mount("/live", "/other/x.flv"), None);
+    }
+
+    #[test]
+    fn tag_shape_variants() {
+        // 经典 AVC：序列头（0x17 = keyframe + codec 7）/ 帧（0x27 = inter）
+        let body = [0x17, 0x00, 0, 0, 0, 0xAA, 0xBB];
+        let (codec, seq) = flv_tag_shape(TAG_VIDEO, &body).unwrap();
+        assert_eq!(codec, Codec::H264);
+        assert_eq!(seq.unwrap(), &[0xAA, 0xBB]);
+        let body = [0x27, 0x01, 0x00, 0x00, 0x01, 0xCC];
+        let (codec, seq) = flv_tag_shape(TAG_VIDEO, &body).unwrap();
+        assert_eq!(codec, Codec::H264);
+        assert!(seq.is_none());
+        // Enhanced HEVC：CodedFramesX（packet type 3）与序列头
+        let body = [0x80 | (1 << 4) | 0x03, b'h', b'v', b'c', b'1', 0xDD];
+        let (codec, seq) = flv_tag_shape(TAG_VIDEO, &body).unwrap();
+        assert_eq!(codec, Codec::H265);
+        assert!(seq.is_none());
+        let body = [0x80 | (1 << 4), b'h', b'v', b'c', b'1', 0xEE, 0xFF];
+        let (codec, seq) = flv_tag_shape(TAG_VIDEO, &body).unwrap();
+        assert_eq!(codec, Codec::H265);
+        assert_eq!(seq.unwrap(), &[0xEE, 0xFF]);
+        // Enhanced Opus / AV1 帧
+        let body = [0x80 | 0x01, b'O', b'p', b'u', b's', 0x11];
+        assert_eq!(flv_tag_shape(TAG_VIDEO, &body).unwrap().0, Codec::Opus);
+        let body = [0x80 | 0x01, b'a', b'v', b'0', b'1', 0x22];
+        assert_eq!(flv_tag_shape(TAG_VIDEO, &body).unwrap().0, Codec::Av1);
+        // AAC：序列头 / 帧
+        let body = [0xAF, 0x00, 0x12, 0x10];
+        let (codec, seq) = flv_tag_shape(TAG_AUDIO, &body).unwrap();
+        assert_eq!(codec, Codec::Aac);
+        assert_eq!(seq.unwrap(), &[0x12, 0x10]);
+        let body = [0xAF, 0x01, 0xFF];
+        assert!(flv_tag_shape(TAG_AUDIO, &body).unwrap().1.is_none());
+
+        // 不支持形态：MP3 音频（SoundFormat 2）/ 未知 FourCC / 非 AVC 经典视频
+        assert!(flv_tag_shape(TAG_AUDIO, &[0x2B, 0x01, 0x02]).is_none());
+        assert!(flv_tag_shape(TAG_VIDEO, &[0x9F, b'x', b'y', b'z', b'w', 0x01]).is_none());
+        assert!(flv_tag_shape(TAG_VIDEO, &[0x27, 0x07, 0, 0, 1, 1]).is_none());
+        // 未知 packet type
+        assert!(flv_tag_shape(TAG_VIDEO, &[0x17, 0x02, 0, 0, 0, 1]).is_none());
+        // 截断 enhanced
+        assert!(flv_tag_shape(TAG_VIDEO, &[0x80, b'h', b'v']).is_none());
+        // 空 body / 序列结束 / script tag → None
+        assert!(flv_tag_shape(TAG_VIDEO, &[]).is_none());
+        assert!(flv_tag_shape(TAG_AUDIO, &[0xAF, 0x02, 1]).is_none());
+        assert!(flv_tag_shape(18, &[0x01]).is_none());
     }
 }

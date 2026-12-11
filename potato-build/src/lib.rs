@@ -22,6 +22,7 @@ mod lexer;
 mod parser;
 mod resolve;
 mod service;
+mod transcoding;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -5,6 +5,8 @@
 //! RTMP H265 往返。tag 层字节级单测在 potato/src/media/flv.rs 内。
 //!
 //! 端口一律 127.0.0.1:24xxx（1024-32767 空隙段，CI 端口守卫要求）。
+//! 媒体总线是进程单例：并行用例共用同一总线，流 path 带 "flv-*" 用例
+//! 前缀保证全文件唯一；streams() 类断言一律按 path 过滤。
 
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
@@ -14,8 +16,8 @@ use tokio::time::timeout;
 
 use potato::media::flv::{FlvParser, FlvTag, HttpFlvHandler, WsFlvHandler};
 use potato::media::{
-    annex_b_to_length_prefixed, build_avcc, Codec, CodecConfig, MediaHub, MediaPacket,
-    MediaProtocol, MediaRequest, TrackInfo, TrackKind,
+    annex_b_to_length_prefixed, build_avcc, Codec, CodecConfig, MediaPacket, MediaProtocol,
+    MediaRequest, TrackInfo, TrackKind,
 };
 use potato::{HttpRequest, HttpResponseBody, HttpMethod, Websocket, WsFrame};
 
@@ -77,9 +79,7 @@ async fn recv_chunk(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
 // ============================================================
 #[tokio::test]
 async fn http_flv_streams_header_config_and_frames() {
-    let hub = MediaHub::new();
-    let publisher = hub
-        .publish(&MediaRequest::publish("app1/s1", MediaProtocol::Rtmp))
+    let publisher = potato::push(&MediaRequest::publish("flv-a/s1", MediaProtocol::Rtmp))
         .await
         .expect("publish ok");
     let track_id = publisher.add_track(h264_config()).await;
@@ -91,8 +91,8 @@ async fn http_flv_streams_header_config_and_frames() {
         publisher.send(vpkt(track_id, ts, key, tag)).await;
     }
 
-    let handler = HttpFlvHandler::new(hub.clone(), "/live");
-    let mut req = flv_request("/live/app1/s1.flv");
+    let handler = HttpFlvHandler::new("/live");
+    let mut req = flv_request("/live/flv-a/s1.flv");
     let res = handler
         .handle_request(&mut req)
         .await
@@ -168,15 +168,23 @@ async fn http_flv_streams_header_config_and_frames() {
 }
 
 // ============================================================
-// 2. 鉴权路径：play_auth 拒绝 → 403 文本响应
+// 2. 鉴权路径：流级 play_auth（随发布请求标注）拒绝 → 403 文本响应
 // ============================================================
 #[tokio::test]
 async fn http_flv_auth_reject_maps_status() {
-    let hub = MediaHub::new().play_auth(|_req| async {
-        Err(potato::media::AuthReject::forbidden("play denied by test"))
-    });
-    let handler = HttpFlvHandler::new(hub, "/live");
-    let mut req = flv_request("/live/app1/s1.flv");
+    // 新口径：play_auth 不再是总线级设置面，随发布请求逐流标注、随流
+    // 存续；订阅先命中 entry 再过流级钩子（发布句柄须绑定保 entry 存活）
+    let _pub = potato::push!("flv-auth/s",
+        play_auth = |_req: potato::media::MediaRequest| async {
+            Err::<(), potato::media::AuthReject>(potato::media::AuthReject::forbidden(
+                "play denied by test",
+            ))
+        },
+    )
+    .await
+    .expect("publish ok");
+    let handler = HttpFlvHandler::new("/live");
+    let mut req = flv_request("/live/flv-auth/s.flv");
     let res = handler.handle_request(&mut req).await.expect("must answer");
     assert_eq!(res.http_code, 403, "AuthReject 403 maps to HTTP 403");
     let body = match &res.body {
@@ -191,14 +199,12 @@ async fn http_flv_auth_reject_maps_status() {
 // ============================================================
 #[tokio::test]
 async fn http_flv_no_tracks_times_out_404() {
-    let hub = MediaHub::new();
-    let publisher = hub
-        .publish(&MediaRequest::publish("app1/slow", MediaProtocol::Rtmp))
+    let publisher = potato::push(&MediaRequest::publish("flv-slow/s", MediaProtocol::Rtmp))
         .await
         .expect("publish ok");
     // 不注册轨道：wait_tracks 5s 超时
-    let handler = HttpFlvHandler::new(hub, "/live");
-    let mut req = flv_request("/live/app1/slow.flv");
+    let handler = HttpFlvHandler::new("/live");
+    let mut req = flv_request("/live/flv-slow/s.flv");
     let res = handler.handle_request(&mut req).await.expect("must answer");
     assert_eq!(res.http_code, 404);
     let body = match &res.body {
@@ -214,8 +220,7 @@ async fn http_flv_no_tracks_times_out_404() {
 // ============================================================
 #[tokio::test]
 async fn http_flv_path_fallthrough() {
-    let hub = MediaHub::new();
-    let handler = HttpFlvHandler::new(hub.clone(), "/live");
+    let handler = HttpFlvHandler::new("/live");
     for path in [
         "/live/app1/s1",      // 无 .flv 后缀：非 FLV 请求
         "/live/solo.flv",     // 无 app/stream 分隔
@@ -229,7 +234,7 @@ async fn http_flv_path_fallthrough() {
         );
     }
     // WsFlvHandler 同款剥离语义（无 WS 升级头 → 400 而非 None）
-    let ws_handler = WsFlvHandler::new(hub.clone(), "/live");
+    let ws_handler = WsFlvHandler::new("/live");
     let mut req = flv_request("/live/app1/s1");
     let res = ws_handler
         .handle_request(&mut req)
@@ -304,12 +309,10 @@ async fn enhanced_rtmp_h265_roundtrip() {
 // ============================================================
 /// 启动挂载 WsFlvHandler 的服务，返回 (addr, shutdown_tx)。shutdown_tx
 /// 必须保活到测试结束（drop 即触发服务关闭）。
-async fn start_ws_flv_server(
-    hub: MediaHub,
-) -> anyhow::Result<(String, tokio::sync::oneshot::Sender<()>)> {
+async fn start_ws_flv_server() -> anyhow::Result<(String, tokio::sync::oneshot::Sender<()>)> {
     let port = get_test_port();
     let addr = format!("127.0.0.1:{port}");
-    let handler = WsFlvHandler::new(hub, "/live");
+    let handler = WsFlvHandler::new("/live");
     let mut srv = potato::HttpServer::new(addr.clone());
     {
         let handler = handler.clone();
@@ -369,9 +372,7 @@ async fn recv_binary_into(
 
 #[tokio::test]
 async fn ws_flv_endpoint_pushes_flv_byte_stream() -> anyhow::Result<()> {
-    let hub = MediaHub::new();
-    let publisher = hub
-        .publish(&MediaRequest::publish("app1/s1", MediaProtocol::Rtmp))
+    let publisher = potato::push(&MediaRequest::publish("flv-ws/s", MediaProtocol::Rtmp))
         .await
         .expect("publish ok");
     let track_id = publisher.add_track(h264_config()).await;
@@ -379,8 +380,8 @@ async fn ws_flv_endpoint_pushes_flv_byte_stream() -> anyhow::Result<()> {
     publisher.send(vpkt(track_id, 0, true, 20)).await;
     publisher.send(vpkt(track_id, 33, false, 21)).await;
 
-    let (addr, _shutdown) = start_ws_flv_server(hub.clone()).await?;
-    let mut ws = Websocket::connect(&format!("ws://{addr}/live/app1/s1"), vec![]).await?;
+    let (addr, _shutdown) = start_ws_flv_server().await?;
+    let mut ws = Websocket::connect(&format!("ws://{addr}/live/flv-ws/s"), vec![]).await?;
 
     // 首 binary 帧 = 文件头 + 序列头 tag；其后每包一帧
     let mut parser = FlvParser::new();

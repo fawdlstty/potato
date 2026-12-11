@@ -38,6 +38,9 @@ pub mod flv;
 #[cfg(any(feature = "hls", feature = "vod"))]
 pub mod fmp4;
 
+#[cfg(any(feature = "hls", feature = "vod"))]
+pub mod mp4_demux;
+
 #[cfg(feature = "hls")]
 pub mod hls;
 
@@ -49,6 +52,9 @@ pub mod vod;
 
 #[cfg(feature = "rtsp-pull")]
 pub mod rtsp_pull;
+
+#[cfg(feature = "rtsp-server")]
+pub mod rtsp_server;
 
 #[cfg(feature = "moq")]
 pub mod moq;

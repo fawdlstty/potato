@@ -25,15 +25,38 @@ pub mod webrtc;
 pub mod grpc;
 
 /// DNS 查询统一入口与类型重导出（feature `dns`）：客户端 `dns_query` /
-/// `dns_query_records`（与服务端 `#[potato::dns_query]` 同词）、独立监听
-/// 三件套 `DnsServer`/`DnsConfig`
+/// `dns_query_records`（与服务端 `#[potato::dns_query]` 同词）及携带
+/// TLS 配置的宽形态、独立监听三件套 `DnsServer`/`DnsConfig`、
+/// `DotServer`（DoT RFC 7858）
 #[cfg(feature = "dns")]
-pub use crate::dns::{dns_query, dns_query_records, DnsConfig, DnsServer};
+pub use crate::dns::{
+    dns_query, dns_query_records, dns_query_records_with_tls, dns_query_with_tls, DnsConfig,
+    DnsServer, DotServer,
+};
+/// DoQ 服务器三件套（feature `doq`，RFC 9250 QUIC 承载）
+#[cfg(feature = "doq")]
+pub use crate::dns::DoqServer;
 /// RTMP 类型化服务器三件套（feature `rtmp`）：`RtmpServer`（new /
 /// configure / shutdown_signal / set_shutdown_grace / serve，退出时连接
 /// 排空）的 crate 根别名（完整面经 `potato::media::rtmp`）
 #[cfg(feature = "rtmp")]
 pub use crate::media::rtmp::RtmpServer;
+/// RTSP 类型化服务器三件套（feature `rtsp-server`）：`RtspServer`（new /
+/// configure / shutdown_signal / set_shutdown_grace / serve，ingest
+/// ANNOUNCE+RECORD 推流入总线 / playback DESCRIBE+SETUP+PLAY 出流，TCP
+/// interleaved）的 crate 根别名（完整面经 `potato::media::rtsp_server`）
+#[cfg(feature = "rtsp-server")]
+pub use crate::media::rtsp_server::RtspServer;
+
+/// 编程式推流入进程媒体总线（feature `media`）：`push(&req)` 形态收完整
+/// [`crate::media::MediaRequest`]（宏标注形态走 [`push!`]）。同 path 已有
+/// 活跃发布者 → Err(403 "path already publishing")。与 `push!` 宏分属
+/// 值/宏命名空间，同名共存。
+#[cfg(feature = "media")]
+pub async fn push(req: &crate::media::MediaRequest) -> Result<crate::media::Publisher, crate::media::AuthReject> {
+    crate::media::hub::bus().push(req).await
+}
+
 pub use client::*;
 #[cfg(feature = "embed-zstd")]
 pub use embed_zstd::*;
@@ -1175,6 +1198,9 @@ pub enum HttpMethod {
     OPTIONS,
     PROPFIND,
     PROPPATCH,
+    REPORT,
+    MKCALENDAR,
+    MKADDRESSBOOK,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2961,6 +2987,9 @@ impl HttpRequest {
                 7 if method == "CONNECT" => HttpMethod::CONNECT,
                 8 if method == "PROPFIND" => HttpMethod::PROPFIND,
                 9 if method == "PROPPATCH" => HttpMethod::PROPPATCH,
+                6 if method == "REPORT" => HttpMethod::REPORT,
+                10 if method == "MKCALENDAR" => HttpMethod::MKCALENDAR,
+                13 if method == "MKADDRESSBOOK" => HttpMethod::MKADDRESSBOOK,
                 _ => anyhow::bail!("unsupported method: {method}"),
             }
         };

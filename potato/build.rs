@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=proto/health.proto");
     println!("cargo:rerun-if-changed=proto/reflection.proto");
     println!("cargo:rerun-if-changed=proto/streaming.proto");
+    println!("cargo:rerun-if-changed=proto/transcoding.proto");
     if std::env::var("CARGO_FEATURE_GRPC").is_err() {
         return;
     }
@@ -24,6 +25,7 @@ fn main() {
         .add_proto_str("health.proto", include_str!("proto/health.proto"))
         .add_proto_str("reflection.proto", include_str!("proto/reflection.proto"))
         .add_proto_str("streaming.proto", include_str!("proto/streaming.proto"))
+        .add_proto_str("transcoding.proto", include_str!("proto/transcoding.proto"))
         .compile()
         .expect("conformance proto compile failed");
 }

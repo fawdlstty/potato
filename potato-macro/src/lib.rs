@@ -1797,10 +1797,11 @@ pub fn http_post(attr: TokenStream, input: TokenStream) -> TokenStream {
     lite_http_handler(attr.into(), input.into(), "POST").into()
 }
 
-/// DoH 端点标注（feature = "std"，RFC 8484）：写了即自动注册进路由表
-/// （GET `?dns=`/POST 双形态共用同一 wrapper，inventory 提交 GET+POST 两
-/// 条 RequestHandlerFlag），wire 编解码、ID 回显、NXDOMAIN、Cache-Control
-/// 由 `potato::dns` 库内处理，handler 只描述"域名 → 记录"映射：
+/// DoH 端点标注（feature = "std"，RFC 8484 + JSON API）：写了即自动注册
+/// 进路由表（GET `?dns=`/POST wire 双形态 + GET `?name=` JSON API 形态
+/// 共用同一 wrapper，inventory 提交 GET+POST 两条 RequestHandlerFlag），
+/// wire 编解码、JSON 编码、ID 回显、NXDOMAIN、Cache-Control 由
+/// `potato::dns` 库内处理，handler 只描述"域名 → 记录"映射：
 ///
 /// ```ignore
 /// #[potato::dns_query("/dns-query")]
@@ -1808,6 +1809,10 @@ pub fn http_post(attr: TokenStream, input: TokenStream) -> TokenStream {
 ///     match host { "my.test" => Some("192.0.2.10"), _ => None }
 /// }
 /// ```
+///
+/// JSON API（Google/Cloudflare 风格）：GET `?name=example.com&type=A`
+/// （`type` 缺省 A，数字或名称均可）返回 `application/dns-json` 应答，
+/// `Accept: application/dns-json` 下缺 `name` 参数报 missing name。
 ///
 /// 参数注入按类型驱动（与顺序无关）：`&str` 注入查询域名（统一小写）；
 /// 再声明 `potato::dns::RecordType` 形参即注入查询类型。返回类型支持
@@ -1976,6 +1981,360 @@ fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+/// HLS 直播声明式挂载标注（feature = "std" + potato `hls`；写了即挂载，
+/// `HttpServer::serve()` 自动装配，configure 零手挂）：
+///
+/// ```ignore
+/// #[potato::http_live("/live", Ts, auth = token_check)]
+/// async fn live(frame: &mut potato::media::MediaPacket) -> anyhow::Result<()> {
+///     add_watermark(frame)?; // 用户加工位：水印/录制/统计……可省
+///     Ok(())                 // Ok = 帧下发；Err = 中止推流
+/// }
+/// ```
+///
+/// 标注参数：首位挂载前缀文本字面量；可选容器 ident `Fmp4`（默认）/
+/// `Ts`；可选 `auth = <函数路径>`（契约 `async fn(MediaRequest) ->
+/// Result<(), AuthReject>`，对该挂载三种拉流形态统一生效，先于流存在
+/// 性判定）；可选 HLS 旋钮命名参数 `fragment` / `window` / `llhls` /
+/// `part_target` / `key_uri` / `playlist_type`（逐字对应
+/// `potato::media::hls::HlsConfig` 六字段）。`Ts` + `llhls` 组合与矩阵
+/// 外函数签名在宏展开期 `compile_error!`。
+///
+/// 函数体是每帧加工钩子（返回即 dispatch）：本挂载消费的每个
+/// `MediaPacket`（音频包同样逐包）调用一次，串联在总线出口与容器切片
+/// 器之间（加工一次、切片后扇出多路接收者）。四种合法形态：
+/// - `&mut MediaPacket` -> `()`：就地加工，返回即下发（最精简透传 =
+///   空函数体；`&MediaPacket` 只读形态同行为，观察/统计用）；
+/// - `&mut MediaPacket` -> `anyhow::Result<()>`：Ok = 下发，Err = 中止
+///   推流（发布者会话终止，推流端收到错误；订阅者按发布者下线收尾）；
+/// - `MediaPacket` -> `MediaPacket`：返回值即下发的帧（整体替换）；
+/// - `MediaPacket` -> `anyhow::Result<MediaPacket>`：Ok(帧) = 下发，
+///   Err = 中止推流。
+#[cfg(feature = "std")]
+#[proc_macro_attribute]
+pub fn http_live(attr: TokenStream, input: TokenStream) -> TokenStream {
+    http_live_macro(attr.into(), input.into()).into()
+}
+
+/// [`http_live`] 属性宏展开主体。
+#[cfg(feature = "std")]
+fn http_live_macro(attr: proc_macro2::TokenStream, input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    let root_fn = match syn::parse2::<syn::ItemFn>(input.clone()) {
+        Ok(f) => f,
+        Err(_) => {
+            return quote! { #input compile_error!("#[http_live] can only be applied to a function"); };
+        }
+    };
+    let fn_ident = &root_fn.sig.ident;
+    if root_fn
+        .sig
+        .inputs
+        .iter()
+        .any(|arg| matches!(arg, syn::FnArg::Receiver(_)))
+    {
+        panic!("#[http_live] does not support controller methods (&self)");
+    }
+
+    // ---------- 标注参数解析（按逗号分组后逐组判定） ----------
+    let mut mount: Option<String> = None;
+    let mut container: Option<Ident> = None;
+    let mut auth: Option<proc_macro2::TokenStream> = None;
+    let mut fragment: Option<proc_macro2::TokenStream> = None;
+    let mut window: Option<proc_macro2::TokenStream> = None;
+    let mut llhls: Option<syn::LitBool> = None;
+    let mut part_target: Option<proc_macro2::TokenStream> = None;
+    let mut key_uri: Option<String> = None;
+    let mut playlist_type: Option<Ident> = None;
+
+    let mut groups: Vec<Vec<proc_macro2::TokenTree>> = vec![Vec::new()];
+    for tt in attr {
+        if matches!(&tt, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',') {
+            groups.push(Vec::new());
+        } else {
+            groups.last_mut().expect("groups seeded").push(tt);
+        }
+    }
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        match &group[0] {
+            // 挂载路径（首位文本字面量）
+            proc_macro2::TokenTree::Literal(_) => {
+                let lit: syn::LitStr = syn::parse2(group.iter().cloned().collect())
+                    .expect("#[http_live] mount path must be a string literal");
+                mount = Some(lit.value());
+            }
+            // 容器 ident：Fmp4（默认）/ Ts
+            proc_macro2::TokenTree::Ident(id)
+                if id == "Fmp4" || id == "Ts" =>
+            {
+                if container.is_some() {
+                    panic!("#[http_live] container specified more than once");
+                }
+                container = Some(id.clone());
+            }
+            // 命名参数：name = value
+            proc_macro2::TokenTree::Ident(id) => {
+                let name = id.to_string();
+                // 形态核对：Ident '=' value…（缺 '=' 直接报错不静默）
+                if !matches!(&group.get(1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '=')
+                {
+                    panic!("#[http_live] parameter `{name}` expects `= value`");
+                }
+                let value: proc_macro2::TokenStream = group[2..].iter().cloned().collect();
+                match name.as_str() {
+                    "auth" => auth = Some(value),
+                    "fragment" => fragment = Some(value),
+                    "window" => window = Some(value),
+                    "part_target" => part_target = Some(value),
+                    "llhls" => {
+                        llhls = Some(
+                            syn::parse2(value)
+                                .expect("#[http_live] llhls expects a bool literal"),
+                        )
+                    }
+                    "key_uri" => {
+                        let lit: syn::LitStr = syn::parse2(value)
+                            .expect("#[http_live] key_uri expects a string literal");
+                        key_uri = Some(lit.value());
+                    }
+                    "playlist_type" => {
+                        let id: Ident = syn::parse2(value)
+                            .expect("#[http_live] playlist_type expects `vod` or `event`");
+                        let lower = id.to_string().to_ascii_lowercase();
+                        if lower != "vod" && lower != "event" {
+                            panic!("#[http_live] playlist_type expects `vod` or `event`");
+                        }
+                        playlist_type = Some(Ident::new(&lower, id.span()));
+                    }
+                    other => panic!(
+                        "#[http_live] unknown parameter `{other}` (expect container `Fmp4`/`Ts` or `auth`/`fragment`/`window`/`llhls`/`part_target`/`key_uri`/`playlist_type`)"
+                    ),
+                }
+            }
+            _ => panic!("#[http_live] unexpected attribute token"),
+        }
+    }
+    let Some(mount) = mount else {
+        panic!("#[http_live] mount path is required, e.g. #[potato::http_live(\"/live\")]");
+    };
+    if !mount.starts_with('/') {
+        panic!("#[http_live] mount path must start with '/'");
+    }
+    let container =
+        container.unwrap_or_else(|| Ident::new("Fmp4", Span::call_site()));
+    let llhls = llhls
+        .map(|l| l.value())
+        .unwrap_or(false);
+    // Ts + llhls 组合在宏展开期硬拦（TS 容器不支持 LL-HLS，不静默降级）
+    if container == "Ts" && llhls {
+        return quote! {
+            #input
+            compile_error!("TS 容器不支持 LL-HLS（llhls 仅 fMP4）");
+        };
+    }
+
+    // ---------- 函数签名解析（四形态矩阵） ----------
+    let mut frame_arg: Option<FrameArgShape> = None;
+    for arg in root_fn.sig.inputs.iter() {
+        let syn::FnArg::Typed(arg) = arg else {
+            continue;
+        };
+        let ty = arg.ty.to_token_stream().to_string().type_simplify();
+        // 去空格归一（type_simplify 不消除 "& mut" / "&'a mut" 空格）
+        let compact = ty.replace(' ', "");
+        let shape = if compact.ends_with("MediaPacket") {
+            if compact.starts_with("&mut") {
+                FrameArgShape::RefMut
+            } else if compact.starts_with('&') {
+                FrameArgShape::Ref
+            } else {
+                FrameArgShape::Value
+            }
+        } else {
+            FrameArgShape::Invalid(ty.clone())
+        };
+        if frame_arg.is_some() {
+            panic!("#[http_live] handler takes exactly one frame parameter");
+        }
+        frame_arg = Some(shape);
+    }
+    let Some(shape) = frame_arg else {
+        panic!("#[http_live] handler requires a frame parameter (MediaPacket)");
+    };
+    if let FrameArgShape::Invalid(ty) = &shape {
+        panic!(
+            "#[http_live] unsupported frame parameter `{ty}` (expect `&mut MediaPacket` / `&MediaPacket` / `MediaPacket`)"
+        );
+    }
+
+    let ret_str = match &root_fn.sig.output {
+        syn::ReturnType::Default => "()".to_string(),
+        syn::ReturnType::Type(_, ty) => ty.to_token_stream().to_string().type_simplify(),
+    };
+    let ret_inner = strip_result_shell(&ret_str);
+    let is_result = ret_inner.is_some();
+    let ret_inner = ret_inner.unwrap_or(ret_str.as_str());
+    let ret_shape = if ret_inner == "()" {
+        RetShape::Unit
+    } else if ret_inner.replace(' ', "").ends_with("MediaPacket") {
+        RetShape::Packet
+    } else {
+        RetShape::Invalid(ret_inner.to_string())
+    };
+
+    // 矩阵外组合：引用形态只能配 ()/Result<()>，值形态只能配
+    // MediaPacket/Result<MediaPacket>
+    let ret_shape = match ret_shape {
+        RetShape::Unit if matches!(shape, FrameArgShape::RefMut | FrameArgShape::Ref) => RetShape::Unit,
+        RetShape::Packet if matches!(shape, FrameArgShape::Value) => RetShape::Packet,
+        other => panic!(
+            "#[http_live] unsupported handler signature `{}` -> `{}` (matrix: &mut MediaPacket -> () / anyhow::Result<()>; MediaPacket -> MediaPacket / anyhow::Result<MediaPacket>)",
+            match &shape {
+                FrameArgShape::RefMut => "&mut MediaPacket",
+                FrameArgShape::Ref => "&MediaPacket",
+                FrameArgShape::Value => "MediaPacket",
+                FrameArgShape::Invalid(t) => t.as_str(),
+            },
+            match other {
+                RetShape::Unit => "()".to_string(),
+                RetShape::Packet => "MediaPacket".to_string(),
+                RetShape::Invalid(t) => t,
+            }
+        ),
+    };
+
+    let await_tok = if root_fn.sig.asyncness.is_some() {
+        quote! { .await }
+    } else {
+        quote! {}
+    };
+
+    // ---------- wrapper 生成（四形态 → 引用可变 + Err 中止归一契约） ----------
+    let frame_wrapper = format_ident!("__potato_http_live_frame_{}", fn_ident);
+    let call_body = match (&shape, ret_shape, is_result) {
+        // 引用形态：就地加工，无返回帧（只读形态退化为 &*frame 借用）
+        (_, RetShape::Unit, false) => match shape {
+            FrameArgShape::Ref => quote! { #fn_ident(&*frame)#await_tok; },
+            _ => quote! { #fn_ident(frame)#await_tok; },
+        },
+        (_, RetShape::Unit, true) => match shape {
+            FrameArgShape::Ref => quote! { #fn_ident(&*frame)#await_tok?; },
+            _ => quote! { #fn_ident(frame)#await_tok?; },
+        },
+        // 值形态：返回值即下发的帧（框架侧以返回帧覆盖原帧）
+        (_, RetShape::Packet, false) => quote! { *frame = #fn_ident(frame.clone())#await_tok; },
+        (_, RetShape::Packet, true) => {
+            quote! { *frame = #fn_ident(frame.clone())#await_tok?; }
+        }
+        // 矩阵外组合已在上方 combo 校验 panic，此臂仅为穷尽性
+        (_, RetShape::Invalid(_), _) => quote! {},
+    };
+    let frame_body = quote! {
+        #call_body
+        Ok::<(), anyhow::Error>(())
+    };
+
+    // ---------- 鉴权 wrapper（可选） ----------
+    let (auth_wrapper, auth_field) = match auth {
+        Some(auth_path) => {
+            let wrapper = format_ident!("__potato_http_live_auth_{}", fn_ident);
+            let gen = quote! {
+                // auth = None 时本 wrapper 无人引用，allow 压 dead_code
+                #[allow(dead_code)]
+                #[doc(hidden)]
+                fn #wrapper(
+                    req: potato::media::MediaRequest,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<(), potato::media::AuthReject>> + Send>,
+                > {
+                    Box::pin(async move { #auth_path(req)#await_tok })
+                }
+            };
+            (gen, quote! { Some(#wrapper) })
+        }
+        None => (quote! {}, quote! { None }),
+    };
+
+    // ---------- HLS 旋钮 config fn（fn 惰性构造规避 const String 限制） ----------
+    let config_wrapper = format_ident!("__potato_http_live_config_{}", fn_ident);
+    let fragment = fragment.unwrap_or_else(|| quote! { 6.0 });
+    let window = window.unwrap_or_else(|| quote! { 60.0 });
+    let part_target = part_target.unwrap_or_else(|| quote! { 1.0 });
+    let key_uri_field = key_uri
+        .map(|uri| quote! { Some(String::from(#uri)) })
+        .unwrap_or_else(|| quote! { None });
+    let playlist_type_field = playlist_type
+        .map(|pt| quote! { Some(potato::media::hls::PlaylistType::#pt) })
+        .unwrap_or_else(|| quote! { None });
+    let config_body = quote! {
+        #[doc(hidden)]
+        fn #config_wrapper() -> potato::media::hls::HlsConfig {
+            potato::media::hls::HlsConfig {
+                container: potato::media::hls::HlsContainer::#container,
+                fragment_secs: (#fragment) as f64,
+                window_secs: (#window) as f64,
+                llhls: #llhls,
+                part_target_secs: (#part_target) as f64,
+                key_uri: #key_uri_field,
+                playlist_type: #playlist_type_field,
+            }
+        }
+    };
+
+    quote! {
+        #root_fn
+
+        #auth_wrapper
+
+        #config_body
+
+        #[doc(hidden)]
+        fn #frame_wrapper(
+            frame: &mut potato::media::MediaPacket,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>,
+        > {
+            Box::pin(async move { #frame_body })
+        }
+
+        potato::inventory::submit! {
+            potato::media::hls::HttpLiveFlag::new(
+                #mount,
+                potato::media::hls::HlsContainer::#container,
+                #config_wrapper,
+                #auth_field,
+                #frame_wrapper,
+            )
+        }
+    }
+}
+
+/// `#[http_live]` frame 参数形态
+#[derive(Clone, Debug)]
+enum FrameArgShape {
+    /// `&mut MediaPacket`（就地加工）
+    RefMut,
+    /// `&MediaPacket`（只读观察/统计，行为同 RefMut）
+    Ref,
+    /// `MediaPacket`（值，可整体替换）
+    Value,
+    /// 矩阵外类型（携带原类型串用于报错）
+    Invalid(String),
+}
+
+/// `#[http_live]` 返回类型形态
+#[derive(Clone, Debug)]
+enum RetShape {
+    /// `()`（引用形态：返回即下发；值形态非法组合）
+    Unit,
+    /// `MediaPacket`（值形态：返回值即下发的帧）
+    Packet,
+    /// 矩阵外类型
+    Invalid(String),
 }
 
 /// 剥 `Result<T, E>` 外壳返回 `T`（配对扫描顶层分隔逗号；非二元形态返回
@@ -3095,6 +3454,126 @@ pub fn standard_header_derive(input: TokenStream) -> TokenStream {
         }
     };
     r.into()
+}
+
+/// 编程式推流入进程媒体总线的宏标注形态：`push!(path, key = value, …)`
+/// 内部构造 `MediaRequest::publish(path, MediaProtocol::Rtmp)` 并按参数
+/// 标注填充，块尾表达式为 `potato::push(&req)` future（调用方 `.await?`
+/// 得 `Publisher`）。等价的程序化形态是直接收 `MediaRequest` 的
+/// `potato::push(&req)` 函数（需指明协议时用它）。
+///
+/// 参数（全部可选，缺省走总线内部默认）——值形态对齐 http 头标注的
+/// `Key = "value"`：字符串值走 `parse`（`"true"` / 毫秒数字符串），闭包
+/// 值直接表达式；非字面量数值/布尔表达式按 `as` 转换：
+///
+/// - `gop_cache = "true"`：单流 GOP cache（缺省开，上限 2500 帧）
+/// - `continue_push_ms = "3000"`：断连续推窗口（流级）
+/// - `on_publish_webhook = "http://…"`：on_publish 外呼（流级）
+/// - `publish_auth = |req| async move { Ok(()) }`：推流放行钩子（流级）
+/// - `play_auth = |req| async move { Ok(()) }`：观看放行钩子（流级）
+///
+/// ```ignore
+/// let publisher = potato::push!("app1/s1", gop_cache = "true").await?;
+/// ```
+#[proc_macro]
+pub fn push(input: TokenStream) -> TokenStream {
+    push_impl(input.into()).into()
+}
+
+/// [`push`] 实现：`(path_expr, key = value, …)` → 构造请求 + 参数赋值 +
+/// 尾表达式 `potato::push(&req)`
+fn push_impl(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    use syn::parse::Parser;
+
+    let parser = |input: syn::parse::ParseStream| {
+        // path 表达式（字符串字面量为主，凡 Into<String> 皆可）
+        let path: syn::Expr = input.parse()?;
+        let mut params: Vec<(Ident, syn::Expr)> = Vec::new();
+        while !input.is_empty() {
+            let _: Token![,] = input.parse()?;
+            if input.is_empty() {
+                break;
+            }
+            let key: Ident = input.parse()?;
+            let _: Token![=] = input.parse()?;
+            let value: syn::Expr = input.parse()?;
+            params.push((key, value));
+        }
+        Ok((path, params))
+    };
+    let parsed = parser.parse2(input);
+    let (path, params) = match parsed {
+        Ok(pair) => pair,
+        Err(e) => return e.to_compile_error(),
+    };
+
+    let mut assigns: Vec<proc_macro2::TokenStream> = Vec::with_capacity(params.len());
+    for (key, value) in params {
+        let assign = match key.to_string().as_str() {
+            "gop_cache" => match &value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit),
+                    ..
+                }) => quote::quote! {
+                    __potato_push_req.gop_cache = Some(#lit
+                        .parse::<bool>()
+                        .expect("push! gop_cache expects \"true\"/\"false\""));
+                },
+                _ => quote::quote! {
+                    __potato_push_req.gop_cache = Some((#value) as bool);
+                },
+            },
+            "continue_push_ms" => match &value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit),
+                    ..
+                }) => quote::quote! {
+                    __potato_push_req.continue_push_ms = Some(#lit
+                        .parse::<u64>()
+                        .expect("push! continue_push_ms expects u64 string"));
+                },
+                _ => quote::quote! {
+                    __potato_push_req.continue_push_ms = Some((#value) as u64);
+                },
+            },
+            "on_publish_webhook" => quote::quote! {
+                __potato_push_req.on_publish_webhook = Some((#value).to_string());
+            },
+            "publish_auth" => quote::quote! {
+                __potato_push_req.publish_auth =
+                    Some(potato::media::auth_hook(#value));
+            },
+            "play_auth" => quote::quote! {
+                __potato_push_req.play_auth =
+                    Some(potato::media::auth_hook(#value));
+            },
+            other => {
+                return syn::Error::new_spanned(
+                    &key,
+                    format!(
+                        "unknown push! parameter `{other}`: expected \
+                         gop_cache / continue_push_ms / on_publish_webhook / \
+                         publish_auth / play_auth"
+                    ),
+                )
+                .to_compile_error();
+            }
+        };
+        assigns.push(assign);
+    }
+
+    quote::quote! {
+        {
+            let mut __potato_push_req = potato::media::MediaRequest::publish(
+                #path,
+                potato::media::MediaProtocol::Rtmp,
+            );
+            #( #assigns )*
+            // req 所有权移入 future：调用方拿到的是自持请求的 future，
+            // .await 时临时局部量已随块结束消失不再借用
+            async move { potato::push(&__potato_push_req).await }
+        }
+    }
 }
 
 #[cfg(test)]

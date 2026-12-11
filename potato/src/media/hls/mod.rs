@@ -1,16 +1,31 @@
 //! HLS 服务端：切片器 + playlist 生成 + LL-HLS + HTTP 端点。
 //!
-//! 挂载形态（`HlsEndpointHandler`，与 `use_http_flv` 同款管线注册）：
+//! 挂载形态两路：
+//! - [`HlsEndpointHandler`]（`HlsEndpointHandler::new(mount, config)` +
+//!   `handle_request`，编程式管线注册）；
+//! - `#[potato::http_live(mount, Container, auth = .., ..)]` 声明式挂载
+//!   （[`HttpLiveFlag`] inventory 登记 + [`HttpLiveEndpoint`] 三容器端点
+//!   链：挂载级 auth → WS-FLV / HTTP-FLV / HLS 分流 → 每帧加工钩子 →
+//!   容器切片器），`HttpServer::serve()` 自动装配，configure 零手挂。
+//!
+//! 路由（`HlsEndpointHandler`）：
 //! - `GET {mount}/{app}/{stream}.m3u8` —— 媒体播放列表（支持 LL-HLS 阻塞
 //!   reload 查询 `_HLS_msn` / `_HLS_part`）；
-//! - `GET {mount}/{app}/{stream}/init.mp4` —— fMP4 init 段（ftyp + moov）；
-//! - `GET {mount}/{app}/{stream}/seg{N}.m4s` —— fMP4 媒体段；
+//! - `GET {mount}/{app}/{stream}/init.mp4` —— fMP4 init 段（ftyp + moov；
+//!   TS 容器挂载下 404 文本，TS 无 init 段）；
+//! - `GET {mount}/{app}/{stream}/seg{N}.m4s` —— fMP4 媒体段
+//!   （`seg{N}.ts` —— TS 容器媒体段）；
 //! - `GET {mount}/{app}/{stream}/part{N}.{M}.m4s` —— LL-HLS part（仅在
-//!   其段未闭合期间可取）；
+//!   其段未闭合期间可取；LL-HLS 仅 fMP4，TS 挂载 404）；
 //! - 不匹配的路径返回 None 回落管线；鉴权走 hub 的 play_auth 钩子
 //!   （AuthReject 403/410 语义透出）；所有响应带
 //!   `Access-Control-Allow-Origin: *`；m3u8 的 Content-Type 为
-//!   `application/vnd.apple.mpegurl`，段为 `video/iso.segment`。
+//!   `application/vnd.apple.mpegurl`，段为 `video/iso.segment`（fMP4）/
+//!   `video/mp2t`（TS）。
+//!
+//! TS 容器只直通 H264（Annex B）+ AAC（补 ADTS）；非直通兼容轨道
+//! （VP8/Opus 等 WHIP 源）的流在 TS 挂载下不可播 → playlist 请求 404
+//! 文本（H264/AAC 直通不转码）。
 //!
 //! 同 path 并发请求复用同一 [`HlsStream`]（`Mutex<HashMap>`，流断懒清
 //! 理：已在 ENDLIST 的流在下一次同 path 请求到达时移除重建）。
@@ -18,6 +33,7 @@
 pub mod llhls;
 pub mod playlist;
 pub mod segmenter;
+pub mod ts;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -28,7 +44,8 @@ use tokio::sync::watch;
 
 use crate::media::auth::{AuthReject, MediaProtocol, MediaRequest};
 use crate::media::fmp4::build_init;
-use crate::media::hub::{MediaHub, Subscriber};
+use crate::media::hub::Subscriber;
+use crate::media::packet::{MediaPacket, TrackInfo, TrackKind};
 use crate::media::track::TrackTable;
 use crate::{HttpMethod, HttpRequest, HttpResponse, HttpResponseBody};
 
@@ -62,14 +79,31 @@ fn strip_mount<'a>(mount: &str, path: &'a str) -> Option<&'a str> {
     rest.strip_prefix('/')
 }
 
+/// HLS 段容器
+///
+/// 一个 `.m3u8` 只能列一种容器（TS 版列 `seg0.ts` 版本号 3，fMP4 版列
+/// `init.mp4 + seg0.m4s` 版本号 7，互相矛盾），所以"选哪种容器"必须是
+/// 挂载级配置（`#[http_live("/live", Ts)]` 标注第二参数；省略即 Fmp4）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HlsContainer {
+    /// fMP4（默认）：init.mp4 + seg{N}.m4s，playlist 版本 7
+    #[default]
+    Fmp4,
+    /// MPEG-TS：seg{N}.ts，playlist 版本 3，无 init 段；只直通
+    /// H264/AAC（机顶盒 / 老安卓播放器目标形态）
+    Ts,
+}
+
 /// HLS 配置
 #[derive(Clone, Debug)]
 pub struct HlsConfig {
+    /// 段容器（默认 fMP4）
+    pub container: HlsContainer,
     /// 切段目标时长（秒；默认 6）
     pub fragment_secs: f64,
     /// 滑动窗口时长（秒；默认 60，0 = 不淘汰）
     pub window_secs: f64,
-    /// LL-HLS 开关（默认关）
+    /// LL-HLS 开关（默认关；仅 fMP4——TS 组合在宏展开期 compile_error!）
     pub llhls: bool,
     /// LL-HLS PART-TARGET（秒；默认 1.0）
     pub part_target_secs: f64,
@@ -82,6 +116,7 @@ pub struct HlsConfig {
 impl Default for HlsConfig {
     fn default() -> Self {
         Self {
+            container: HlsContainer::Fmp4,
             fragment_secs: 6.0,
             window_secs: 60.0,
             llhls: false,
@@ -190,35 +225,95 @@ impl HlsStream {
     }
 }
 
+/// 每帧加工钩子（`#[http_live]` handler 归一形态）：本挂载消费的每个
+/// [`MediaPacket`]（音频包同样逐包）在总线出口与容器切片器之间调用一次
+/// （加工一次、切片后扇出多路接收者）；Err = 给推流端报错、中止推流
+/// （该发布者推流会话终止，订阅者按发布者下线既有语义收尾）。返回的
+/// future 只在单次调用期间存活（可借用帧本身，`+ '_`）。
+pub type HttpLiveHandler = std::sync::Arc<
+    dyn for<'a> Fn(&'a mut MediaPacket)
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// 挂载级鉴权钩子（`#[http_live(auth = ..)]` 归一形态；契约与
+/// [`crate::media::AuthHook`] 一致）。裁决时序：挂载钩子先于流存在性
+/// 判定（未授权探测一律 403，不泄露流存在性），过后照旧走 hub 流级
+/// 钩子（发布者 push! 装的，两层叠加）。
+pub type HttpLiveAuth = fn(
+    MediaRequest,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), AuthReject>> + Send>,
+>;
+
+/// TS 容器直通兼容性：视频轨必须 H264、音频轨必须 AAC（其余轨道
+/// VP8/Opus 等不可播 → playlist 404 文本）
+fn ts_compatible(tracks: &[TrackInfo]) -> bool {
+    use crate::media::packet::Codec;
+    tracks.iter().all(|t| match t.kind {
+        TrackKind::Video => t.codec == Codec::H264,
+        TrackKind::Audio => t.codec == Codec::Aac,
+    })
+}
+
 /// 订阅 + 切片泵的装配入口：`hub.subscribe(play(path, Hls))` → 等轨道 →
 /// 记基线（codec/config）→ `build_init` 缓存 → 起 pump 任务（recv →
-/// segmenter.feed → bump 版本）。
+/// 加工钩子（可选）→ segmenter.feed → bump 版本）。
 pub struct HlsSegmenter;
 
 impl HlsSegmenter {
-    /// attach 一条流：鉴权（hub play_auth）+ 订阅 + init 构造 + 泵任务。
-    /// 失败形态：AuthReject 透传；轨道 5s 未就绪 / init 构造失败 → 403
-    /// 语义 AuthReject。
+    /// attach 一条流：鉴权（流级 play_auth）+ 订阅 + init 构造 + 泵任务。
+    /// 失败形态：AuthReject 透传（TS 挂载轨道不兼容按 404 文本）；轨道
+    /// 5s 未就绪 / init 构造失败 → 403 语义 AuthReject。
     pub async fn attach(
-        hub: &MediaHub,
         path: &str,
         params: HashMap<String, String>,
         remote_addr: Option<SocketAddr>,
         config: HlsConfig,
     ) -> Result<Arc<HlsStream>, AuthReject> {
+        Self::attach_with_handler(path, params, remote_addr, config, None).await
+    }
+
+    /// [`Self::attach`] 宽形态（`#[http_live]` 装配入口）：`frame_handler`
+    /// 为每帧加工钩子（None = 纯透传）。
+    pub async fn attach_with_handler(
+        path: &str,
+        params: HashMap<String, String>,
+        remote_addr: Option<SocketAddr>,
+        config: HlsConfig,
+        frame_handler: Option<HttpLiveHandler>,
+    ) -> Result<Arc<HlsStream>, AuthReject> {
         let mut mreq = MediaRequest::play(path, MediaProtocol::Hls);
         mreq.url_params = params;
         mreq.remote_addr = remote_addr;
-        let mut sub = hub.subscribe(&mreq).await?;
+        let mut sub = crate::media::hub::bus().subscribe(&mreq).await?;
         if !sub.wait_tracks(TRACKS_READY_TIMEOUT).await {
             return Err(AuthReject::forbidden("no tracks"));
         }
         let tracks = sub.tracks();
-        let init = build_init(&tracks)
-            .map_err(|e| AuthReject::forbidden(format!("fmp4 init failed: {e}")))?;
+        // TS 容器直通兼容性（playlist 请求 404 文本口径）
+        if config.container == HlsContainer::Ts && !ts_compatible(&tracks) {
+            return Err(AuthReject {
+                status: 404,
+                reason: "ts container requires h264/aac tracks".to_string(),
+            });
+        }
+        let init = match config.container {
+            HlsContainer::Fmp4 => build_init(&tracks)
+                .map_err(|e| AuthReject::forbidden(format!("fmp4 init failed: {e}")))?,
+            // TS 无 init 段（playlist 版本 3、无 EXT-X-MAP）
+            HlsContainer::Ts => Vec::new(),
+        };
         let segmenter = Arc::new(Mutex::new(segmenter::Segmenter::new(&config, &tracks)));
         let (version_tx, version_rx) = watch::channel(0u64);
-        tokio::spawn(pump_stream(sub, Arc::clone(&segmenter), version_tx));
+        tokio::spawn(pump_stream(
+            sub,
+            Arc::clone(&segmenter),
+            version_tx,
+            frame_handler,
+        ));
         Ok(Arc::new(HlsStream {
             init,
             segmenter,
@@ -227,17 +322,27 @@ impl HlsSegmenter {
     }
 }
 
-/// 出流泵：订阅通道循环收包 → 切片器；通道关闭（发布者结束 / 被踢 /
-/// 断连窗口过期）→ 冲刷终段 + ENDLIST。
+/// 出流泵：订阅通道循环收包 → 加工钩子（Err = 中止推流：kick 发布者）
+/// → 切片器；通道关闭（发布者结束 / 被踢 / 断连窗口过期）→ 冲刷终段 +
+/// ENDLIST。
 async fn pump_stream(
     mut sub: Subscriber,
     segmenter: Arc<Mutex<segmenter::Segmenter>>,
     version_tx: watch::Sender<u64>,
+    frame_handler: Option<HttpLiveHandler>,
 ) {
     loop {
-        let Some(packet) = sub.recv().await else {
+        let Some(mut packet) = sub.recv().await else {
             break;
         };
+        // 每帧加工钩子（#[http_live] 函数体；Err = 给推流端报错、中止
+        // 推流——发布者会话终止，订阅者按发布者下线既有语义收尾）
+        if let Some(handler) = &frame_handler {
+            if handler(&mut packet).await.is_err() {
+                crate::media::kick_publisher(sub.path());
+                break;
+            }
+        }
         // 每包刷新轨道快照：捕捉 codec/config 变化（不连续口径）
         let tracks = sub.tracks();
         {
@@ -253,23 +358,33 @@ async fn pump_stream(
     version_tx.send_modify(|v| *v = v.wrapping_add(1));
 }
 
-/// HLS HTTP 端点处理器：`HlsEndpointHandler::new(hub, mount, config)`
+/// HLS HTTP 端点处理器：`HlsEndpointHandler::new(mount, config)`
 /// + `handle_request`，照 `use_http_flv` 模式经 `use_custom_async` 挂载。
 pub struct HlsEndpointHandler {
-    hub: MediaHub,
     mount: String,
     config: HlsConfig,
+    /// 每帧加工钩子（`#[http_live]` 接线；None = 纯透传）
+    frame_handler: Option<HttpLiveHandler>,
     /// path → 流（同 path 并发复用；流断懒清理）
     streams: Mutex<HashMap<String, Arc<HlsStream>>>,
 }
 
 impl HlsEndpointHandler {
-    /// 构造（mount 归一化同 [`normalize_mount`]）
-    pub fn new(hub: MediaHub, mount: impl Into<String>, config: HlsConfig) -> Arc<Self> {
+    /// 构造（mount 归一化同 [`normalize_mount`]；流取进程媒体总线）
+    pub fn new(mount: impl Into<String>, config: HlsConfig) -> Arc<Self> {
+        Self::with_handler(mount, config, None)
+    }
+
+    /// 构造 + 每帧加工钩子（`#[http_live]` 装配入口）
+    pub(crate) fn with_handler(
+        mount: impl Into<String>,
+        config: HlsConfig,
+        frame_handler: Option<HttpLiveHandler>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            hub,
             mount: normalize_mount(&mount.into()),
             config,
+            frame_handler,
             streams: Mutex::new(HashMap::new()),
         })
     }
@@ -295,23 +410,34 @@ impl HlsEndpointHandler {
             if !existing.is_ended() {
                 return Ok(existing);
             }
-            // ENDLIST 流：重建（新会话同 path 复播）。hub 侧流已清（发布者
+            // ENDLIST 流：重建（新会话同 path 复播）。总线侧流已清（发布者
             // 下线且无断连窗口）时重建必败——回退旧流终态列表（客户端能
             // 看到收尾 ENDLIST，而不是转瞬 403/404）
-            match HlsSegmenter::attach(&self.hub, path, params, remote_addr, self.config.clone())
-                .await
+            match HlsSegmenter::attach_with_handler(
+                path,
+                params,
+                remote_addr,
+                self.config.clone(),
+                self.frame_handler.clone(),
+            )
+            .await
             {
                 Ok(stream) => {
                     self.lock_streams().insert(path.to_string(), Arc::clone(&stream));
                     Ok(stream)
                 }
-                Err(_) if !self.hub.path_exists(path) => Ok(existing),
+                Err(_) if !crate::media::path_exists(path) => Ok(existing),
                 Err(e) => Err(e),
             }
         } else {
-            let stream =
-                HlsSegmenter::attach(&self.hub, path, params, remote_addr, self.config.clone())
-                    .await?;
+            let stream = HlsSegmenter::attach_with_handler(
+                path,
+                params,
+                remote_addr,
+                self.config.clone(),
+                self.frame_handler.clone(),
+            )
+            .await?;
             self.lock_streams().insert(path.to_string(), Arc::clone(&stream));
             Ok(stream)
         }
@@ -352,19 +478,37 @@ impl HlsEndpointHandler {
                 }
             }
             Route::Init(path) => {
+                // TS 容器无 init 段：init.mp4 请求 404 文本（与「llhls
+                // disabled」同款先例）
+                if self.config.container == HlsContainer::Ts {
+                    return Some(HttpResponse::text(
+                        "init segment not available (ts container)",
+                    )
+                    .with_status(404));
+                }
                 let stream = match self.get_or_create(&path, params, remote_addr).await {
                     Ok(stream) => stream,
                     Err(e) => return Some(auth_reject_response(e)),
                 };
                 Some(bytes_response(stream.init(), "video/mp4"))
             }
-            Route::Segment(path, number) => {
+            Route::Segment(path, number, container) => {
+                // 段扩展名与挂载容器不符 → 404（fMP4 挂载不认 .ts、反之亦然）
+                if container != self.config.container {
+                    return Some(HttpResponse::text("segment not found").with_status(404));
+                }
                 let stream = match self.get_or_create(&path, params, remote_addr).await {
                     Ok(stream) => stream,
                     Err(e) => return Some(auth_reject_response(e)),
                 };
                 match stream.segment(number) {
-                    Some(bytes) => Some(bytes_response(bytes, "video/iso.segment")),
+                    Some(bytes) => Some(bytes_response(
+                        bytes,
+                        match container {
+                            HlsContainer::Fmp4 => "video/iso.segment",
+                            HlsContainer::Ts => "video/mp2t",
+                        },
+                    )),
                     None => Some(HttpResponse::text("segment not found").with_status(404)),
                 }
             }
@@ -395,9 +539,9 @@ enum Route {
     Playlist(String),
     /// `{app}/{stream}/init.mp4`
     Init(String),
-    /// `{app}/{stream}/seg{N}.m4s`
-    Segment(String, u64),
-    /// `{app}/{stream}/part{N}.{M}.m4s`（LL-HLS）
+    /// `{app}/{stream}/seg{N}.m4s`（fMP4）/ `seg{N}.ts`（TS）
+    Segment(String, u64, HlsContainer),
+    /// `{app}/{stream}/part{N}.{M}.m4s`（LL-HLS，仅 fMP4）
     Part(String, u64, u64),
 }
 
@@ -409,22 +553,27 @@ fn parse_route(rel: &str) -> Option<Route> {
     if let Some(path) = rel.strip_suffix("/init.mp4") {
         return valid_stream_path(path).map(Route::Init);
     }
-    if let Some(path) = rel.strip_suffix(".m4s") {
-        let (stream_path, file) = path.rsplit_once('/')?;
-        valid_stream_path(stream_path)?;
-        if let Some(number) = file.strip_prefix("seg") {
-            return number
-                .parse::<u64>()
-                .ok()
-                .map(|n| Route::Segment(stream_path.to_string(), n));
+    // 段名按容器分派：fMP4 seg{N}.m4s / TS seg{N}.ts（part 仅 fMP4）
+    for (suffix, container) in [(".m4s", HlsContainer::Fmp4), (".ts", HlsContainer::Ts)] {
+        if let Some(path) = rel.strip_suffix(suffix) {
+            let (stream_path, file) = path.rsplit_once('/')?;
+            valid_stream_path(stream_path)?;
+            if let Some(number) = file.strip_prefix("seg") {
+                return number
+                    .parse::<u64>()
+                    .ok()
+                    .map(|n| Route::Segment(stream_path.to_string(), n, container));
+            }
+            if container == HlsContainer::Fmp4 {
+                if let Some(rest) = file.strip_prefix("part") {
+                    let (number, index) = rest.split_once('.')?;
+                    let number = number.parse::<u64>().ok()?;
+                    let index = index.parse::<u64>().ok()?;
+                    return Some(Route::Part(stream_path.to_string(), number, index));
+                }
+            }
+            return None;
         }
-        if let Some(rest) = file.strip_prefix("part") {
-            let (number, index) = rest.split_once('.')?;
-            let number = number.parse::<u64>().ok()?;
-            let index = index.parse::<u64>().ok()?;
-            return Some(Route::Part(stream_path.to_string(), number, index));
-        }
-        return None;
     }
     None
 }
@@ -464,6 +613,158 @@ fn bytes_response(bytes: Vec<u8>, content_type: &str) -> HttpResponse {
     res
 }
 
+/// 每帧加工钩子的 fn 指针形态（宏生成的 wrapper；归一为引用可变 +
+/// `Err = 中止推流` 内部契约，四形态矩阵在宏展开期分派；future 可借用
+/// 帧，`+ '_`）
+pub type HttpLiveFrame = for<'a> fn(
+    &'a mut MediaPacket,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
+
+/// `#[http_live]` 挂载登记（宏经 inventory 提交；`HttpServer::serve()`
+/// 装配期收集构建 [`HttpLiveEndpoint`]——写了即挂载，configure 零手挂）。
+pub struct HttpLiveFlag {
+    /// 挂载前缀（"/live" 形态，同 `#[http_get]` 路径惯例）
+    pub mount: &'static str,
+    /// HLS 段容器（标注第二参数；省略即 Fmp4）
+    pub container: HlsContainer,
+    /// HLS 旋钮（标注命名参数合成的 config；fn 惰性构造规避 const 限制）
+    pub config: fn() -> HlsConfig,
+    /// 挂载级鉴权钩子（None = 无；对该挂载三种拉流形态统一生效）
+    pub auth: Option<HttpLiveAuth>,
+    /// 每帧加工钩子（标注函数体；返回即 dispatch）
+    pub frame: HttpLiveFrame,
+}
+
+impl HttpLiveFlag {
+    /// 构造（const，宏展开期提交）
+    pub const fn new(
+        mount: &'static str,
+        container: HlsContainer,
+        config: fn() -> HlsConfig,
+        auth: Option<HttpLiveAuth>,
+        frame: HttpLiveFrame,
+    ) -> Self {
+        Self {
+            mount,
+            container,
+            config,
+            auth,
+            frame,
+        }
+    }
+}
+
+inventory::collect!(HttpLiveFlag);
+
+/// `#[http_live]` 挂载端点（三容器端点链）：挂载级 auth（先于流存在性
+/// 判定，未授权探测一律 403 不泄露流存在性）→ WS-FLV / HTTP-FLV / HLS
+/// 分流 →（HLS 臂内部）每帧加工钩子 → 容器切片器（加工一次、切片后扇
+/// 出多路接收者）。由 [`HttpLiveFlag`] 装配期构建，不进公开 API。
+pub(crate) struct HttpLiveEndpoint {
+    mount: String,
+    ws_flv: Arc<crate::media::flv::WsFlvHandler>,
+    http_flv: Arc<crate::media::flv::HttpFlvHandler>,
+    hls: Arc<HlsEndpointHandler>,
+    auth: Option<HttpLiveAuth>,
+}
+
+/// 挂载内相对路径 →（协议，流键）：挂载级 auth 构造 [`MediaRequest`] 用
+/// （WS 升级形态无后缀，由调用方单独判定）。
+fn live_route_target(rel: &str) -> Option<(MediaProtocol, String)> {
+    if let Some(key) = rel.strip_suffix(".flv") {
+        return valid_stream_path(key).map(|k| (MediaProtocol::HttpFlv, k));
+    }
+    match parse_route(rel) {
+        Some(Route::Playlist(key)) => Some((MediaProtocol::Hls, key)),
+        Some(Route::Init(key)) => Some((MediaProtocol::Hls, key)),
+        Some(Route::Segment(key, ..)) => Some((MediaProtocol::Hls, key)),
+        Some(Route::Part(key, ..)) => Some((MediaProtocol::Hls, key)),
+        None => None,
+    }
+}
+
+impl HttpLiveEndpoint {
+    /// 从登记项构建（mount 归一化；容器覆写进 config）
+    pub(crate) fn from_flag(flag: &HttpLiveFlag) -> Arc<Self> {
+        let mount = normalize_mount(flag.mount);
+        let mut config = (flag.config)();
+        config.container = flag.container;
+        let frame_fn = flag.frame;
+        let frame_handler: Option<HttpLiveHandler> = Some(Arc::new(
+            move |frame: &mut MediaPacket| Box::pin(frame_fn(frame)),
+        ));
+        Arc::new(Self {
+            ws_flv: crate::media::flv::WsFlvHandler::new(mount.as_str()),
+            http_flv: crate::media::flv::HttpFlvHandler::new(mount.as_str()),
+            hls: HlsEndpointHandler::with_handler(mount.as_str(), config, frame_handler),
+            mount,
+            auth: flag.auth,
+        })
+    }
+
+    /// 管线挂载入口：先判挂载拉流形态命中（WS 升级 / `.flv` / HLS 资源
+    /// 形态），未命中 None 回落管线；命中且带挂载 auth 时先裁决（流存
+    /// 在性之后才判定），过后走三分流。
+    pub(crate) async fn handle_request(&self, req: &mut HttpRequest) -> Option<HttpResponse> {
+        if req.method != HttpMethod::GET {
+            return None;
+        }
+        let rel = strip_mount(self.mount.as_str(), req.url_path.as_str())?;
+        let is_ws = req.is_websocket();
+        // 挂载拉流形态命中判定（auth 前置——未授权探测一律 403，不泄露
+        // 流存在性）
+        let target = live_route_target(rel);
+        if target.is_none() && !(is_ws && valid_stream_path(rel).is_some()) {
+            return None;
+        }
+        let params: HashMap<String, String> = req
+            .url_query
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.as_str().to_string()))
+            .collect();
+        if let Some(auth) = self.auth {
+            let (protocol, stream_key) = if is_ws {
+                (MediaProtocol::WsFlv, valid_stream_path(rel).unwrap_or_default())
+            } else {
+                target.expect("matched route target")
+            };
+            let mut mreq = MediaRequest::play(stream_key, protocol);
+            mreq.url_params = params.clone();
+            mreq.remote_addr = req.client_addr;
+            if let Err(e) = (auth)(mreq).await {
+                return Some(auth_reject_response(e));
+            }
+        }
+        // 依序：WS 升级（is_websocket 先判，避免 WsFlvHandler 把同挂载的
+        // 非 WS 请求吃成 400）→ FLV 后缀 → HLS 试处理；均不命中回落管线
+        if is_ws {
+            if let Some(res) = self.ws_flv.handle_request(req).await {
+                return Some(res);
+            }
+        }
+        if let Some(res) = self.http_flv.handle_request(req).await {
+            return Some(res);
+        }
+        self.hls.handle_request(req).await
+    }
+}
+
+/// `HttpServer::serve()` 装配期收集全部 `#[http_live]` 登记并构建管线项
+/// （feature `hls`；无登记时空 Vec）。
+pub(crate) fn http_live_items() -> Vec<crate::server::CustomHandler> {
+    let mut items = Vec::new();
+    for flag in inventory::iter::<HttpLiveFlag> {
+        let endpoint = HttpLiveEndpoint::from_flag(flag);
+        items.push(crate::server::CustomHandler::Async(std::sync::Arc::new(
+            move |req: &mut HttpRequest| {
+                let endpoint = std::sync::Arc::clone(&endpoint);
+                Box::pin(async move { endpoint.handle_request(req).await })
+            },
+        )));
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,13 +786,22 @@ mod tests {
             Some(Route::Init(p)) => assert_eq!(p, "app1/s1"),
             _ => panic!("init route"),
         }
-        // seg
+        // seg（fMP4 / TS 双容器段名）
         match parse_route("app1/s1/seg12.m4s") {
-            Some(Route::Segment(p, n)) => {
+            Some(Route::Segment(p, n, c)) => {
                 assert_eq!(p, "app1/s1");
                 assert_eq!(n, 12);
+                assert_eq!(c, HlsContainer::Fmp4);
             }
             _ => panic!("seg route"),
+        }
+        match parse_route("app1/s1/seg7.ts") {
+            Some(Route::Segment(p, n, c)) => {
+                assert_eq!(p, "app1/s1");
+                assert_eq!(n, 7);
+                assert_eq!(c, HlsContainer::Ts);
+            }
+            _ => panic!("ts seg route"),
         }
         // part
         match parse_route("app1/s1/part3.2.m4s") {
@@ -507,6 +817,7 @@ mod tests {
         assert!(parse_route("app1/s1").is_none());
         assert!(parse_route("app1/s1/other.m4s").is_none());
         assert!(parse_route("seg.m4s").is_none(), "无流路径的 .m4s 回落");
+        assert!(parse_route("seg.ts").is_none(), "无流路径的 .ts 回落");
         assert!(parse_route("app1/init.mp4").is_none(), "无流路径的 init 回落");
         assert!(parse_route("/seg12.m4s").is_none());
         // 坏段号回落

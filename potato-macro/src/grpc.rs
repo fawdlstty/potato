@@ -248,9 +248,10 @@ pub fn grpc(attr: TokenStream, input: TokenStream) -> TokenStream {
             ::std::sync::LazyLock::new(|| ::std::sync::Arc::new(#wrapper(::std::sync::Arc::new(#ctor))));
 
         ::potato::inventory::submit! {
-            ::potato::grpc::GrpcServiceFlag::new(
+            ::potato::grpc::GrpcServiceFlag::with_transcoding(
                 <#self_ty as #trait_path>::GRPC_PATHS,
                 &#lazy,
+                <#self_ty as #trait_path>::GRPC_TRANSCODING,
             )
         }
     }

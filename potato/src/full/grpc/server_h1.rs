@@ -22,6 +22,11 @@ pub(crate) async fn try_handle_h1(
     pipe_ctx: &crate::server::PipeContext,
     req: &mut HttpRequest,
 ) -> Option<HttpResponse> {
+    // gRPC-JSON 转码拦截（最前置）：google.api.http 模板命中即接管（任意
+    // HTTP 方法 / content-type）；未命中交还 gRPC-Web / Connect / 普通管线
+    if let Some(res) = super::transcode::try_handle_h1(pipe_ctx, req).await {
+        return Some(res);
+    }
     // Connect RPC 拦截（gRPC-Web 判定之前）：Connect 家族 content-type 且
     // 路径命中注册表才接管；application/grpc 家族不归 Connect，继续走下方
     // gRPC-Web / 回落流程
@@ -45,14 +50,26 @@ pub(crate) async fn try_handle_h1(
         super::context::Transport::GrpcWebH1,
     );
 
-    // text 模式请求体为 base64（整帧编码）：先整体解码再按帧解析；
-    // 二级 frame.payload 解码仅在 text 分帧形态下需要，这里已整体解码故传 None
+    // text 模式请求体归一为原始帧字节（整帧序列编码主形态 + 逐帧载荷编码
+    // 兼容形态，见 normalize_text_body）；归一失败 = 协议层畸形，回 INTERNAL
+    // 而非回落普通管线（路径已命中注册表，回落只会变成莫名 404）
     let decoded_body: Vec<u8>;
     let frames_body: &[u8] = if info.text {
-        decoded_body =
-            crate::full::grpc::base64_decode(std::str::from_utf8(req.body.as_slice()).ok()?)
-                .unwrap_or_default();
-        &decoded_body
+        match super::server_common::normalize_text_body(req.body.as_slice()) {
+            Some(decoded) => {
+                decoded_body = decoded;
+                &decoded_body
+            }
+            None => {
+                return Some(build_response(
+                    &info,
+                    GrpcResponse::Error(Status::internal(
+                        "malformed grpc-web-text body: not valid base64 frames",
+                    )),
+                    false,
+                ));
+            }
+        }
     } else {
         req.body.as_slice()
     };

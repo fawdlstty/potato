@@ -13,7 +13,10 @@
 //!   DISCONTINUITY-SEQUENCE；
 //! - `finish()` 冲刷开放段并置 ENDLIST。
 //!
-//! 段内样本 duration/size/flags 全部显式写 trun（见 [`super::super::fmp4`]）。
+//! 段内样本 duration/size/flags 全部显式写 trun（见 [`super::super::fmp4`]）；
+//! TS 容器（[`HlsContainer::Ts`]）段累计器为 MPEG-TS 打包器（见 [`ts`]），
+//! 切段/窗口/TD/discontinuity 规则与 fMP4 完全一致（LL-HLS 仅 fMP4，
+//! TS 下构造期强制关闭）。
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -21,7 +24,8 @@ use super::llhls::{ClosedPart, PartPlanner, WindowSnapshot};
 use super::playlist::{
     PlaylistType, RenderOpen, RenderPart, RenderSegment, PlaylistSnapshot,
 };
-use super::HlsConfig;
+use super::ts;
+use super::{HlsConfig, HlsContainer};
 use crate::media::fmp4::FragmentBuilder;
 use crate::media::packet::{MediaPacket, TrackInfo, TrackKind};
 
@@ -37,7 +41,7 @@ struct ClosedSegment {
     duration_secs: f64,
     /// 段前挂 DISCONTINUITY
     discontinuity: bool,
-    /// fMP4 段本体（moof + mdat）
+    /// 段本体（fMP4：moof + mdat；TS：PAT/PMT + PES/TS 包序列）
     bytes: Vec<u8>,
 }
 
@@ -49,21 +53,50 @@ struct OpenSegment {
     start_ts: u64,
     /// 段尾估算（末包 ts + 末包轨内 duration）
     end_estimate: u64,
-    /// 段级 fMP4 累计器
-    builder: FragmentBuilder,
-    /// LL-HLS：已闭合 part
+    /// 段级累计器（容器分派）
+    builder: SegmentSink,
+    /// LL-HLS：已闭合 part（仅 fMP4）
     parts: Vec<ClosedPart>,
-    /// LL-HLS：part 边界规划
+    /// LL-HLS：part 边界规划（仅 fMP4）
     part_planner: PartPlanner,
-    /// LL-HLS：当前 part 的 fMP4 累计器
+    /// LL-HLS：当前 part 的 fMP4 累计器（仅 fMP4）
     part_builder: FragmentBuilder,
-    /// LL-HPS：当前 part 首样本是否关键帧（None = 尚无样本）
+    /// LL-HPS：当前 part 首样本是否关键帧（None = 尚无样本；仅 fMP4）
     part_first_keyframe: Option<bool>,
+}
+
+/// 段级样本累计器（容器分派：fMP4 fragment / MPEG-TS 打包）
+enum SegmentSink {
+    Fmp4(FragmentBuilder),
+    Ts(ts::TsBuilder),
+}
+
+impl SegmentSink {
+    fn push(&mut self, packet: &MediaPacket) {
+        match self {
+            SegmentSink::Fmp4(b) => b.push_sample(
+                packet.track_id,
+                packet.timestamp_ms,
+                packet.keyframe,
+                packet.payload.clone(),
+            ),
+            SegmentSink::Ts(b) => b.push_sample(packet),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        match self {
+            SegmentSink::Fmp4(b) => b.finish(),
+            SegmentSink::Ts(b) => b.finish(),
+        }
+    }
 }
 
 /// HLS 切片器（非 Send 边界内的纯状态机；并发由 [`super::HlsStream`]
 /// 的锁承担）
 pub struct Segmenter {
+    /// 段容器（fMP4 / TS）
+    container: HlsContainer,
     /// 切段目标时长（毫秒）
     fragment_ms: u64,
     /// 滑动窗口时长（秒；0 = 不淘汰）
@@ -111,10 +144,15 @@ impl Segmenter {
             .iter()
             .find(|t| t.kind == TrackKind::Video)
             .map(|t| t.track_id);
+        // LL-HLS 仅 fMP4：Ts 组合在 #[http_live] 宏展开期已 compile_error!
+        // 拦截；运行期对手工构造的配置此处 clamp（TS 段无 part 语义）
+        let container = config.container;
+        let llhls = config.llhls && container == HlsContainer::Fmp4;
         Self {
+            container,
             fragment_ms,
             window_secs: config.window_secs,
-            llhls: config.llhls,
+            llhls,
             playlist_type: config.playlist_type,
             key_uri: config.key_uri.clone(),
             part_target_secs: config.part_target_secs,
@@ -235,12 +273,7 @@ impl Segmenter {
             );
         }
 
-        open.builder.push_sample(
-            packet.track_id,
-            packet.timestamp_ms,
-            packet.keyframe,
-            packet.payload.clone(),
-        );
+        open.builder.push(packet);
         self.last_ts
             .insert(packet.track_id, packet.timestamp_ms);
     }
@@ -258,12 +291,19 @@ impl Segmenter {
         let number = self.next_number;
         self.next_number += 1;
         let disc = std::mem::take(&mut self.pending_disc);
+        let builder = match self.container {
+            // TS 打包器从轨道基线取参数集（avcC/ASC 解出缓存进 builder）
+            HlsContainer::Ts => SegmentSink::Ts(ts::TsBuilder::new(&self.tracks_baseline)),
+            HlsContainer::Fmp4 => {
+                SegmentSink::Fmp4(FragmentBuilder::new_with_sequence(number as u32))
+            }
+        };
         self.open = Some(OpenSegment {
             number,
             discontinuity: disc,
             start_ts,
             end_estimate: start_ts,
-            builder: FragmentBuilder::new_with_sequence(number as u32),
+            builder,
             parts: Vec::new(),
             part_planner: PartPlanner::new(self.part_target_secs),
             part_builder: FragmentBuilder::new_with_sequence(number as u32),
@@ -377,6 +417,7 @@ impl Segmenter {
     /// playlist 渲染快照（无 LL-HLS 时不渲染开放段）
     pub fn playlist_snapshot(&self) -> PlaylistSnapshot {
         PlaylistSnapshot {
+            container: self.container,
             target_duration: self.td,
             media_sequence: self.evicted,
             discontinuity_sequence: self.disc_seq,

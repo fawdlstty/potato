@@ -4,7 +4,8 @@
 //! dav-server 承载）。客户端经 h1 [`Session`] 发送 DAV 动词
 //! （PROPFIND / PROPPATCH / MKCOL / COPY / MOVE / LOCK / UNLOCK 及常规
 //! GET / PUT / DELETE），Depth 头、Destination/Overwrite 头、Lock-Token
-//! 头按规范拼装。
+//! 头按规范拼装。CalDAV/CardDAV（`caldav`/`carddav` feature）追加
+//! MKCALENDAR / MKADDRESSBOOK / REPORT。
 //!
 //! 207 Multi-Status 的 XML 解析为轻量内置扫描器（不引 XML 依赖）：单遍
 //! 线性扫描按标签局部名（剥命名空间前缀）导航 response / propstat / prop
@@ -295,6 +296,54 @@ impl DavClient {
         ))];
         let res = self.send(HttpMethod::UNLOCK, &url, headers, Vec::new()).await?;
         Ok(res.http_code)
+    }
+
+    // ---------- CalDAV / CardDAV（caldav / carddav feature，RFC 4791 / 6352） ----------
+
+    /// MKCALENDAR：创建日历集合（CalDAV，RFC 4791）。成功 201；集合已存在
+    /// 405。`path` 通常位于服务端日历根（`/calendars/`）之下
+    pub async fn mkcalendar(&mut self, path: &str) -> anyhow::Result<u16> {
+        let url = self.join(path)?;
+        let res = self
+            .send(HttpMethod::MKCALENDAR, &url, Vec::new(), Vec::new())
+            .await?;
+        Ok(res.http_code)
+    }
+
+    /// MKADDRESSBOOK：创建通讯录集合（CardDAV，RFC 6352）。成功 201；
+    /// 集合已存在 405。`path` 通常位于服务端通讯录根（`/addressbooks/`）之下
+    pub async fn mkaddressbook(&mut self, path: &str) -> anyhow::Result<u16> {
+        let url = self.join(path)?;
+        let res = self
+            .send(HttpMethod::MKADDRESSBOOK, &url, Vec::new(), Vec::new())
+            .await?;
+        Ok(res.http_code)
+    }
+
+    /// REPORT：Dav 报告请求（calendar-query / calendar-multiget /
+    /// addressbook-query / addressbook-multiget 等），`body` 为请求 XML。
+    /// 成功回 207 并解析 Multi-Status（calendar-data / address-data
+    /// 属性值即 iCalendar / vCard 原文）；非 207 报错（错误信息带状态码
+    /// 与原文）
+    pub async fn report(
+        &mut self,
+        path: &str,
+        depth: DavDepth,
+        body: &str,
+    ) -> anyhow::Result<MultiStatus> {
+        let url = self.join(path)?;
+        let headers = vec![
+            Headers::Custom(("Depth".to_string(), depth.as_str().into())),
+            Headers::Content_Type("application/xml".into()),
+        ];
+        let res = self
+            .send(HttpMethod::REPORT, &url, headers, body.as_bytes().to_vec())
+            .await?;
+        let xml = response_text(&res);
+        if res.http_code != 207 {
+            anyhow::bail!("REPORT returned {} (expected 207): {}", res.http_code, xml);
+        }
+        Ok(parse_multistatus(&xml))
     }
 
     // ---------- 内部 ----------

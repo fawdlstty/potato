@@ -443,13 +443,12 @@ async fn connect_rpc_h2() {
     assert_eq!(response_content_type(&res), "application/connect+json");
     let (msgs, end) = parse_connect_stream(res.body.data().await);
     assert_eq!(msgs.len(), 2);
-    // 已知上游缺口：生成代码的 streaming finish 适配器目前对流载荷恒用
-    // proto 编码（`let _ = codec; msg.encode(..)`，与原生 gRPC/gRPC-Web 的
-    // +json streaming 行为一致）；Connect 传输层按注册表载荷透传，此处按
-    // 现状以 proto 解码断言。请求侧 JSON 解码（codec-aware）已被本请求覆盖。
-    let back = Inner::decode(msgs[1].as_slice()).expect("stream msg decode");
-    assert_eq!(back.value, Some(1));
-    assert_eq!(back.tag.as_deref(), Some("sj"));
+    // streaming finish 适配器已 codec 感知：+json 流载荷为 canonical JSON
+    //（proto 原始字段名、64 位整数字符串形态）
+    let v: potato::serde_json::Value =
+        potato::serde_json::from_slice(msgs[1].as_slice()).expect("stream msg json");
+    assert_eq!(v["value"], 1);
+    assert_eq!(v["tag"], "sj");
     let v: potato::serde_json::Value =
         potato::serde_json::from_slice(&end.expect("end frame")).expect("end json");
     assert_eq!(v, potato::serde_json::json!({}));

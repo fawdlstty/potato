@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 
 use super::auth::{unix_now_ms, AuthReject, MediaProtocol, MediaRequest};
 use super::fmp4::{self, FragmentBuilder};
-use super::hub::{MediaHub, Subscriber};
+use super::hub::Subscriber;
 use super::packet::{
     annex_b_to_length_prefixed, Codec, MediaPacket, TrackInfo, TrackKind,
 };
@@ -422,11 +422,11 @@ impl JobShared {
 pub struct Recorder;
 
 impl Recorder {
-    /// 启动录制：鉴权（hub play_auth，协议 `MediaProtocol::Vod`）→ 订阅
-    /// → 等轨道（5s）→ 校验该计划下的可用轨 → 展开路径模板建目录 → 起
-    /// 泵任务。失败（鉴权 / 无轨 / 无可用轨 / IO）→ Err，不做半成品目录。
+    /// 启动录制：鉴权（流级 play_auth，协议 `MediaProtocol::Vod`）→ 订阅
+    /// 进程媒体总线 → 等轨道（5s）→ 校验该计划下的可用轨 → 展开路径模板
+    /// 建目录 → 起泵任务。失败（鉴权 / 无轨 / 无可用轨 / IO）→ Err，不做
+    /// 半成品目录。
     pub async fn start(
-        hub: &MediaHub,
         stream_path: &str,
         source: &VodSource,
         config: RecordConfig,
@@ -435,10 +435,10 @@ impl Recorder {
             .map_err(|e| anyhow::anyhow!("bad stream path {stream_path:?}: {e}"))?;
 
         let mreq = MediaRequest::play(stream_path, MediaProtocol::Vod);
-        let mut sub = hub
+        let mut sub = super::hub::bus()
             .subscribe(&mreq)
             .await
-            .map_err(|e: AuthReject| anyhow::anyhow!("hub subscribe failed: {e}"))?;
+            .map_err(|e: AuthReject| anyhow::anyhow!("subscribe failed: {e}"))?;
         if !sub.wait_tracks(TRACKS_READY_TIMEOUT).await {
             anyhow::bail!("tracks not ready within 5s");
         }

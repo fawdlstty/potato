@@ -2,7 +2,9 @@
 //! 服务端生成不经过它）。
 //!
 //! 形态口径：
-//! - `#EXT-X-VERSION:7`（fMP4 要求）+ `EXT-X-MAP:URI="init.mp4"`；
+//! - `#EXT-X-VERSION:7`（fMP4 要求）+ `EXT-X-MAP:URI="init.mp4"`；TS
+//!   容器分支：`#EXT-X-VERSION:3`、段名 `seg{N}.ts`、无 EXT-X-MAP（无
+//!   init 段；LL-HLS 在 TS 容器下不存在，构造期已拦）；
 //! - TARGETDURATION 全历史最大向上取整、单调不减；MEDIA-SEQUENCE = 窗口
 //!   淘汰累计数；淘汰带 DISCONTINUITY 的段时把该边界折进
 //!   DISCONTINUITY-SEQUENCE；
@@ -13,6 +15,8 @@
 //! - key_uri 配置时逐段输出 `EXT-X-KEY:METHOD=AES-128`（HLS spec 里 KEY
 //!   对后续段持续生效，但 m3u8-rs 解析按每个 URI 重置 key 状态，逐段
 //!   重复是两端兼容的安全形态）。
+
+use super::HlsContainer;
 
 /// playlist 类型（`EXT-X-PLAYLIST-TYPE`）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +73,8 @@ pub struct RenderOpen {
 /// playlist 渲染快照（无锁读出的完整状态切片）
 #[derive(Clone, Debug)]
 pub struct PlaylistSnapshot {
+    /// 段容器（playlist 版本号 / 段名 / EXT-X-MAP 有无随它分派）
+    pub container: HlsContainer,
     /// TARGETDURATION（全历史最大向上取整）
     pub target_duration: u64,
     /// MEDIA-SEQUENCE（窗口淘汰累计数）
@@ -95,9 +101,12 @@ pub struct PlaylistSnapshot {
     pub open: Option<RenderOpen>,
 }
 
-/// 段 URI（相对形态）
-pub fn segment_uri(number: u64) -> String {
-    format!("seg{number}.m4s")
+/// 段 URI（相对形态；容器决定扩展名：fMP4 `seg{N}.m4s` / TS `seg{N}.ts`）
+pub fn segment_uri(number: u64, container: HlsContainer) -> String {
+    match container {
+        HlsContainer::Fmp4 => format!("seg{number}.m4s"),
+        HlsContainer::Ts => format!("seg{number}.ts"),
+    }
 }
 
 /// part URI（相对形态）
@@ -114,9 +123,18 @@ fn fmt_secs(value: f64) -> String {
 pub fn render(snap: &PlaylistSnapshot) -> String {
     let mut out = String::with_capacity(512 + snap.segments.len() * 48);
     out.push_str("#EXTM3U\n");
-    out.push_str("#EXT-X-VERSION:7\n");
+    // 版本：fMP4 = 7（EXT-X-MAP 要求）；TS = 3（MPEG-TS 段无 init/MAP）
+    out.push_str(&format!(
+        "#EXT-X-VERSION:{}\n",
+        match snap.container {
+            HlsContainer::Fmp4 => 7,
+            HlsContainer::Ts => 3,
+        }
+    ));
     out.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", snap.target_duration));
-    if snap.llhls {
+    // LL-HLS 仅 fMP4（TS 容器构造期已拦，此处防御性分派）
+    let llhls = snap.llhls && snap.container == HlsContainer::Fmp4;
+    if llhls {
         out.push_str(&format!(
             "#EXT-X-PART-INF:PART-TARGET={}\n",
             fmt_secs(snap.part_target_secs)
@@ -137,7 +155,9 @@ pub fn render(snap: &PlaylistSnapshot) -> String {
     if let Some(pt) = snap.playlist_type {
         out.push_str(&format!("#EXT-X-PLAYLIST-TYPE:{}\n", pt.as_str()));
     }
-    out.push_str("#EXT-X-MAP:URI=\"init.mp4\"\n");
+    if snap.container == HlsContainer::Fmp4 {
+        out.push_str("#EXT-X-MAP:URI=\"init.mp4\"\n");
+    }
 
     let key_line = snap
         .key_uri
@@ -152,12 +172,12 @@ pub fn render(snap: &PlaylistSnapshot) -> String {
             out.push_str("#EXT-X-DISCONTINUITY\n");
         }
         out.push_str(&format!("#EXTINF:{},\n", fmt_secs(seg.duration_secs)));
-        out.push_str(&segment_uri(seg.number));
+        out.push_str(&segment_uri(seg.number, snap.container));
         out.push('\n');
     }
 
     // 开放段：LL-HLS 才渲染（已闭合 part + PRELOAD-HINT 指向进行中 part）
-    if let Some(open) = &snap.open {
+    if let (Some(open), true) = (&snap.open, llhls) {
         if let Some(key) = &key_line {
             out.push_str(key);
         }
@@ -193,6 +213,7 @@ mod tests {
     /// 基础快照（两闭合段，无 LL-HLS）
     fn basic_snapshot() -> PlaylistSnapshot {
         PlaylistSnapshot {
+            container: HlsContainer::Fmp4,
             target_duration: 6,
             media_sequence: 0,
             discontinuity_sequence: 0,
@@ -361,7 +382,31 @@ mod tests {
 
     #[test]
     fn uri_helpers() {
-        assert_eq!(segment_uri(12), "seg12.m4s");
+        assert_eq!(segment_uri(12, HlsContainer::Fmp4), "seg12.m4s");
+        assert_eq!(segment_uri(12, HlsContainer::Ts), "seg12.ts");
         assert_eq!(part_uri(3, 2), "part3.2.m4s");
+    }
+
+    /// TS 容器快照（两闭合段）
+    fn ts_snapshot() -> PlaylistSnapshot {
+        PlaylistSnapshot {
+            container: HlsContainer::Ts,
+            ..basic_snapshot()
+        }
+    }
+
+    #[test]
+    fn ts_container_playlist_shape() {
+        let text = render(&ts_snapshot());
+        assert!(text.contains("#EXT-X-VERSION:3\n"));
+        assert!(!text.contains("EXT-X-MAP"), "ts has no init segment");
+        assert!(text.contains("#EXTINF:6.000,\nseg0.ts\n"));
+        assert!(text.contains("#EXTINF:5.500,\nseg1.ts\n"));
+        // m3u8-rs 解析合规
+        let media = parse_media(&text);
+        assert_eq!(media.version, Some(3));
+        assert_eq!(media.segments.len(), 2);
+        assert_eq!(media.segments[0].uri, "seg0.ts");
+        assert!(media.segments[0].map.is_none());
     }
 }

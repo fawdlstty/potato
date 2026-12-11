@@ -31,7 +31,7 @@ use potato::media::moq::{
     read_control_frame, write_control_frame, Catalog, CatalogTrack, ControlMessage, MoqObject,
     MoqSession, ERR_VERSION_MISMATCH, MAX_OBJECT_BYTES, PROTOCOL_VERSION,
 };
-use potato::media::{AuthReject, MediaHub, MediaRequest};
+use potato::media::{auth_hook, AuthReject, MediaProtocol, MediaRequest};
 use potato::HttpServer;
 
 static PORT_COUNTER: AtomicU16 = AtomicU16::new(24060);
@@ -47,17 +47,15 @@ const AVC_CONFIG: &[u8] = &[0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1];
 /// 从 WT CONNECT query 解析后传入 `serve_with_params` 的鉴权参数
 /// （`WebTransportSession` 不透出请求头，挂载层代解——服务端会话入口即
 /// 本测试所直连的同一函数，链路等价）。
-async fn start_moq_server(hub: MediaHub, url_params: HashMap<String, String>) -> anyhow::Result<u16> {
+async fn start_moq_server(url_params: HashMap<String, String>) -> anyhow::Result<u16> {
     let port = get_test_port();
     let mut server = HttpServer::new(format!("127.0.0.1:{port}"));
     server.configure(move |ctx| {
-        let hub = hub.clone();
         let params = url_params.clone();
         ctx.use_webtransport("/moq", move |session| {
-            let hub = hub.clone();
             let params = params.clone();
             async move {
-                let _ = MoqSession::serve_with_params(session, &hub, params).await;
+                let _ = MoqSession::serve_with_params(session, params).await;
             }
         });
     })?;
@@ -208,7 +206,7 @@ async fn connect_publisher(client: &mut MoqTestClient, path: &str) -> anyhow::Re
 /// SETUP 版本协商往返
 #[tokio::test]
 async fn moq_setup_version_negotiation_roundtrip() -> anyhow::Result<()> {
-    let port = start_moq_server(MediaHub::new(), HashMap::new()).await?;
+    let port = start_moq_server(HashMap::new()).await?;
     let mut client = MoqTestClient::connect(port).await?;
     client.setup().await?;
     client.wt.close(0, "test done");
@@ -218,7 +216,7 @@ async fn moq_setup_version_negotiation_roundtrip() -> anyhow::Result<()> {
 /// 版本不匹配：ERROR（406）后服务端关会话
 #[tokio::test]
 async fn moq_version_mismatch_yields_error() -> anyhow::Result<()> {
-    let port = start_moq_server(MediaHub::new(), HashMap::new()).await?;
+    let port = start_moq_server(HashMap::new()).await?;
     let mut client = MoqTestClient::connect(port).await?;
     // 声明一个 potato 子集之外的版本（MoQ draft 区间）
     client
@@ -244,7 +242,7 @@ async fn moq_version_mismatch_yields_error() -> anyhow::Result<()> {
 /// 信令链：ANNOUNCE → SUBSCRIBE → SUBSCRIBE_OK；未存在流 → SUBSCRIBE_ERROR
 #[tokio::test]
 async fn moq_announce_subscribe_signal_chain() -> anyhow::Result<()> {
-    let port = start_moq_server(MediaHub::new(), HashMap::new()).await?;
+    let port = start_moq_server(HashMap::new()).await?;
 
     // 发布侧：SETUP + ANNOUNCE（ hub publish + 轨道注册）
     let mut publisher = MoqTestClient::connect(port).await?;
@@ -320,7 +318,7 @@ async fn moq_announce_subscribe_signal_chain() -> anyhow::Result<()> {
 /// （GOP cache 回放 + 直播续帧，对象经 uni stream 双向下发）
 #[tokio::test]
 async fn moq_media_objects_end_to_end_via_hub() -> anyhow::Result<()> {
-    let port = start_moq_server(MediaHub::new(), HashMap::new()).await?;
+    let port = start_moq_server(HashMap::new()).await?;
 
     // 发布侧 ANNOUNCE（track id 重分配为 1）
     let mut publisher = MoqTestClient::connect(port).await?;
@@ -394,19 +392,27 @@ async fn moq_media_objects_end_to_end_via_hub() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// publish_auth 拒绝 → ANNOUNCE_ERROR（403 透传 hub 鉴权语义）
+/// publish_auth 拒绝 → ANNOUNCE_ERROR（403 透传 hub 鉴权语义）：
+/// publish_auth 随发布请求标注、存续到总线 entry；先编程式推流登记钩子
+/// 并保持发布者在位（引导请求带 token=good 放行，否则钩子会拒绝建
+/// entry 的那次推送本身），MoQ ANNOUNCE 同 path 时本次请求未标注 →
+/// hub 沿用存量钩子裁决（url_params 取会话级参数）
 #[tokio::test]
 async fn moq_publish_auth_reject_yields_announce_error() -> anyhow::Result<()> {
-    let hub = MediaHub::new().publish_auth(|req: MediaRequest| async move {
+    let mut pre = MediaRequest::publish("live/auth", MediaProtocol::Rtmp);
+    pre.url_params.insert("token".to_string(), "good".to_string());
+    pre.publish_auth = Some(auth_hook(|req: MediaRequest| async move {
         if req.url_params.get("token").map(String::as_str) == Some("good") {
             Ok(())
         } else {
             Err(AuthReject::forbidden("bad publish token"))
         }
-    });
+    }));
+    let _pre_pub = potato::push(&pre).await.expect("pre publish ok");
+
     let mut params = HashMap::new();
     params.insert("token".to_string(), "bad".to_string());
-    let port = start_moq_server(hub, params).await?;
+    let port = start_moq_server(params).await?;
 
     let mut publisher = MoqTestClient::connect(port).await?;
     publisher.setup().await?;
@@ -427,15 +433,23 @@ async fn moq_publish_auth_reject_yields_announce_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// play_auth 拒绝 → SUBSCRIBE_ERROR（410 过期语义透传）
+/// play_auth 拒绝 → SUBSCRIBE_ERROR（410 过期语义透传）：play_auth 随
+/// 发布请求存续到总线 entry；先带断连窗口登记钩子再让出发布位（窗口内
+/// entry 连同存量钩子保留），MoQ 发布者窗口内重推（沿用存量 play_auth），
+/// 订阅侧被 410 拒绝
 #[tokio::test]
 async fn moq_play_auth_expired_yields_subscribe_error() -> anyhow::Result<()> {
-    let hub = MediaHub::new().play_auth(|_req: MediaRequest| async move {
+    let mut pre = MediaRequest::publish("live/playauth", MediaProtocol::Rtmp);
+    pre.play_auth = Some(auth_hook(|_req: MediaRequest| async move {
         Err(AuthReject::expired("play token expired"))
-    });
-    let port = start_moq_server(hub, HashMap::new()).await?;
+    }));
+    pre.continue_push_ms = Some(60_000);
+    // 让出发布位：entry（含 play_auth）在断连窗口内存续，等 MoQ 重推
+    drop(potato::push(&pre).await.expect("pre publish ok"));
 
-    // 发布侧无 publish 钩子：ANNOUNCE 正常建立
+    let port = start_moq_server(HashMap::new()).await?;
+
+    // 发布侧无 publish 钩子：窗口内重推 ANNOUNCE 正常建立
     let mut publisher = MoqTestClient::connect(port).await?;
     connect_publisher(&mut publisher, "live/playauth").await?;
 

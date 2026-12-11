@@ -40,7 +40,7 @@ use super::chunk::{
 };
 use super::handshake::{HandshakeError, HandshakeEvent, ServerHandshake};
 use crate::media::flv::{FlvTag, flv_tag_to_packet, packet_to_flv_tag, subscriber_tags};
-use crate::media::{Codec, MediaHub, MediaPacket, MediaRequest, TrackInfo};
+use crate::media::{Codec, MediaPacket, MediaRequest, TrackInfo};
 
 /// 我方出向 chunk size（握手完成后向对端宣告）
 pub const SESSION_CHUNK_SIZE: u32 = 4096;
@@ -208,15 +208,13 @@ pub struct RtmpSession {
     /// 对端宣告的窗口大小（仅记录；发送侧流控 TODO）
     peer_ack_window: Option<u32>,
     remote_addr: Option<SocketAddr>,
-    hub: MediaHub,
 }
 
 impl RtmpSession {
     /// 构造会话（默认限制：chunk 4096 / 消息 16MB）
-    pub fn new(remote_addr: Option<SocketAddr>, hub: MediaHub) -> Self {
+    pub fn new(remote_addr: Option<SocketAddr>) -> Self {
         Self::with_limits(
             remote_addr,
-            hub,
             DEFAULT_MAX_CHUNK_SIZE,
             DEFAULT_MAX_MESSAGE_SIZE,
         )
@@ -226,7 +224,6 @@ impl RtmpSession {
     /// 上限，max_message_size = 单条消息长度上限）
     pub fn with_limits(
         remote_addr: Option<SocketAddr>,
-        hub: MediaHub,
         max_chunk_size: u32,
         max_message_size: usize,
     ) -> Self {
@@ -244,18 +241,12 @@ impl RtmpSession {
             sent_seq_headers: HashSet::new(),
             peer_ack_window: None,
             remote_addr,
-            hub,
         }
     }
 
-    /// 对端地址（透传给 hub 鉴权上下文）
+    /// 对端地址（透传给总线鉴权上下文）
     pub fn remote_addr(&self) -> Option<SocketAddr> {
         self.remote_addr
-    }
-
-    /// 会话持有的 hub 引用（调用方 async 裁决用）
-    pub fn hub(&self) -> &MediaHub {
-        &self.hub
     }
 
     /// 会话是否已关闭（close 后 handle_bytes 恒 Err）
@@ -916,7 +907,7 @@ mod tests {
     impl Harness {
         /// 构造已完成握手（S0S1S2 已断言、参数宣告已验证）的裝置
         fn new() -> Self {
-            let mut session = RtmpSession::new(None, MediaHub::new());
+            let mut session = RtmpSession::new(None);
             let c1 = [0u8; 1536];
             let mut hs_bytes = vec![3u8];
             hs_bytes.extend_from_slice(&c1);
@@ -1397,7 +1388,7 @@ mod tests {
 
     #[test]
     fn handshake_version_error_propagates() {
-        let mut session = RtmpSession::new(None, MediaHub::new());
+        let mut session = RtmpSession::new(None);
         let err = session.handle_bytes(&[9]).expect_err("bad version");
         assert!(matches!(err, SessionError::Handshake(_)));
     }

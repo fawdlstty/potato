@@ -60,7 +60,7 @@ pub enum MediaAction {
 }
 
 /// 鉴权请求上下文（发布/观看共用）
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MediaRequest {
     /// 发布或观看
     pub action: MediaAction,
@@ -76,8 +76,42 @@ pub struct MediaRequest {
     pub remote_addr: Option<std::net::SocketAddr>,
     /// 协议标识
     pub protocol: MediaProtocol,
-    /// GOP cache 开关（None = hub 默认；仅 publish 有意义）
+    /// GOP cache 开关（None = 总线内部默认开；仅 publish 有意义）
     pub gop_cache: Option<bool>,
+    /// 断连续推窗口毫秒（None = 内部默认 0 = 下线即清；仅 publish 有意义）
+    pub continue_push_ms: Option<u64>,
+    /// on_publish webhook URL（http://；None = 无外呼；仅 publish 有意义）
+    pub on_publish_webhook: Option<String>,
+    /// 推流鉴权钩子（None = 无；仅 publish 有意义，随流存续）
+    pub publish_auth: Option<AuthHook>,
+    /// 拉流鉴权钩子（None = 无；仅 publish 有意义，随流存续）
+    pub play_auth: Option<AuthHook>,
+}
+
+impl fmt::Debug for MediaRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 钩子为不可 Debug 的 Arc<dyn Fn>，只打印存在性
+        f.debug_struct("MediaRequest")
+            .field("action", &self.action)
+            .field("path", &self.path)
+            .field("app", &self.app)
+            .field("stream", &self.stream)
+            .field("url_params", &self.url_params)
+            .field("remote_addr", &self.remote_addr)
+            .field("protocol", &self.protocol)
+            .field("gop_cache", &self.gop_cache)
+            .field("continue_push_ms", &self.continue_push_ms)
+            .field("on_publish_webhook", &self.on_publish_webhook)
+            .field(
+                "publish_auth",
+                &self.publish_auth.as_ref().map(|_| "AuthHook(..)"),
+            )
+            .field(
+                "play_auth",
+                &self.play_auth.as_ref().map(|_| "AuthHook(..)"),
+            )
+            .finish()
+    }
 }
 
 impl MediaRequest {
@@ -110,6 +144,10 @@ impl MediaRequest {
             remote_addr: None,
             protocol,
             gop_cache: None,
+            continue_push_ms: None,
+            on_publish_webhook: None,
+            publish_auth: None,
+            play_auth: None,
         }
     }
 
@@ -196,6 +234,16 @@ pub type AuthHook = std::sync::Arc<
         + Sync
         + 'static,
 >;
+
+/// 把「`Fn(MediaRequest) -> Future<Output = Result<(), AuthReject>>`」形态
+/// 的闭包装配成 [`AuthHook`]（push!/MediaRequest 钩子参数的标准入口）。
+pub fn auth_hook<F, Fut>(f: F) -> AuthHook
+where
+    F: Fn(MediaRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), AuthReject>> + Send + 'static,
+{
+    std::sync::Arc::new(move |req| Box::pin(f(req)))
+}
 
 /// 当前 unix 毫秒
 pub(crate) fn unix_now_ms() -> u64 {

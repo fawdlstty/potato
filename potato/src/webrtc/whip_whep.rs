@@ -311,19 +311,19 @@ impl WhipWhepHandler {
     /// hub 形态端点：媒体总线（StreamHub）直连，不经房间。
     ///
     /// - WHIP（`publish = true`）：`POST {mount}/{app}/{stream}` →
-    ///   `hub.publish` 鉴权 + 会话绑定的 Publisher（解包 RTP 注入 hub）；
+    ///   `push` 鉴权 + 会话绑定的 Publisher（解包 RTP 注入总线）；
     /// - WHEP（`publish = false`）：`POST {mount}/{app}/{stream}` →
-    ///   `hub.subscribe` 鉴权 + 订阅泵（hub 包打包 RTP 下发）。
+    ///   `subscribe` 鉴权 + 订阅泵（总线包打包 RTP 下发）。
     ///
-    /// 需 `media` feature。
+    /// 流取进程媒体总线单例。需 `media` feature。
     #[cfg(feature = "media")]
-    pub fn with_hub(mount: impl Into<String>, publish: bool, hub: MediaHub) -> Arc<Self> {
+    pub fn with_hub(mount: impl Into<String>, publish: bool) -> Arc<Self> {
         Arc::new(Self {
             publish,
             mount_path: normalize_mount(&mount.into()),
             sessions: Mutex::new(HashMap::new()),
             room: None,
-            hub: Some(hub),
+            hub: Some(crate::media::hub::bus()),
             publisher_tracks: Arc::new(Mutex::new(Vec::new())),
         })
     }
@@ -665,7 +665,7 @@ impl WhipWhepHandler {
         };
         let mreq = self.build_media_request(hub_path, req);
         // 鉴权钩子/webhook 在 hub.publish 内完成；拒绝按 status 回 403/410
-        let publisher = match hub.publish(&mreq).await {
+        let publisher = match hub.push(&mreq).await {
             Ok(p) => Arc::new(p),
             Err(reject) => return Self::auth_reject_response(reject),
         };

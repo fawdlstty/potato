@@ -53,6 +53,10 @@ pub fn gen_service(g: &Gen, s: &ServiceGen) -> String {
     }
     out.push('\n');
 
+    // google.api.http 转码规则（无注解服务为空表；宏恒引用本常量）
+    out.push_str(&crate::transcoding::gen_transcoding_const(g, s));
+    out.push('\n');
+
     for r in &s.rpcs {
         out.push_str(&gen_trait_method(g, scope, s, r));
         out.push('\n');
@@ -373,17 +377,21 @@ fn stream_item_map(g: &Gen, scope: &[String], r: &RpcGen) -> String {
 }
 
 /// 流式 item 编码闭包体（服务端 finish：T -> bytes）。
-fn stream_item_encode(r: &RpcGen) -> String {
+fn stream_item_encode(r: &RpcGen, item_ty: &str) -> String {
     match &r.output {
-        RespKind::None => "|_msg| ::std::result::Result::Ok(::std::vec::Vec::new())".to_string(),
+        RespKind::None => {
+            format!("|_msg: {item_ty}| ::std::result::Result::Ok(::std::vec::Vec::new())")
+        }
         RespKind::Bare(FKind::Wk(w)) => {
             let ty = wk_rust_ty(*w);
             format!(
-                "|msg| {{\n                    let mut buf = ::std::vec::Vec::with_capacity(<{ty} as ::potato::grpc::WellKnownMessage>::msg_encoded_len(&msg));\n                    <{ty} as ::potato::grpc::WellKnownMessage>::msg_encode(&msg, &mut buf);\n                    ::std::result::Result::Ok(buf)\n                }}"
+                "|msg: {ty}| {{\n                    let mut buf = ::std::vec::Vec::with_capacity(<{ty} as ::potato::grpc::WellKnownMessage>::msg_encoded_len(&msg));\n                    <{ty} as ::potato::grpc::WellKnownMessage>::msg_encode(&msg, &mut buf);\n                ::std::result::Result::Ok(buf)\n            }}"
             )
         }
         _ => {
-            "|msg| {{\n                    let mut buf = ::std::vec::Vec::with_capacity(msg.encoded_len());\n                    msg.encode(&mut buf);\n                    ::std::result::Result::Ok(buf)\n                }}".to_string()
+            format!(
+                "|msg: {item_ty}| {{\n                    let mut buf = ::std::vec::Vec::with_capacity(msg.encoded_len());\n                    msg.encode(&mut buf);\n                ::std::result::Result::Ok(buf)\n            }}"
+            )
         }
     }
 }
@@ -398,10 +406,38 @@ fn gen_finish_adapter(g: &Gen, scope: &[String], r: &RpcGen) -> String {
     ));
 
     if r.server_stream {
-        let enc = stream_item_encode(r);
-        s.push_str("        let _ = codec;\n");
+        // 编码闭包按 codec 分流：proto = msg_encode；json = canonical JSON
+        // （转码 REST 与 gRPC +json server-streaming 共用本路径）。
+        // 闭包字面量位于 match 臂内、不经 map_decode 签名直接约束，
+        // 参数必须显式标注条目类型（否则 E0282）
+        let item_ty = resp_ty(g, scope, &r.output);
+        let json_enc = match &r.output {
+            RespKind::None => format!(
+                "|_msg: {item_ty}| ::std::result::Result::Ok(::std::vec::Vec::from(&b\"{{}}\"[..]))"
+            ),
+            RespKind::Bare(FKind::Wk(w)) => {
+                let ty = wk_rust_ty(*w);
+                format!(
+                    "|msg: {ty}| ::std::result::Result::Ok(::potato::serde_json::to_vec(&<{ty} as ::potato::grpc::WellKnownMessage>::msg_to_json(&msg)).unwrap_or_default())"
+                )
+            }
+            RespKind::Opt(FKind::Wk(WkKind::Wrapper(p))) => {
+                let ty = format!("::std::option::Option<{}>", prim_rust(*p));
+                format!(
+                    "|msg: {ty}| ::std::result::Result::Ok(::potato::serde_json::to_vec(&<{ty} as ::potato::grpc::WellKnownMessage>::msg_to_json(&msg)).unwrap_or_default())"
+                )
+            }
+            _ => {
+                format!(
+                    "|msg: {item_ty}| ::std::result::Result::Ok(::potato::serde_json::to_vec(&msg.to_json()).unwrap_or_default())"
+                )
+            }
+        };
         s.push_str(&format!(
-            "        match res {{\n            ::std::result::Result::Ok(stream) => {{\n                ::potato::grpc::GrpcResponse::Stream(::potato::grpc::map_decode(stream, {enc}))\n            }}\n            ::std::result::Result::Err(st) => ::potato::grpc::GrpcResponse::Error(st),\n        }}\n    }}\n",
+            "        match res {{\n            ::std::result::Result::Ok(stream) => {{\n                let codec = codec;\n                ::potato::grpc::GrpcResponse::Stream(::potato::grpc::map_decode(stream, move |msg: {item_ty}| match codec {{\n                    ::potato::grpc::MessageCodec::Proto => ({proto_enc})(msg),\n                    ::potato::grpc::MessageCodec::Json => ({json_enc})(msg),\n                }}))\n            }}\n            ::std::result::Result::Err(st) => ::potato::grpc::GrpcResponse::Error(st),\n        }}\n    }}\n",
+            item_ty = item_ty,
+            proto_enc = stream_item_encode(r, &item_ty),
+            json_enc = json_enc,
         ));
         return s;
     }

@@ -1,13 +1,19 @@
 //! 流媒体总线（StreamHub）：path（"app/stream"）为键的流表，发布/观看
 //! 与协议解耦。
 //!
+//! 总线形态（进程单例）：[`MediaHub`] 不进公开 API，同进程经 [`bus()`]
+//! 取用同一实例（MediaMTX 一进程一总线模型）——同进程 RtmpServer /
+//! RtspServer / #[http_live] 等挂载与 push!/push 自动同总线互通。推流参数
+//! （鉴权钩子 / webhook / 断连窗口 / GOP cache 覆盖）不设总线级设置面，
+//! 全部随发布请求（[`MediaRequest`]）逐流标注。
+//!
 //! 红线：不起后台线程/任务——断连窗口与 webhook kick_at 到期都在「任何
 //! hub 操作触达 entry」时惰性清理；send 热路径一次锁定完成统计 + GOP +
 //! 逐订阅者分发；订阅者通道满即断开，不阻塞发布者。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -19,7 +25,7 @@ use super::track::TrackTable;
 
 /// 订阅者通道容量（慢消费者灌满即断开）
 const SUBSCRIBER_CHANNEL_CAPACITY: usize = 4096;
-/// 默认 GOP cache 开启
+/// 默认 GOP cache 开启（单流可经 `MediaRequest::gop_cache` 覆盖）
 const DEFAULT_GOP_ENABLED: bool = true;
 /// 默认 GOP cache 帧数上限
 const DEFAULT_GOP_MAX_FRAMES: usize = 2500;
@@ -27,6 +33,14 @@ const DEFAULT_GOP_MAX_FRAMES: usize = 2500;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
 /// webhook 响应体上限
 const WEBHOOK_MAX_RESPONSE: usize = 64 * 1024;
+
+/// 进程媒体总线单例（OnceLock；同进程全部媒体协议共用）
+static BUS: OnceLock<MediaHub> = OnceLock::new();
+
+/// 取进程媒体总线（首触达即惰性构造，之后全进程同一实例）
+pub(crate) fn bus() -> MediaHub {
+    BUS.get_or_init(MediaHub::new).clone()
+}
 
 /// 流内可变状态（由 [`StreamEntry`] 的 Mutex 保护）
 struct EntryState {
@@ -52,8 +66,14 @@ struct EntryState {
     offline_at: Option<Instant>,
     /// webhook 下发的 kick_at（unix 毫秒），到期自动断发布者
     kick_at_ms: Option<u64>,
-    /// 断连窗口时长（建 entry 时从 hub 配置拷贝，Drop 同步路径可读）
+    /// 断连窗口时长（建 entry 时随发布请求标注，Drop 同步路径可读）
     continue_push_ms: u64,
+    /// 推流鉴权钩子（随发布请求标注，随流存续；窗口内重推缺省时沿用）
+    publish_hook: Option<AuthHook>,
+    /// 拉流鉴权钩子（随发布请求标注，随流存续）
+    play_hook: Option<AuthHook>,
+    /// on_publish webhook URL（随发布请求标注，随流存续）
+    webhook_url: Option<String>,
 }
 
 /// 流条目：一个 path 一条
@@ -74,29 +94,21 @@ struct SubscriberHandle {
     tx: mpsc::Sender<MediaPacket>,
 }
 
-/// hub 内部共享态
+/// hub 内部共享态（无进程级设置面：推流参数全部随 [`MediaRequest`]
+/// 逐流标注）
 struct HubInner {
     /// path -> 流条目
     streams: Mutex<HashMap<String, Arc<StreamEntry>>>,
-    /// 默认 GOP cache 策略
-    gop_enabled: bool,
-    gop_max_frames: usize,
-    /// 断连续推窗口（毫秒，0 = 发布者下线立即清理）
-    continue_push_ms: u64,
-    /// 推流鉴权钩子
-    publish_hook: Option<AuthHook>,
-    /// 拉流鉴权钩子
-    play_hook: Option<AuthHook>,
-    /// on_publish webhook URL（http://，未配置则跳过）
-    webhook_url: Option<String>,
     /// 订阅者 id 分配器
     next_subscriber_id: AtomicU64,
 }
 
 /// 流媒体总线：path("app/stream") -> StreamEntry{发布者, 轨道表, GOP
 /// cache, 订阅者集}。结构体本身 Clone（内含 Arc，全部 clone 共享同一
-/// 流表）；`with_*` builder 方法仅在首次 clone 前生效（构造期独占引用）。
-pub struct MediaHub {
+/// 流表）。不进公开 API：外部统一经进程单例（[`bus()`]，同 crate 内）
+/// 或 crate 根的 [`push`](crate::push) / [`media::subscribe`](super)
+/// 等自由函数使用。
+pub(crate) struct MediaHub {
     inner: Arc<HubInner>,
 }
 
@@ -115,73 +127,15 @@ impl Default for MediaHub {
 }
 
 impl MediaHub {
-    /// 构造（默认 GOP cache 开启、上限 2500 帧、断连窗口 0、无鉴权钩子）
+    /// 构造（默认 GOP cache 开启、上限 2500 帧、断连窗口 0、无鉴权钩子；
+    /// 推流参数全部随发布请求标注，无 builder 设置面）
     pub fn new() -> Self {
         Self {
             inner: Arc::new(HubInner {
                 streams: Mutex::new(HashMap::new()),
-                gop_enabled: DEFAULT_GOP_ENABLED,
-                gop_max_frames: DEFAULT_GOP_MAX_FRAMES,
-                continue_push_ms: 0,
-                publish_hook: None,
-                play_hook: None,
-                webhook_url: None,
                 next_subscriber_id: AtomicU64::new(1),
             }),
         }
-    }
-
-    /// 设置默认 GOP cache 策略（单条流可用 `MediaRequest::gop_cache` 覆盖）
-    pub fn with_gop_cache(mut self, enabled: bool, max_frames: usize) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.gop_enabled = enabled;
-            inner.gop_max_frames = max_frames.max(1);
-        }
-        self
-    }
-
-    /// 断连续推窗口：发布者断开后 entry 保留该时长，窗口内同 path 重推
-    /// 保留轨道表与订阅者（默认 0 = 立即清理）
-    pub fn continue_push_ms(mut self, ms: u64) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.continue_push_ms = ms;
-        }
-        self
-    }
-
-    /// 注册推流鉴权钩子
-    pub fn publish_auth<F, Fut>(mut self, f: F) -> Self
-    where
-        F: Fn(MediaRequest) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<(), AuthReject>> + Send + 'static,
-    {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.publish_hook = Some(Arc::new(move |req| Box::pin(f(req))));
-        }
-        self
-    }
-
-    /// 注册拉流鉴权钩子（形态同 [`MediaHub::publish_auth`]）
-    pub fn play_auth<F, Fut>(mut self, f: F) -> Self
-    where
-        F: Fn(MediaRequest) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<(), AuthReject>> + Send + 'static,
-    {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.play_hook = Some(Arc::new(move |req| Box::pin(f(req))));
-        }
-        self
-    }
-
-    /// on_publish 外呼 webhook（SRS 语义）：publish() 时 POST JSON，
-    /// 2xx 且响应 JSON code==0 才放行；响应可带 "kick_at"（unix 毫秒）
-    /// 到期自动断发布者。仅支持 http:// URL。同一 URL 只配置一次；
-    /// 未配置则跳过。失败视为拒绝。
-    pub fn on_publish_webhook(mut self, url: impl Into<String>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.webhook_url = Some(url.into());
-        }
-        self
     }
 
     /// 锁毒化时取回内部数据继续工作
@@ -193,11 +147,11 @@ impl MediaHub {
     }
 
     /// 惰性清理：到期断连窗口的空 entry 移除、kick_at 到期的流整流下线。
-    /// 所有 hub 操作（publish/subscribe/streams/kick/path_exists）触达前调用。
+    /// 所有 hub 操作（push/subscribe/streams/kick/path_exists）触达前调用。
+    /// 断连窗口为逐流参数（随发布请求标注），各自结算。
     fn sweep(&self) {
         let now = Instant::now();
         let now_ms = unix_now_ms();
-        let window = self.inner.continue_push_ms;
         self.lock_streams().retain(|_, entry| {
             let mut st = entry.lock();
             // webhook kick_at 到期：断发布者 = 流下线（订阅者通道全关）
@@ -216,31 +170,45 @@ impl MediaHub {
                 // 无发布者也无窗口起点：空壳（如窗口 0 时 Drop 登记前的残留），删
                 return false;
             };
+            let window = st.continue_push_ms;
             !(window == 0 || now.duration_since(offline_at) >= Duration::from_millis(window))
         });
     }
 
-    /// 发布：过 publish_auth 钩子（先）→ 过 webhook（后）→ 建/复用 entry。
+    /// 发布：过推流鉴权钩子（先）→ 过 on_publish webhook（后）→ 建/复用
+    /// entry。鉴权钩子与 webhook 取本次请求标注（缺省沿用 entry 既有流级
+    /// 设置——断连窗口内重推可不重复携带），命中后随本次请求更新 entry。
     ///
     /// 断连续推窗口内重推：保留轨道表与全部订阅者（发布者需重新
     /// add_track，同 codec 替换 config），GOP 缓存清空（旧发布者的回放段
     /// 不再衔接）。同 path 已有活跃发布者 → Err(403 "path already
     /// publishing")。
-    pub async fn publish(&self, req: &MediaRequest) -> Result<Publisher, AuthReject> {
+    pub async fn push(&self, req: &MediaRequest) -> Result<Publisher, AuthReject> {
         self.sweep();
-        // 鉴权钩子在前
-        if let Some(hook) = &self.inner.publish_hook {
+        // 鉴权钩子在前（本次请求标注优先，缺省沿用 entry 既有流级设置；
+        // await 期间不持锁，只借 Arc 克隆）
+        let publish_hook = {
+            let existing = self.lock_streams().get(&req.path).cloned();
+            let stored = existing.as_ref().map(|e| e.lock().publish_hook.clone());
+            req.publish_auth.clone().or(stored.flatten())
+        };
+        if let Some(hook) = publish_hook {
             hook(req.clone()).await?;
         }
-        // webhook 在后（未配置跳过）
-        let kick_at_ms = match &self.inner.webhook_url {
+        // webhook 在后（None = 未标注且既有流级也无，跳过）
+        let webhook_url = {
+            let existing = self.lock_streams().get(&req.path).cloned();
+            let stored = existing.as_ref().map(|e| e.lock().webhook_url.clone());
+            req.on_publish_webhook.clone().or(stored.flatten())
+        };
+        let kick_at_ms = match &webhook_url {
             Some(url) => call_on_publish_webhook(url, req).await?,
             None => None,
         };
 
-        let gop_enabled = req.gop_cache.unwrap_or(self.inner.gop_enabled);
-        let gop_max_frames = self.inner.gop_max_frames;
-        let continue_push_ms = self.inner.continue_push_ms;
+        let gop_enabled = req.gop_cache.unwrap_or(DEFAULT_GOP_ENABLED);
+        let gop_max_frames = DEFAULT_GOP_MAX_FRAMES;
+        let continue_push_ms = req.continue_push_ms.unwrap_or(0);
 
         let entry = {
             let mut streams = self.lock_streams();
@@ -249,12 +217,25 @@ impl MediaHub {
                 if st.publisher_alive {
                     return Err(AuthReject::forbidden("path already publishing"));
                 }
-                // 断连窗口内重推：保留轨道表与订阅者，清旧 GOP，重挂发布者
+                // 断连窗口内重推：保留轨道表与订阅者，清旧 GOP，重挂发布者；
+                // 本次请求有标注的流级参数（窗口/钩子/webhook）随推更新
                 st.publisher_alive = true;
                 st.protocol = Some(req.protocol);
                 st.offline_at = None;
                 st.kick_at_ms = kick_at_ms;
                 st.gop = GopCache::new(gop_enabled, gop_max_frames);
+                if let Some(ms) = req.continue_push_ms {
+                    st.continue_push_ms = ms;
+                }
+                if req.publish_auth.is_some() {
+                    st.publish_hook = req.publish_auth.clone();
+                }
+                if req.play_auth.is_some() {
+                    st.play_hook = req.play_auth.clone();
+                }
+                if req.on_publish_webhook.is_some() {
+                    st.webhook_url = req.on_publish_webhook.clone();
+                }
                 existing.clone()
             } else {
                 let entry = Arc::new(StreamEntry {
@@ -272,6 +253,9 @@ impl MediaHub {
                         offline_at: None,
                         kick_at_ms,
                         continue_push_ms,
+                        publish_hook: req.publish_auth.clone(),
+                        play_hook: req.play_auth.clone(),
+                        webhook_url: req.on_publish_webhook.clone(),
                     }),
                 });
                 streams.insert(req.path.clone(), entry.clone());
@@ -281,13 +265,23 @@ impl MediaHub {
         Ok(Publisher { entry })
     }
 
-    /// 订阅：过 play_auth 钩子 → 无活跃发布者且不在断连窗口 → Err(403
-    /// "stream not found")；GOP cache 开启则先把缓存整段灌进订阅者通道
-    /// （新订阅者从关键帧起，锁内完成灌 cache 与登记两步防乱序）；cache
-    /// 关闭则订阅者丢弃视频包直到首个关键帧（音频放行）。
+    /// 订阅：过流级 play_auth 钩子 → 无活跃发布者且不在断连窗口 →
+    /// Err(403 "stream not found")；GOP cache 开启则先把缓存整段灌进
+    /// 订阅者通道（新订阅者从关键帧起，锁内完成灌 cache 与登记两步防
+    /// 乱序）；cache 关闭则订阅者丢弃视频包直到首个关键帧（音频放行）。
     pub async fn subscribe(&self, req: &MediaRequest) -> Result<Subscriber, AuthReject> {
         self.sweep();
-        if let Some(hook) = &self.inner.play_hook {
+        // 流级钩子（push 参数标注，随流存续）；await 期间不持锁
+        let play_hook = {
+            let entry = self
+                .lock_streams()
+                .get(&req.path)
+                .cloned()
+                .ok_or_else(|| AuthReject::forbidden("stream not found"))?;
+            let hook = entry.lock().play_hook.clone();
+            hook
+        };
+        if let Some(hook) = play_hook {
             hook(req.clone()).await?;
         }
 
@@ -669,4 +663,33 @@ async fn call_on_publish_webhook(
         return Err(AuthReject::forbidden("on_publish webhook rejected"));
     }
     Ok(value.get("kick_at").and_then(serde_json::Value::as_u64))
+}
+
+// ===================== media 级自由函数（进程总线单例） =====================
+// MediaHub 类型已转 pub(crate)：编程式推/拉/管理统一走这组入口与
+// `potato::push`，不直接持有 hub 实例（进程内全协议自动同总线）。
+
+/// 订阅进程总线上的流（等价 hub.subscribe，供不持有总线句柄的场景用）。
+pub async fn subscribe(req: &MediaRequest) -> Result<Subscriber, AuthReject> {
+    bus().subscribe(req).await
+}
+
+/// 断流管理：踢掉指定流的发布者（返回是否在位）。
+pub fn kick_publisher(path: &str) -> bool {
+    bus().kick_publisher(path)
+}
+
+/// 断流管理：踢掉指定流的全部观看者（返回踢掉人数）。
+pub fn kick_viewers(path: &str) -> usize {
+    bus().kick_viewers(path)
+}
+
+/// 流信息快照（惰性清理随取触发）。
+pub async fn streams() -> Vec<StreamInfo> {
+    bus().streams().await
+}
+
+/// 指定流是否在总线上（活跃发布者或断连窗口内）。
+pub fn path_exists(path: &str) -> bool {
+    bus().path_exists(path)
 }

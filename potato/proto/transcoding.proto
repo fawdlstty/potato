@@ -1,0 +1,140 @@
+// gRPC-JSON Transcoding 集成测试专用 proto（google.api.http 注解全形态覆盖）。
+syntax = "proto3";
+
+package potato.test.transcoding;
+
+import "google/protobuf/empty.proto";
+
+message GetUserRequest {
+  int64 user_id = 1;
+  bool verbose = 2;
+  string view = 3;
+}
+
+message Book {
+  string name = 1;
+  string isbn = 2;
+}
+
+message Author {
+  string name = 1;
+  int32 age = 2;
+  Book book = 3;
+}
+
+message ListUsersRequest {
+  int32 page_size = 1;
+  string page_token = 2;
+  repeated string tags = 3;
+}
+
+message UserPage {
+  repeated string names = 1;
+  string next_page_token = 2;
+}
+
+message CreateUserRequest {
+  string display_name = 1;
+  int64 quota = 2;
+  repeated string tags = 3;
+  Author profile = 4;
+}
+
+message User {
+  string display_name = 1;
+  int64 quota = 2;
+  repeated string tags = 3;
+  Author profile = 4;
+}
+
+message UpdateUserNameRequest {
+  int64 user_id = 1;
+  string display_name = 2;
+  Author profile = 3;
+}
+
+message RenameRequest {
+  int64 user_id = 1;
+  string display_name = 2;
+}
+
+message DeleteResponse {
+  bool deleted = 1;
+}
+
+message FailRequest {
+  int64 user_id = 1;
+}
+
+message StreamRequest {
+  int32 count = 1;
+  string prefix = 2;
+}
+
+service Rest {
+  // GET + 路径变量（int64）+ query（bool/string）
+  rpc GetUser(GetUserRequest) returns (User) {
+    option (google.api.http) = {
+      get: "/v1/users/{user_id}"
+    };
+  }
+
+  // GET + 全 query：repeated 同名多值 + 分页参数
+  rpc ListUsers(ListUsersRequest) returns (UserPage) {
+    option (google.api.http) = {
+      get: "/v1/users"
+    };
+  }
+
+  // POST + body "*"：整包 JSON
+  rpc CreateUser(CreateUserRequest) returns (User) {
+    option (google.api.http) = {
+      post: "/v1/users"
+      body: "*"
+    };
+  }
+
+  // PUT + body 指定字段 + 嵌套路径变量（book.name 点分段）+ 其余字段走 query
+  rpc UpdateUserName(UpdateUserNameRequest) returns (User) {
+    option (google.api.http) = {
+      put: "/v1/users/{user_id}/books/{profile.book.name}"
+      body: "display_name"
+    };
+  }
+
+  // PATCH + additional_bindings 双路由
+  rpc RenameUser(RenameRequest) returns (User) {
+    option (google.api.http) = {
+      patch: "/v1/users/{user_id}:rename"
+      body: "display_name"
+      additional_bindings {
+        post: "/v1/users/{user_id}:rename"
+        body: "*"
+      }
+    };
+  }
+
+  // DELETE：无 body 无 query
+  rpc DeleteUser(GetUserRequest) returns (DeleteResponse) {
+    option (google.api.http) = {
+      delete: "/v1/users/{user_id}"
+    };
+  }
+
+  // server-streaming：换行分隔 JSON 流
+  rpc StreamNames(StreamRequest) returns (stream User) {
+    option (google.api.http) = {
+      get: "/v1/names/{prefix}"
+    };
+  }
+
+  // 错误映射：NOT_FOUND / INVALID_ARGUMENT
+  rpc FailPredictably(FailRequest) returns (google.protobuf.Empty) {
+    option (google.api.http) = {
+      get: "/v1/fail/{user_id}"
+    };
+  }
+
+  // 无注解方法：不出现在转码路由（REST 请求 404）
+  rpc NotAnnotated(GetUserRequest) returns (google.protobuf.Empty);
+}

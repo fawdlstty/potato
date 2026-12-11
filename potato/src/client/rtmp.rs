@@ -24,9 +24,15 @@
 //! - 实时推 [`send_media_realtime`](RtmpPushClient::send_media_realtime)：
 //!   按 FLV 内嵌时间戳相对首 tag 节流（模拟直播实时源）。
 //!
+//! MP4 文件转推（`send_mp4` 族，feature `hls` / `vod` 任一启用）：
+//! - [`send_mp4`](RtmpPushClient::send_mp4) 全速 /
+//!   [`send_mp4_realtime`](RtmpPushClient::send_mp4_realtime) 实时节流：
+//!   mp4 crate 解封装（H264/AAC 直通）→ 序列头 + 样本 tag → 同一条
+//!   RTMP 连接，转推本地 MP4（离线转推 / 轮播源 / 测试源）。
+//!
 //! 输入源统一为 `impl AsyncRead + Unpin`（`&[u8]`、`std::io::Cursor`、
 //! `tokio::fs::File` 均可直接传入）；尾部不完整 tag 丢弃，文件头签名
-//! 非法报错上抛。
+//! 非法报错上抛（MP4 源整体读入内存后解析——解封装需 Read + Seek）。
 //!
 //! 注意：本模块在 std 体系（client/），底层核在 media feature；
 //! `rtmp` feature 同时启用两者。
@@ -38,7 +44,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::media::flv::FlvParser;
+use crate::media::flv::{FlvParser, FlvTag};
 use crate::media::rtmp::{
     decode_command_message, encode_command, Amf0Value, AmfCommand, ChunkDecoder, ChunkEncoder,
     RtmpMessage, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_CHUNK_SIZE, DEFAULT_MAX_MESSAGE_SIZE,
@@ -47,16 +53,16 @@ use crate::media::rtmp::{
 };
 
 /// RTMP 默认端口（spec 惯例；URL 未显式给端口时使用）
-const DEFAULT_RTMP_PORT: u16 = 1935;
+pub(crate) const DEFAULT_RTMP_PORT: u16 = 1935;
 /// 客户端出向 chunk size（连接期经 Set Chunk Size 向服务端宣告；须不超
 /// 服务端默认 max_chunk_size 4096）
-const OUT_CHUNK_SIZE: u32 = 4096;
+pub(crate) const OUT_CHUNK_SIZE: u32 = 4096;
 /// 命令应答等待上限（本地/慢网通用裕量）
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 推流期间对端 Ack 窗口缺省值（服务端宣告 WindowAckSize 后覆盖）
-const DEFAULT_ACK_WINDOW: u32 = 2_500_000;
+pub(crate) const DEFAULT_ACK_WINDOW: u32 = 2_500_000;
 /// FLV 喂入读缓冲（单次 AsyncRead 切片大小）
-const READ_BUFFER_SIZE: usize = 8 * 1024;
+pub(crate) const READ_BUFFER_SIZE: usize = 8 * 1024;
 /// FLV tag 类型：音频（与 RTMP 音频消息 type 8 同值）
 const TAG_TYPE_AUDIO: u8 = 8;
 /// FLV tag 类型：视频（与 RTMP 视频消息 type 9 同值）
@@ -115,33 +121,7 @@ impl RtmpPushClient {
     /// S2 = C1 原文 echo；complex 形态服务端不回 echo，跳过校验（本库
     /// 服务端恒回 simple，见 handshake 模块头的兼容取舍）。
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        let (host, port, base_url) = parse_rtmp_url(url)?;
-        let mut stream = TcpStream::connect((host.as_str(), port)).await?;
-        stream.set_nodelay(true).ok();
-        let mut c1 = [0u8; HANDSHAKE_SIZE];
-        // C1 = time(4B 恒 0) + zero(4B 恒 0) + random(1528B)；全零判 simple
-        fill_random(&mut c1[8..]);
-        stream.write_all(&[RTMP_VERSION]).await?;
-        stream.write_all(&c1).await?;
-        // S0 + S1
-        let mut s0s1 = [0u8; 1 + HANDSHAKE_SIZE];
-        stream.read_exact(&mut s0s1).await?;
-        anyhow::ensure!(
-            s0s1[0] == RTMP_VERSION,
-            "rtmp client: server handshake version {} unsupported",
-            s0s1[0]
-        );
-        // S2
-        let mut s2 = [0u8; HANDSHAKE_SIZE];
-        stream.read_exact(&mut s2).await?;
-        if !c1_is_complex(&s0s1[1..]) {
-            anyhow::ensure!(
-                s2 == c1,
-                "rtmp client: S2 must echo C1 for simple handshake"
-            );
-        }
-        // C2 = C1 原文
-        stream.write_all(&c1).await?;
+        let (stream, base_url) = connect_and_handshake(url).await?;
 
         let mut client = Self {
             stream,
@@ -286,6 +266,33 @@ impl RtmpPushClient {
         reader: impl AsyncRead + Unpin,
     ) -> anyhow::Result<PushSummary> {
         self.pump_media(reader, true).await
+    }
+
+    /// 第四步：推媒体数据（MP4 文件转推，全速模式；feature `hls` /
+    /// `vod` 任一启用）。
+    ///
+    /// `reader` 为 MP4 字节源（整体读入内存后解析——解封装需
+    /// Read + Seek 形态）。H264 视频轨 + AAC 音频轨直通（透传不转码，
+    /// 红线一）：avcC / ASC 参数集作序列头先行，样本视频转 Annex B、
+    /// AAC 裸帧原样；时间戳按轨道 timescale 折毫秒，composition time
+    /// 不拆分（hub 毫秒单时间戳口径，flv.rs cts 恒 0 同款）；其余轨
+    /// 忽略，无任何可用轨报错。返回推流汇总。
+    #[cfg(any(feature = "hls", feature = "vod"))]
+    pub async fn send_mp4(
+        &mut self,
+        reader: impl AsyncRead + Unpin,
+    ) -> anyhow::Result<PushSummary> {
+        self.pump_mp4(reader, false).await
+    }
+
+    /// 第四步（实时模式）：同 [`send_mp4`](Self::send_mp4)，但按内嵌
+    /// 时间戳相对首样本节流（模拟直播实时源；轮播源 / 测试源用）。
+    #[cfg(any(feature = "hls", feature = "vod"))]
+    pub async fn send_mp4_realtime(
+        &mut self,
+        reader: impl AsyncRead + Unpin,
+    ) -> anyhow::Result<PushSummary> {
+        self.pump_mp4(reader, true).await
     }
 
     /// 收尾：FCUnpublish + deleteStream 后半关写半部（发 FIN）。服务端
@@ -474,29 +481,12 @@ impl RtmpPushClient {
             let eof = n == 0;
             for tag in parser.feed(&buf[..n]) {
                 if pace {
-                    let base = *first_ts.get_or_insert(tag.timestamp_ms);
-                    let target =
-                        Duration::from_millis(u64::from(tag.timestamp_ms.saturating_sub(base)));
-                    let elapsed = started.elapsed();
-                    if target > elapsed {
-                        tokio::time::sleep(target - elapsed).await;
-                    }
+                    pace_wait(&mut first_ts, tag.timestamp_ms, started).await;
                 }
                 first_ts.get_or_insert(tag.timestamp_ms);
                 max_ts = max_ts.max(tag.timestamp_ms);
-                let type_id = tag_message_type(tag.tag_type)?;
-                self.write_message(&RtmpMessage {
-                    type_id,
-                    stream_id: sid,
-                    timestamp_ms: tag.timestamp_ms,
-                    payload: tag.body,
-                })
-                .await?;
-                match type_id {
-                    MSG_AUDIO => summary.audio_tags += 1,
-                    MSG_VIDEO => summary.video_tags += 1,
-                    _ => summary.script_tags += 1,
-                }
+                let type_id = self.write_flv_tag(tag, sid).await?;
+                count_tag(&mut summary, type_id);
             }
             // 推流间隙回服务端 Ack / pong，防止长推流期间窗口积压
             self.drain_inbound().await?;
@@ -511,12 +501,120 @@ impl RtmpPushClient {
         summary.duration_ms = max_ts.saturating_sub(first_ts.unwrap_or(0));
         Ok(summary)
     }
+
+    /// MP4 泵：AsyncRead 整读 → mp4 解封装（H264/AAC 直通）→ 序列头 +
+    /// 样本 tag 作为 RTMP 消息写出。`pace` = 按样本时间戳相对首个样本
+    /// 节流（实时模式；序列头 tag 时间戳恒 0 不参与基线）。
+    #[cfg(any(feature = "hls", feature = "vod"))]
+    async fn pump_mp4(
+        &mut self,
+        mut reader: impl AsyncRead + Unpin,
+        pace: bool,
+    ) -> anyhow::Result<PushSummary> {
+        use crate::media::flv::{config_tags, packet_to_flv_tag};
+        use crate::media::mp4_demux::Mp4Source;
+
+        let sid = self.stream_id.ok_or_else(|| {
+            anyhow::anyhow!("rtmp client: publish() must complete before send_mp4")
+        })?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        let mut source = Mp4Source::from_bytes(bytes)?;
+        let mut summary = PushSummary::default();
+        let mut first_ts: Option<u32> = None;
+        let mut max_ts = 0u32;
+        let started = Instant::now();
+
+        // 序列头先行（与 send_media 的 FLV 序列头 tag 同形态；时间戳恒 0）
+        for track in source.tracks() {
+            for tag in config_tags(track) {
+                let type_id = self.write_flv_tag(tag, sid).await?;
+                count_tag(&mut summary, type_id);
+            }
+        }
+
+        // 样本合流泵：逐包转 FLV tag 写出，间隙回服务端 Ack / pong
+        let mut frames = 0u32;
+        while let Some(packet) = source.next_packet() {
+            let track = source
+                .tracks()
+                .iter()
+                .find(|t| t.track_id == packet.track_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("rtmp client: mp4 track {} missing info", packet.track_id)
+                })?;
+            let tag = packet_to_flv_tag(track, &packet)?;
+            if pace {
+                pace_wait(&mut first_ts, tag.timestamp_ms, started).await;
+            }
+            first_ts.get_or_insert(tag.timestamp_ms);
+            max_ts = max_ts.max(tag.timestamp_ms);
+            let type_id = self.write_flv_tag(tag, sid).await?;
+            count_tag(&mut summary, type_id);
+            frames += 1;
+            if frames % 32 == 0 {
+                self.drain_inbound().await?;
+            }
+        }
+        self.drain_inbound().await?;
+        summary.duration_ms = max_ts.saturating_sub(first_ts.unwrap_or(0));
+        Ok(summary)
+    }
+
+    /// 写出一个 FLV tag 对应的 RTMP 消息（tag body 原样作消息体），
+    /// 返回消息类型 id（MSG_AUDIO / MSG_VIDEO / MSG_DATA_AMF0）
+    async fn write_flv_tag(&mut self, tag: FlvTag, sid: u32) -> anyhow::Result<u8> {
+        let type_id = tag_message_type(tag.tag_type)?;
+        self.write_message(&RtmpMessage {
+            type_id,
+            stream_id: sid,
+            timestamp_ms: tag.timestamp_ms,
+            payload: tag.body,
+        })
+        .await?;
+        Ok(type_id)
+    }
+}
+
+/// TCP 连接 + RTMP 握手（推/拉客户端共用）：C0/C1 → S0S1 → S2。simple
+/// 形态（S1 [4..8] 全零）校验 S2 = C1 原文 echo，complex 形态服务端不
+/// 回 echo 跳过校验；C2 = C1 原文。返回连接与 base url
+/// （`rtmp://host:port`，tcUrl 组装用）。
+pub(crate) async fn connect_and_handshake(url: &str) -> anyhow::Result<(TcpStream, String)> {
+    let (host, port, base_url) = parse_rtmp_url(url)?;
+    let mut stream = TcpStream::connect((host.as_str(), port)).await?;
+    stream.set_nodelay(true).ok();
+    let mut c1 = [0u8; HANDSHAKE_SIZE];
+    // C1 = time(4B 恒 0) + zero(4B 恒 0) + random(1528B)；全零判 simple
+    fill_random(&mut c1[8..]);
+    stream.write_all(&[RTMP_VERSION]).await?;
+    stream.write_all(&c1).await?;
+    // S0 + S1
+    let mut s0s1 = [0u8; 1 + HANDSHAKE_SIZE];
+    stream.read_exact(&mut s0s1).await?;
+    anyhow::ensure!(
+        s0s1[0] == RTMP_VERSION,
+        "rtmp client: server handshake version {} unsupported",
+        s0s1[0]
+    );
+    // S2
+    let mut s2 = [0u8; HANDSHAKE_SIZE];
+    stream.read_exact(&mut s2).await?;
+    if !c1_is_complex(&s0s1[1..]) {
+        anyhow::ensure!(
+            s2 == c1,
+            "rtmp client: S2 must echo C1 for simple handshake"
+        );
+    }
+    // C2 = C1 原文
+    stream.write_all(&c1).await?;
+    Ok((stream, base_url))
 }
 
 /// URL 解析：`rtmp://host[:port][/...]` → (host, port, base)。
 /// 仅支持明文 rtmp scheme（rtmps 走 TLS，本实现不支持）；路径段忽略
 /// （app 由 connect_app 显式给出）。
-fn parse_rtmp_url(url: &str) -> anyhow::Result<(String, u16, String)> {
+pub(crate) fn parse_rtmp_url(url: &str) -> anyhow::Result<(String, u16, String)> {
     let Some((scheme, rest)) = url.split_once("://") else {
         anyhow::bail!("rtmp client: url missing scheme: {url}");
     };
@@ -548,13 +646,13 @@ fn parse_rtmp_url(url: &str) -> anyhow::Result<(String, u16, String)> {
 
 /// S1 是否 complex 握手形态（[4..8] 非全零；与 handshake.rs 服务端同口径，
 /// 该判别原语未公开导出，客户端侧本地复刻）
-fn c1_is_complex(s1: &[u8]) -> bool {
+pub(crate) fn c1_is_complex(s1: &[u8]) -> bool {
     s1.len() >= 8 && s1[4..8] != [0, 0, 0, 0]
 }
 
 /// 填充伪随机字节：xorshift64*（种子 = unix 纳秒 ^ 栈地址），与
 /// handshake.rs 服务端同款做法（握手随机数无密码学要求，避免引 rand）
-fn fill_random(buf: &mut [u8]) {
+pub(crate) fn fill_random(buf: &mut [u8]) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0x2545_F491_4F6C_DD1D, |d| d.as_nanos() as u64);
@@ -583,9 +681,29 @@ fn tag_message_type(tag_type: u8) -> anyhow::Result<u8> {
     }
 }
 
+/// 实时模式节流等待：tag 时间戳领先墙钟时 sleep 补齐（基线 = 首个
+/// 媒体 tag 的时间戳，取自/写入 `first_ts`）
+async fn pace_wait(first_ts: &mut Option<u32>, tag_ts: u32, started: Instant) {
+    let base = *first_ts.get_or_insert(tag_ts);
+    let target = Duration::from_millis(u64::from(tag_ts.saturating_sub(base)));
+    let elapsed = started.elapsed();
+    if target > elapsed {
+        tokio::time::sleep(target - elapsed).await;
+    }
+}
+
+/// 按消息类型累计推流汇总（音/视频/脚本三类；其余不出现）
+fn count_tag(summary: &mut PushSummary, type_id: u8) {
+    match type_id {
+        MSG_AUDIO => summary.audio_tags += 1,
+        MSG_VIDEO => summary.video_tags += 1,
+        _ => summary.script_tags += 1,
+    }
+}
+
 /// 从命令参数对象中取 onStatus/_result 的 code 与 description
 /// （首个带 code 键的对象生效）
-fn status_code_and_description(cmd: &AmfCommand) -> (Option<String>, Option<String>) {
+pub(crate) fn status_code_and_description(cmd: &AmfCommand) -> (Option<String>, Option<String>) {
     for value in &cmd.values {
         if let Some(props) = value.clone().get_object_properties() {
             let code = props

@@ -2,20 +2,18 @@
 
 use std::sync::Arc;
 
-use super::hub::{MediaHub, StreamInfo};
+use super::hub::StreamInfo;
 use crate::{HttpMethod, HttpRequest, HttpResponse};
 
 /// 管理 API 端点（挂载 path 由 use_media_api 指定，本模块只提供处理器）
 pub struct MediaApiHandler {
-    hub: MediaHub,
     mount: String,
 }
 
 impl MediaApiHandler {
-    /// 构造（mount 归一化：补前导 '/'、去尾 '/'，空归 "/"）
-    pub fn new(hub: MediaHub, mount: impl Into<String>) -> Arc<Self> {
+    /// 构造（mount 归一化：补前导 '/'、去尾 '/'，空归 "/"；流取进程媒体总线）
+    pub fn new(mount: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
-            hub,
             mount: normalize_mount(&mount.into()),
         })
     }
@@ -48,7 +46,7 @@ impl MediaApiHandler {
 
     /// GET {mount}/list：流列表 JSON
     async fn handle_list(&self) -> HttpResponse {
-        let streams: Vec<StreamInfo> = self.hub.streams().await;
+        let streams: Vec<StreamInfo> = super::hub::bus().streams().await;
         let body = serde_json::to_string(&streams).unwrap_or_else(|_| "[]".to_string());
         let mut res = HttpResponse::text(body).with_status(200);
         res.add_header("Content-Type".into(), "application/json".into());
@@ -67,15 +65,13 @@ impl MediaApiHandler {
             .get("scope")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("publisher");
-        if !self.hub.path_exists(path) {
+        let bus = super::hub::bus();
+        if !bus.path_exists(path) {
             return HttpResponse::text("stream not found").with_status(404);
         }
         let body = match scope {
-            "publisher" => format!(
-                "{{\"kicked\":{}}}",
-                self.hub.kick_publisher(path)
-            ),
-            "viewers" => format!("{{\"kicked\":{}}}", self.hub.kick_viewers(path)),
+            "publisher" => format!("{{\"kicked\":{}}}", bus.kick_publisher(path)),
+            "viewers" => format!("{{\"kicked\":{}}}", bus.kick_viewers(path)),
             other => {
                 return HttpResponse::text(format!("unknown scope: {other}")).with_status(400);
             }

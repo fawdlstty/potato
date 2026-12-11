@@ -87,19 +87,32 @@ pub trait GrpcDispatch: Send + Sync + 'static {
     }
 }
 
-/// `inventory` 注册条目：路径表 + 惰性分发实例指针。属性里的构造
-/// 表达式延迟到首次 gRPC 请求才执行。
+/// `inventory` 注册条目：路径表 + 惰性分发实例指针 + 转码规则表。属性里
+/// 的构造表达式延迟到首次 gRPC/REST 请求才执行。
 pub struct GrpcServiceFlag {
     pub paths: &'static [&'static str],
     pub dispatch: &'static LazyLock<Arc<dyn GrpcDispatch>>,
+    /// `google.api.http` 转码规则（potato-build 生成的 trait 关联常量；
+    /// 无注解服务为空表）
+    pub transcoding: &'static [super::transcode::TranscodingRule],
 }
 
 impl GrpcServiceFlag {
+    /// 无转码规则的服务（宏未升级前的形态保持可用）。
     pub const fn new(
         paths: &'static [&'static str],
         dispatch: &'static LazyLock<Arc<dyn GrpcDispatch>>,
     ) -> Self {
-        GrpcServiceFlag { paths, dispatch }
+        GrpcServiceFlag { paths, dispatch, transcoding: &[] }
+    }
+
+    /// 带转码规则（`#[potato::grpc]` 宏生成的注册条目走本入口）。
+    pub const fn with_transcoding(
+        paths: &'static [&'static str],
+        dispatch: &'static LazyLock<Arc<dyn GrpcDispatch>>,
+        transcoding: &'static [super::transcode::TranscodingRule],
+    ) -> Self {
+        GrpcServiceFlag { paths, dispatch, transcoding }
     }
 }
 
@@ -175,6 +188,71 @@ pub(crate) fn normalize_dispatch_path(path: &str) -> String {
         Some(rest) if !rest.starts_with('.') => format!("/.{rest}"),
         _ => path.to_string(),
     }
+}
+
+/// 由注册条目取分发实例（惰性构造表达式在此强制执行；与 gRPC lookup 的
+/// Arc 提升同语义）。转码路由命中后经此拿 dispatch。
+pub(crate) fn lookup_dispatch_for_flag(flag: &GrpcServiceFlag) -> GrpcDispatchRef {
+    Arc::clone(flag.dispatch) as Arc<dyn GrpcDispatch>
+}
+
+// ===== gRPC-JSON 转码路由表 =====
+
+/// 一条已解析的转码路由：静态规则 + 惰性分发指针 + 运行期解析的模板段。
+pub(crate) struct TranscodeRouteEntry {
+    pub rule: &'static super::transcode::TranscodingRule,
+    pub flag: &'static GrpcServiceFlag,
+    pub segs: Vec<super::transcode::TemplateSeg>,
+}
+
+static TRANSCODING_ROUTES: LazyLock<Vec<TranscodeRouteEntry>> = LazyLock::new(|| {
+    // 先强制 gRPC 注册表初始化（冲突检测先行执行，语义与 gRPC 路由一致）
+    LazyLock::force(&GRPC_SERVICES);
+    let mut out = Vec::new();
+    for flag in inventory::iter::<GrpcServiceFlag>() {
+        for rule in flag.transcoding {
+            // 无变量模板与普通 HTTP 精确路由同名即冲突（转码拦截先于普通
+            // 管线，静默遮蔽会吃掉用户路由）；动态模板无法静态判定，
+            // 以「转码优先」口径运行（见 design.md）
+            if !rule.template.contains('{') && !rule.template.contains("**")
+                && crate::server::http_route_path_exists(rule.template)
+            {
+                panic!(
+                    "[potato] gRPC transcoding template `{}` conflicts with an already registered HTTP route",
+                    rule.template
+                );
+            }
+            let segs = match super::transcode::parse_template(rule.template) {
+                Ok(segs) => segs,
+                Err(status) => panic!(
+                    "[potato] gRPC transcoding template `{}` is invalid: {}",
+                    rule.template, status.message
+                ),
+            };
+            out.push(TranscodeRouteEntry { rule, flag, segs });
+        }
+    }
+    out
+});
+
+/// 转码路由表（空表返回 None，供拦截点零成本短路）。
+pub(crate) fn transcoding_routes() -> Option<&'static [TranscodeRouteEntry]> {
+    let routes = &*TRANSCODING_ROUTES;
+    (!routes.is_empty()).then_some(routes.as_slice())
+}
+
+/// 转码路由可能命中（拦截点的廉价预判：表非空 + 可转码方法）。h2 拦截
+/// 门用它放行 GET/PUT/PATCH/DELETE 等非 POST 请求进 grpc 拦截层。
+pub(crate) fn transcode_may_handle(method: Option<&str>, path: &str) -> bool {
+    let Some(method) = method else {
+        return false;
+    };
+    let Some(routes) = transcoding_routes() else {
+        return false;
+    };
+    routes
+        .iter()
+        .any(|e| e.rule.http_method == method && super::transcode::path_may_match(&e.segs, path))
 }
 
 #[cfg(test)]

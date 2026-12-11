@@ -725,10 +725,10 @@ async fn read_stream_varint(recv: &mut RecvStream) -> anyhow::Result<Option<u64>
 /// MoQ 服务端会话入口（自由函数形态的结构体命名空间）。
 ///
 /// 用法：WT 挂载层把会话转交本入口——
-/// `ctx.use_webtransport("/moq", |s| async { let _ = MoqSession::serve_with_params(s, &hub, params).await; })`。
-/// 会话内完成 SETUP 协商、ANNOUNCE（hub publish）/SUBSCRIBE（hub
+/// `ctx.use_webtransport("/moq", |s| async { let _ = MoqSession::serve_with_params(s, params).await; })`。
+/// 会话内完成 SETUP 协商、ANNOUNCE（总线 push）/SUBSCRIBE（总线
 /// subscribe）信令与对象泵推；会话结束（控制流 EOF / 客户端关闭）即
-/// 发布下线、订阅泵自灭。
+/// 发布下线、订阅泵自灭。流取进程媒体总线单例。
 pub struct MoqSession;
 
 /// 会话内可变状态
@@ -827,9 +827,9 @@ impl ControlBuf {
 }
 
 impl MoqSession {
-    /// 处理一个 MoQ WT 会话（无鉴权参数：hub 钩子收到的 url_params 为空）
-    pub async fn serve(session: WebTransportSession, hub: &MediaHub) -> anyhow::Result<()> {
-        Self::serve_with_params(session, hub, HashMap::new()).await
+    /// 处理一个 MoQ WT 会话（无鉴权参数：总线钩子收到的 url_params 为空）
+    pub async fn serve(session: WebTransportSession) -> anyhow::Result<()> {
+        Self::serve_with_params(session, HashMap::new()).await
     }
 
     /// 处理一个 MoQ WT 会话（携带鉴权参数）。
@@ -840,7 +840,6 @@ impl MoqSession {
     /// 后传入。
     pub async fn serve_with_params(
         session: WebTransportSession,
-        hub: &MediaHub,
         url_params: HashMap<String, String>,
     ) -> anyhow::Result<()> {
         let session = Arc::new(session);
@@ -888,7 +887,7 @@ impl MoqSession {
         // —— 主循环：控制信令与对象流接受并发
         let mut core = MoqSessionCore {
             session: session.clone(),
-            hub: hub.clone(),
+            hub: super::hub::bus(),
             url_params,
             publisher: None,
             publisher_path: String::new(),
@@ -973,7 +972,7 @@ impl MoqSessionCore {
         let mut req = MediaRequest::publish(&path, MediaProtocol::Moq);
         req.url_params = self.url_params.clone();
         req.remote_addr = Some(self.session.remote_addr());
-        match self.hub.publish(&req).await {
+        match self.hub.push(&req).await {
             Ok(publisher) => {
                 let mut tracks = Vec::with_capacity(catalog.tracks.len());
                 for t in &catalog.tracks {

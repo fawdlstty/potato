@@ -303,17 +303,22 @@ async fn handle_h2_request(
 
     // gRPC 拦截点（serve_http2 TLS 与 serve_http2_without_encrypt 共用，唯一一处）：
     // content-type 是 grpc 家族或 Connect 家族且方法为 POST 时尝试分发；
+    // 或转码路由表可能命中（google.api.http REST 形态可承载任意方法）。
     // 路径不在注册表内 → Fallback，原样回落普通 HTTP 管线（共存硬保证）。
     #[cfg(feature = "grpc")]
     let (mut req_head, mut respond) = {
-        let take_over = req.method == HttpMethod::POST
+        let take_over = (req.method == HttpMethod::POST
             && req
                 .get_header("content-type")
                 .map(|ct| {
                     crate::grpc::is_grpc_content_type(ct)
                         || crate::grpc::connect::is_connect_content_type(ct)
                 })
-                .unwrap_or(false);
+                .unwrap_or(false))
+            || crate::grpc::registry::transcode_may_handle(
+                crate::grpc::transcode::method_name(req.method),
+                &req.url_path,
+            );
         if take_over {
             match crate::grpc::try_handle_h2(req_head, respond, &mut req, Arc::clone(&pipe_ctx), client_addr).await? {
                 crate::grpc::H2GrpcOutcome::Handled => return Ok(()),

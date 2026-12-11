@@ -1,11 +1,12 @@
 //! AI 基础协议层（feature = "ai"）：OpenAI Chat Completions / OpenAI
-//! Responses / Anthropic Messages / Ollama 四种协议的客户端、服务端
-//! SSE/NDJSON 流发射器与 Chat Completions 透传中继。HTTP 传输复用
+//! Responses / Anthropic Messages / Ollama / Gemini 五种协议的客户端、
+//! 服务端 SSE/NDJSON 流发射器与 Chat Completions 透传中继。HTTP 传输复用
 //! [`crate::Session`]，流式响应经 [`crate::HttpResponse::sse`] 产出；
 //! 会话状态（历史消息/模型/推理强度/工具表）由 [`ClientCore`] 统一承载，
 //! 序列化格式与 provider 标识跨版本稳定。
 
 mod chat_completions;
+mod gemini;
 mod messages;
 mod ollama;
 mod responses;
@@ -14,6 +15,7 @@ pub use chat_completions::{
     forward_chat_completions, AssistantTurn, ChatCompletionsClient, ForwardedCompletion,
     OpenAISender,
 };
+pub use gemini::GeminiClient;
 pub use messages::{AnthropicSender, MessagesClient};
 pub use ollama::{format_rfc3339, rfc3339_utc_now, OllamaClient, OllamaSender};
 pub use responses::ResponsesClient;
@@ -242,9 +244,13 @@ pub(crate) enum SseAction {
     /// Provider-reported usage (typically the final chunk with
     /// `stream_options.include_usage`).
     Usage(StreamUsage),
+    /// Complete tool invocations from one event (only emitted by the
+    /// gemini parser: Gemini streams `functionCall` parts whole instead of
+    /// fragmenting them like OpenAI).
+    ToolCalls(Vec<ToolCallData>),
     Done,
-    /// Only emitted by the openai-responses, anthropic-messages and ollama
-    /// parsers.
+    /// Only emitted by the openai-responses, anthropic-messages, ollama and
+    /// gemini parsers.
     Error(String),
     Ignore,
 }
@@ -745,6 +751,13 @@ async fn handle_stream_action(
         }
         SseAction::FinishReason(_) => true,
         SseAction::Usage(usage) => tx.send(StreamChunk::Usage(usage)).await.is_ok(),
+        SseAction::ToolCalls(calls) => {
+            // Whole-call parsers (gemini) deliver complete invocations per
+            // event: log and forward immediately instead of aggregating
+            // fragments toward the terminator.
+            log_assistant_tool_calls(messages, calls.clone());
+            tx.send(StreamChunk::ToolCalls(calls)).await.is_ok()
+        }
         SseAction::Done => {
             if !tool_fragments.is_empty() {
                 let calls: Vec<ToolCallData> = std::mem::take(tool_fragments)

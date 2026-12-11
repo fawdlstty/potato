@@ -137,11 +137,13 @@ impl RtmpServer {
     }
 
     /// bind + accept 循环 + select shutdown 信号，bind 失败返回 Err；注册
-    /// shutdown 信号时退出即正常返回（排空已连连接），否则永不返回
-    pub async fn serve(&mut self, hub: MediaHub) -> anyhow::Result<()> {
+    /// shutdown 信号时退出即正常返回（排空已连连接），否则永不返回。
+    /// 媒体流衔接进程媒体总线单例（同进程 #[http_live]/RTSP/MoQ 自动互通）。
+    pub async fn serve(&mut self) -> anyhow::Result<()> {
         if self.serving {
             anyhow::bail!("server is already serving");
         }
+        let hub = crate::media::hub::bus();
         // 便捷鉴权一致性：开关开启而无 secret，启动即报错（而非运行期静默放行）
         if self.config.require_publish_auth && self.config.auth_secret.is_none() {
             anyhow::bail!("require_publish_auth is enabled but auth_secret is not configured");
@@ -249,20 +251,20 @@ enum Control {
 
 /// RTMP 独立 TCP 监听（旧自由函数形态，deprecated 薄别名）：转发
 /// [`RtmpServer::serve`]，引导迁移至类型化三件套 `RtmpServer::new(addr)`
-/// + `serve(hub)`。
-#[deprecated(note = "use `RtmpServer::new(addr).serve(hub)` instead")]
-pub async fn serve(addr: &str, hub: MediaHub) -> anyhow::Result<()> {
-    RtmpServer::new(addr).serve(hub).await
+/// + `serve()`。
+#[deprecated(note = "use `RtmpServer::new(addr).serve()` instead")]
+pub async fn serve(addr: &str) -> anyhow::Result<()> {
+    RtmpServer::new(addr).serve().await
 }
 
 /// 带配置形态的 RTMP 独立 TCP 监听（旧自由函数形态，deprecated 薄别名）：
 /// 转发 [`RtmpServer::serve`]，引导迁移至 `RtmpServer::new(addr)` +
 /// `configure`（收 Fn 可重复调，细粒度配置不再依赖自由函数传参）。
 #[deprecated(note = "use `RtmpServer::new(addr)` + `configure` instead")]
-pub async fn serve_with_config(addr: &str, hub: MediaHub, config: RtmpConfig) -> anyhow::Result<()> {
+pub async fn serve_with_config(addr: &str, config: RtmpConfig) -> anyhow::Result<()> {
     let mut server = RtmpServer::new(addr);
     server.config = config;
-    server.serve(hub).await
+    server.serve().await
 }
 
 /// 每连接业务状态（协议核之外的 async 侧持有物）
@@ -294,7 +296,6 @@ async fn handle_connection(
     stream.set_nodelay(true).ok();
     let session = Arc::new(Mutex::new(RtmpSession::with_limits(
         Some(peer),
-        hub.clone(),
         config.max_chunk_size,
         config.max_message_size,
     )));
@@ -431,7 +432,7 @@ async fn process_event(
                     return Control::Close;
                 }
             }
-            match state.hub.publish(&req).await {
+            match state.hub.push(&req).await {
                 Ok(publisher) => {
                     {
                         let mut s = lock_session(session);

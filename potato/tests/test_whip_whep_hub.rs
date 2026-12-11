@@ -2,12 +2,12 @@
 //! WHIP/WHEP hub 形态集成测试（video.md 4.2/6.4 节桥接口径）。
 //!
 //! 覆盖三块：
-//! 1. **WHIP → hub**（真 WebRTC loopback）：rtc 客户端 PC 持本地 H264
+//! 1. **WHIP → 总线**（真 WebRTC loopback）：rtc 客户端 PC 持本地 H264
 //!    TrackLocalStaticRTP 推预录 RTP 帧（STAP-A 参数集 + 数据帧），经
-//!    `WhipClient` POST 到 potato 服务器的 hub 形态端点；hub 侧直接
-//!    `hub.subscribe` 断言收到关键帧 MediaPacket（Annex B / keyframe /
+//!    `WhipClient` POST 到 potato 服务器的 hub 形态端点；测试侧直接
+//!    `media::subscribe` 断言收到关键帧 MediaPacket（Annex B / keyframe /
 //!    avcC 参数集）。
-//! 2. **hub → WHEP**（真 WebRTC loopback）：`hub.publish` 直接注入包，
+//! 2. **总线 → WHEP**（真 WebRTC loopback）：`potato::push` 直接注入包，
 //!    `WhepClient` 拉流，客户端 PC on_track 收 RTP 后经 rtc depacketizer
 //!    解回比对（marker/timestamp/payload）。
 //! 3. **HTTP 层**：路径语义（{app}/{stream} 201 + Location 形态、单段
@@ -46,7 +46,7 @@ use webrtc::peer_connection::{
 };
 
 use potato::media::{
-    build_avcc, AuthReject, Codec, CodecConfig, MediaHub, MediaPacket, MediaProtocol,
+    build_avcc, AuthReject, Codec, CodecConfig, MediaPacket, MediaProtocol,
     MediaRequest, TrackKind,
 };
 use potato::webrtc::{WhipClient, WhepClient};
@@ -399,17 +399,15 @@ async fn whip_publish_reaches_hub_subscriber() -> anyhow::Result<()> {
         eprintln!("skipping WHIP→hub loopback: UDP sockets are unavailable");
         return Ok(());
     }
-    let hub = MediaHub::new();
-    let hub_for_handler = hub.clone();
     let server = spawn_server(get_test_port(), move |ctx| {
-        let whip = potato::webrtc::WhipWhepHandler::with_hub("/whip", true, hub_for_handler.clone());
+        let whip = potato::webrtc::WhipWhepHandler::with_hub("/whip", true);
         ctx.use_custom_async(move |req| {
             let whip = whip.clone();
             Box::pin(async move { whip.handle_request(req).await })
         });
     })
     .await?;
-    let endpoint = format!("http://{}/whip/live/s1", server.addr);
+    let endpoint = format!("http://{}/whip/live/wh-a", server.addr);
 
     // 客户端 PC：H264 发送轨 + WHIP POST（hub 形态 POST 需 {app}/{stream}）
     let peer = build_client_peer().await?;
@@ -426,12 +424,11 @@ async fn whip_publish_reaches_hub_subscriber() -> anyhow::Result<()> {
     // 等 PC 完全建连（ICE+DTLS）：Connected 前写出的 RTP 会被传输层丢弃
     wait_peer_connected(&peer).await?;
 
-    // hub 侧订阅（WHIP POST 已在 201 前建好 entry，订阅必成；此时 GOP
+    // 总线侧订阅（WHIP POST 已在 201 前建好 entry，订阅必成；此时 GOP
     // cache 仍空，订阅者进入「等首视频关键帧解锁」语义）
-    let mut sub = hub
-        .subscribe(&MediaRequest::play("live/s1", MediaProtocol::Whep))
+    let mut sub = potato::media::subscribe(&MediaRequest::play("live/wh-a", MediaProtocol::Whep))
         .await
-        .expect("hub subscribe ok");
+        .expect("bus subscribe ok");
 
     // 推预录帧：STAP-A(SPS+PPS+IDR) → 非关键帧 → 非关键帧
     // STAP-A：header 0x78 + (len2B + nal)...
@@ -509,13 +506,11 @@ async fn hub_publish_whep_pull_roundtrip() -> anyhow::Result<()> {
         eprintln!("skipping hub→WHEP loopback: UDP sockets are unavailable");
         return Ok(());
     }
-    let hub = MediaHub::new();
-
-    // hub 侧直接注入：关键帧（单 IDR NAL ≤ MTU，出 1 包）+ 非关键帧
-    let publisher = hub
-        .publish(&MediaRequest::publish("live/s2", MediaProtocol::Rtmp))
+    // 进程总线直接注入：关键帧（单 IDR NAL ≤ MTU，出 1 包）+ 非关键帧
+    //（发布句柄绑定量保活到用例结束，维持 entry 在位）
+    let publisher = potato::push(&MediaRequest::publish("live/hp-b", MediaProtocol::Rtmp))
         .await
-        .expect("hub publish ok");
+        .expect("bus publish ok");
     let track_id = publisher
         .add_track(CodecConfig {
             kind: TrackKind::Video,
@@ -543,17 +538,15 @@ async fn hub_publish_whep_pull_roundtrip() -> anyhow::Result<()> {
         })
         .await;
 
-    let hub_for_handler = hub.clone();
     let server = spawn_server(get_test_port(), move |ctx| {
-        let whep =
-            potato::webrtc::WhipWhepHandler::with_hub("/whep", false, hub_for_handler.clone());
+        let whep = potato::webrtc::WhipWhepHandler::with_hub("/whep", false);
         ctx.use_custom_async(move |req| {
             let whep = whep.clone();
             Box::pin(async move { whep.handle_request(req).await })
         });
     })
     .await?;
-    let endpoint = format!("http://{}/whep/live/s2", server.addr);
+    let endpoint = format!("http://{}/whep/live/hp-b", server.addr);
 
     // 客户端 PC：recvonly video transceiver + WHEP POST（hub 形态 POST
     // 需 {app}/{stream}；GOP cache 在订阅时灌入，服务端泵等建连后才下发）
@@ -626,11 +619,8 @@ async fn hub_http_semantics() -> anyhow::Result<()> {
     let offer = make_minimal_offer_sdp().await?;
 
     // 3a. hub 形态路径语义 + 生命周期
-    let hub = MediaHub::new();
-    let hub_a = hub.clone();
     let server = spawn_server(get_test_port(), move |ctx| {
-        let whip =
-            potato::webrtc::WhipWhepHandler::with_hub("/whip", true, hub_a.clone());
+        let whip = potato::webrtc::WhipWhepHandler::with_hub("/whip", true);
         ctx.use_custom_async(move |req| {
             let whip = whip.clone();
             Box::pin(async move { whip.handle_request(req).await })
@@ -686,14 +676,23 @@ async fn hub_http_semantics() -> anyhow::Result<()> {
         http_request(&server.addr, "GET", "/whipabc", None, b"").await?;
     assert_eq!(status, 404);
 
-    // 3b. publish_auth 拒绝 → WHIP POST 403（带原因）
-    let reject_hub = MediaHub::new().publish_auth(|_req| async {
-        Err(AuthReject::forbidden("reject publish: not allowed"))
-    });
-    let hub_b = reject_hub.clone();
+    // 3b. publish_auth 拒绝 → WHIP POST 403（带原因）：流级 publish_auth
+    // 随发布请求标注、存续到总线 entry；WHIP 复推同 path 时本次请求未
+    // 标注 → hub 沿用存量钩子裁决（发布句柄保活维持 entry 在位）。
+    // 钩子只拒 Whip 协议请求：引导发布（Rtmp）需放行才能建 entry
+    let mut pre_reject = MediaRequest::publish("app/s", MediaProtocol::Rtmp);
+    pre_reject.publish_auth = Some(potato::media::auth_hook(
+        |req: MediaRequest| async move {
+            if req.protocol == MediaProtocol::Whip {
+                Err(AuthReject::forbidden("reject publish: not allowed"))
+            } else {
+                Ok(())
+            }
+        },
+    ));
+    let _pre_pub = potato::push(&pre_reject).await.expect("pre publish ok");
     let server_b = spawn_server(get_test_port(), move |ctx| {
-        let whip =
-            potato::webrtc::WhipWhepHandler::with_hub("/whip", true, hub_b.clone());
+        let whip = potato::webrtc::WhipWhepHandler::with_hub("/whip", true);
         ctx.use_custom_async(move |req| {
             let whip = whip.clone();
             Box::pin(async move { whip.handle_request(req).await })
@@ -709,20 +708,18 @@ async fn hub_http_semantics() -> anyhow::Result<()> {
         "reason must be in body: {body:?}"
     );
 
-    // 3c. play_auth 拒绝 → WHEP POST 403；但先要有流可订阅（鉴权钩子
-    // 在 hub 内先于流查找执行，无流也 403）
-    let play_reject_hub = MediaHub::new().play_auth(|_req| async {
-        Err(AuthReject::forbidden("reject play"))
-    });
-    // 注入一个流使 path_exists
-    let pub_h = play_reject_hub
-        .publish(&MediaRequest::publish("live/x", MediaProtocol::Rtmp))
-        .await
-        .expect("publish ok");
-    let hub_c = play_reject_hub.clone();
+    // 3c. play_auth 拒绝 → WHEP POST 403：流级 play_auth 随发布请求存续，
+    // 订阅先取 entry 再跑存量钩子——先编程式发布保证流在位（发布句柄
+    // 保活到用例结束）
+    let mut pre_play = MediaRequest::publish("live/x", MediaProtocol::Rtmp);
+    pre_play.play_auth = Some(potato::media::auth_hook(
+        |_req: MediaRequest| async move {
+            Err(AuthReject::forbidden("reject play"))
+        },
+    ));
+    let _pub_h = potato::push(&pre_play).await.expect("publish ok");
     let server_c = spawn_server(get_test_port(), move |ctx| {
-        let whep =
-            potato::webrtc::WhipWhepHandler::with_hub("/whep", false, hub_c.clone());
+        let whep = potato::webrtc::WhipWhepHandler::with_hub("/whep", false);
         ctx.use_custom_async(move |req| {
             let whep = whep.clone();
             Box::pin(async move { whep.handle_request(req).await })
@@ -733,12 +730,9 @@ async fn hub_http_semantics() -> anyhow::Result<()> {
         http_request(&server_c.addr, "POST", "/whep/live/x", Some("application/sdp"), offer.as_bytes())
             .await?;
     assert_eq!(status, 403, "play_auth reject must 403");
-    drop(pub_h);
 
     // 3d. AAC-only 流 → WHEP 415（AAC→Opus 不转码拍板口径）
-    let aac_hub = MediaHub::new();
-    let aac_pub = aac_hub
-        .publish(&MediaRequest::publish("live/aac", MediaProtocol::Rtmp))
+    let aac_pub = potato::push(&MediaRequest::publish("live/aac", MediaProtocol::Rtmp))
         .await
         .expect("publish ok");
     let at = aac_pub
@@ -756,10 +750,8 @@ async fn hub_http_semantics() -> anyhow::Result<()> {
             payload: vec![0x21, 0x10, 0x00],
         })
         .await;
-    let hub_d = aac_hub.clone();
     let server_d = spawn_server(get_test_port(), move |ctx| {
-        let whep =
-            potato::webrtc::WhipWhepHandler::with_hub("/whep", false, hub_d.clone());
+        let whep = potato::webrtc::WhipWhepHandler::with_hub("/whep", false);
         ctx.use_custom_async(move |req| {
             let whep = whep.clone();
             Box::pin(async move { whep.handle_request(req).await })
