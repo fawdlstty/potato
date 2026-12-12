@@ -225,7 +225,9 @@ impl ClientTlsConfig {
         // 幂等安装 aws-lc-rs 后量子优先 provider（ML-KEM / ML-DSA）
         crate::crypto::install_default_crypto_provider();
         let alpn = self.alpn_override.clone().unwrap_or(default_alpn);
-        let builder = rustls::ClientConfig::builder();
+        let provider = crate::crypto::default_crypto_provider_arc();
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?;
         let mut config = if self.skip_verification {
             self.apply_client_auth(
                 builder

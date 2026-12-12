@@ -66,7 +66,9 @@ mod http3_tests {
 
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots.add(cert_der.clone())?;
-        let mut tls_config = tokio_rustls::rustls::ClientConfig::builder()
+        let provider = potato::crypto::default_crypto_provider_arc();
+        let mut tls_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls_config.alpn_protocols = vec![b"h3".to_vec()];

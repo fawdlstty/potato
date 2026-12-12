@@ -4241,7 +4241,9 @@ impl HttpServer {
 
         let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(key_file)?;
-        let mut config = rustls::ServerConfig::builder()
+        let provider = crate::crypto::default_crypto_provider_arc();
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
         if let Some(alpn) = alpn {

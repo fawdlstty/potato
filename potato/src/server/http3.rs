@@ -198,7 +198,9 @@ fn quinn_server_config_from_certs(
 ) -> anyhow::Result<quinn::ServerConfig> {
     super::init_rustls_crypto_provider();
 
-    let mut server_config = rustls::ServerConfig::builder()
+    let provider = crate::crypto::default_crypto_provider_arc();
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 

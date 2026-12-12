@@ -1487,7 +1487,9 @@ fn self_signed_acceptor() -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
         ck.signing_key.serialize_der().into(),
     );
-    let cfg = tokio_rustls::rustls::ServerConfig::builder()
+    let provider = potato::crypto::default_crypto_provider_arc();
+    let cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![ck.cert.der().clone()], key)?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))

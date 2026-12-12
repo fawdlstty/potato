@@ -95,7 +95,9 @@ mod http3_without_encrypt_tests {
         sleep(Duration::from_millis(2000)).await;
 
         // 创建不使用证书验证的客户端
-        let mut tls_config = tokio_rustls::rustls::ClientConfig::builder()
+        let provider = potato::crypto::default_crypto_provider_arc();
+        let mut tls_config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerification))
             .with_no_client_auth();

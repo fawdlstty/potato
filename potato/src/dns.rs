@@ -1103,7 +1103,9 @@ fn build_dot_tls_acceptor(cert_file: &str, key_file: &str) -> anyhow::Result<tok
     crate::crypto::install_default_crypto_provider();
     let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key_file)?;
-    let config = tokio_rustls::rustls::ServerConfig::builder()
+    let provider = crate::crypto::default_crypto_provider_arc();
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
@@ -1169,7 +1171,9 @@ impl DoqServer {
         crate::crypto::install_default_crypto_provider();
         let certs = CertificateDer::pem_file_iter(cert_file)?.collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(key_file)?;
-        let mut tls = tokio_rustls::rustls::ServerConfig::builder()
+        let provider = crate::crypto::default_crypto_provider_arc();
+        let mut tls = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
         // RFC 9250 §4.3：DoQ 端点 ALPN 标识固定为 "doq"。

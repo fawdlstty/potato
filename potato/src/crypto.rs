@@ -1226,6 +1226,15 @@ mod tls_provider {
     pub fn install_default_crypto_provider() {
         let _ = CryptoProvider::install_default(crypto_provider());
     }
+
+    /// 取 rustls 进程默认 `CryptoProvider`（未安装时回落 potato 默认）：
+    /// 选择逻辑与已废弃的 `builder()` 一致，供 `builder_with_provider()`
+    /// 显式注入使用（rustls 0.23.49 起全量废弃 `builder()` 系列构造）。
+    pub fn default_crypto_provider_arc() -> std::sync::Arc<CryptoProvider> {
+        CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(crypto_provider()))
+    }
 }
 
 /// ring 后端 TLS provider：rustls ring provider 默认能力（经典 kx 组 /
@@ -1248,7 +1257,18 @@ mod tls_provider {
     pub fn install_default_crypto_provider() {
         let _ = CryptoProvider::install_default(crypto_provider());
     }
+
+    /// 取 rustls 进程默认 `CryptoProvider`（未安装时回落 potato 默认）：
+    /// 选择逻辑与已废弃的 `builder()` 一致，供 `builder_with_provider()`
+    /// 显式注入使用（rustls 0.23.49 起全量废弃 `builder()` 系列构造）。
+    pub fn default_crypto_provider_arc() -> std::sync::Arc<CryptoProvider> {
+        CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(crypto_provider()))
+    }
 }
 
 #[cfg(feature = "tls")]
-pub use tls_provider::{crypto_provider, install_default_crypto_provider};
+pub use tls_provider::{
+    crypto_provider, default_crypto_provider_arc, install_default_crypto_provider,
+};

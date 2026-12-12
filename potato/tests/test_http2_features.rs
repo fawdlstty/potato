@@ -49,7 +49,9 @@ fn tls_client_config_with_alpn(
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der.clone())?;
 
-    let mut config = rustls::ClientConfig::builder()
+    let provider = potato::crypto::default_crypto_provider_arc();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = alpn;

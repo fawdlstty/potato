@@ -72,7 +72,9 @@ impl DynamicTlsAcceptor {
             CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
 
-        let mut config = rustls::ServerConfig::builder()
+        let provider = crate::crypto::default_crypto_provider_arc();
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
         // 支持HTTP/2和HTTP/1.1
