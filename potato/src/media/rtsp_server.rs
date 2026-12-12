@@ -1443,7 +1443,7 @@ mod tests {
         put(15, 4, &mut bits_buf); // freq index = 15
         put(16000, 24, &mut bits_buf); // explicit rate
         put(1, 4, &mut bits_buf); // channels
-        while bits_buf.len() % 8 != 0 {
+        while !bits_buf.len().is_multiple_of(8) {
             bits_buf.push(false);
         }
         let mut explicit = vec![0u8; bits_buf.len() / 8];

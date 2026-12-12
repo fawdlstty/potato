@@ -552,7 +552,7 @@ impl RtmpPushClient {
             let type_id = self.write_flv_tag(tag, sid).await?;
             count_tag(&mut summary, type_id);
             frames += 1;
-            if frames % 32 == 0 {
+            if frames.is_multiple_of(32) {
                 self.drain_inbound().await?;
             }
         }
