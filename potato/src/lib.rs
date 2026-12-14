@@ -70,6 +70,12 @@ pub mod dns;
 #[cfg(feature = "ai")]
 pub mod ai;
 
+/// 隧道（Responses over WebSocket 反向代理，feature = "tunnel"）：本地
+/// 无公网服务经云端 Hub 反向导出；agent 端 ws:// 地址分流零新增 API，
+/// Hub 端 `use_tunnel` 唯一挂载
+#[cfg(feature = "tunnel")]
+pub mod tunnel;
+
 #[cfg(feature = "mcp")]
 pub mod mcp;
 

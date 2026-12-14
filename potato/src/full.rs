@@ -1349,12 +1349,12 @@ impl Websocket {
     }
 
     /// fork 出一个共享底层连接、只发送不接收的会话句柄（graphql-transport-ws
-    /// 订阅泵用：泵任务只写帧，读侧仍归主循环独占，帧解析无竞争）。rbuf
-    /// 恒为空（fork 只写，读缓冲语义仅主会话持有）。
-    /// 唯一调用点在 graphql/ws.rs 订阅泵，随 graphql feature 门控，避免
-    /// 未启用 graphql 的构建报 dead_code。
-    #[cfg(feature = "graphql")]
-    pub(crate) fn fork(&self) -> Self {
+    /// 订阅泵 / 隧道虚拟流出向泵用：泵任务只写帧，读侧仍归主循环独占，帧
+    /// 解析无竞争；写向依赖 [`Self::send_impl`] 的帧级原子单次 write_all，
+    /// 多泵并发无字节交错）。rbuf 恒为空（fork 只写，读缓冲语义仅主会话
+    /// 持有）。
+    #[cfg(any(feature = "graphql", feature = "tunnel"))]
+    pub fn fork(&self) -> Self {
         Self {
             stream: Arc::clone(&self.stream),
             rbuf: Vec::new(),
@@ -1639,20 +1639,23 @@ impl Websocket {
             buf.push(127 | mask_bit);
             buf.extend((payload_len as u64).to_be_bytes().iter());
         }
-        let payload_to_send = if self.is_client {
+        if self.is_client {
             let mask_key: [u8; 4] = rand::random();
             buf.extend_from_slice(&mask_key);
-            let mut masked_payload = payload.clone();
+            let mut masked_payload = payload;
             for i in 0..masked_payload.len() {
                 masked_payload[i] ^= mask_key[i % 4];
             }
-            masked_payload
+            buf.extend_from_slice(&masked_payload);
         } else {
-            payload
-        };
+            buf.extend_from_slice(&payload);
+        }
+        // 帧级原子单次写：头 + 载荷一次 write_all 落盘。fork 出的只写句柄
+        // （graphql 订阅泵 / 隧道出向泵）与主会话并发发送时依赖此原子性——
+        // 拆两次写会在两写之间被另一写者的帧字节插入，字节流整体错位。
         let mut stream = self.stream.lock().await;
         stream.write_all(&buf).await?;
-        stream.write_all(&payload_to_send).await?;
+        stream.flush().await?;
         Ok(())
     }
 
@@ -4184,7 +4187,7 @@ impl HttpResponse {
         self.trailers.get(key).map(|v| v.as_ref())
     }
 
-    fn status_disallows_response_body(status: u16) -> bool {
+    pub fn status_disallows_response_body(status: u16) -> bool {
         (100..200).contains(&status) || status == 204 || status == 304
     }
 

@@ -189,6 +189,7 @@ mcp = ["std", "jsonrpc"]
 a2a = ["std", "jsonrpc"]
 mercure = ["std"]
 tus = ["std"]
+tunnel = ["std", "websocket", "dep:dashmap"]
 signatures = ["std"]
 jemalloc = [
     "std",
@@ -243,6 +244,7 @@ full = [
     "a2a",
     "mercure",
     "tus",
+    "tunnel",
     "signatures",
     "media",
     "flv",

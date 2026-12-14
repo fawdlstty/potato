@@ -1120,6 +1120,16 @@ pub enum PipeContextItem {
     /// 按本项存储的路径精确匹配（GET），路径真源在管线项上。
     #[cfg(feature = "webrtc")]
     WebRTC((String, Arc<crate::webrtc::WebRtcSignalingHandler>)),
+    /// 隧道 agent 连入端点（feature `tunnel`）：挂载路径 + 路由表。GET +
+    /// WS 升级请求命中路径后进入 agent 会话（hello 校验 token → 注册
+    /// prefix 路由 → 隧道会话循环）。
+    #[cfg(feature = "tunnel")]
+    TunnelAgentEndpoint(String, Arc<crate::tunnel::TunnelRegistry>),
+    /// 隧道外部请求转发（feature `tunnel`）：URL 命中声明前缀集合之一时
+    /// 经隧道虚拟流转发（保持原始路径）——前缀已声明但 agent 离线回 502，
+    /// 未声明的前缀不接管（管线继续）。
+    #[cfg(feature = "tunnel")]
+    TunnelForward(Vec<String>, Arc<crate::tunnel::TunnelRegistry>),
 }
 
 // 手动实现 Clone，因为 WebTransportHandler 不能 Clone
@@ -1155,6 +1165,14 @@ impl Clone for PipeContextItem {
             #[cfg(feature = "webrtc")]
             PipeContextItem::WebRTC(v) => {
                 PipeContextItem::WebRTC((v.0.clone(), Arc::clone(&v.1)))
+            }
+            #[cfg(feature = "tunnel")]
+            PipeContextItem::TunnelAgentEndpoint(path, registry) => {
+                PipeContextItem::TunnelAgentEndpoint(path.clone(), Arc::clone(registry))
+            }
+            #[cfg(feature = "tunnel")]
+            PipeContextItem::TunnelForward(prefixes, registry) => {
+                PipeContextItem::TunnelForward(prefixes.clone(), Arc::clone(registry))
             }
         }
     }
@@ -1345,6 +1363,26 @@ impl PipeContext {
             Some("xml") => "application/xml",
             _ => "application/octet-stream",
         }
+    }
+
+    /// 内嵌路由目录索引回退键探测：把请求路径按目录语义归一（`/admin`、
+    /// `/admin/`、`/` 三形态统一为 `{base}index.html` / `{base}index.htm`），
+    /// 逐个探测资产表。命中返回 index 键（同时用于 MIME 判定与响应路径，
+    /// 使 MIME 按真实文件名而非目录 URL 判定），无命中返回 None。仅目录
+    /// 形态 URL（末段无扩展名）会调用本函数，文件形态 URL 不产生开销。
+    fn embedded_dir_index_key<V>(items: &HashMap<String, V>, url_path: &str) -> Option<String> {
+        let base = if url_path.ends_with('/') {
+            url_path.to_string()
+        } else {
+            format!("{url_path}/")
+        };
+        for name in ["index.html", "index.htm"] {
+            let key = format!("{base}{name}");
+            if items.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        None
     }
 
     /// Serve a byte range of a file as a chunked stream. File reads happen on
@@ -2475,6 +2513,43 @@ impl PipeContext {
         });
     }
 
+    /// 挂载隧道（feature `tunnel`）：`{path}` 为 agent 连入端点（WS 升级
+    /// 与 token 校验），`builder` 里声明的每条 `route(token, prefix)` 把持有
+    /// 该 token 的 agent 服务暴露在 `{prefix}` 前缀下（外部请求按前缀路由
+    /// 到对应 agent，保持原始路径转发）。
+    ///
+    /// # Panics
+    ///
+    /// 管线已注册 [`Self::use_transfer_limit`] 时 panic：隧道转发流不支持
+    /// 限速（吞吐在 agent 与 hub 之间的单条 WS 连接上复用，按流限速语义
+    /// 无法成立），文案保持 "rate-limited stream does not support tunnel
+    /// relay"。限速后注册（`use_tunnel` 之前未挂限速）由转发臂运行期兜底
+    /// 回 500，同文案。
+    #[cfg(feature = "tunnel")]
+    pub fn use_tunnel(
+        &mut self,
+        path: impl Into<String>,
+        build: impl FnOnce(&mut crate::tunnel::TunnelRoutes),
+    ) {
+        if self
+            .items
+            .iter()
+            .any(|item| matches!(item, PipeContextItem::TransferRate(_, _)))
+        {
+            panic!(
+                "use_tunnel conflicts with use_transfer_limit: rate-limited stream does not \
+                 support tunnel relay"
+            );
+        }
+        let registry = crate::tunnel::build_tunnel_registry(build);
+        let prefixes = registry.declared_prefixes();
+        self.items.push(PipeContextItem::TunnelAgentEndpoint(
+            path.into(),
+            Arc::clone(&registry),
+        ));
+        self.items.push(PipeContextItem::TunnelForward(prefixes, registry));
+    }
+
     /// 注册 WHIP 推流端点（feature `media` + `webrtc`，总线形态）：
     /// `POST {path}/{app}/{stream}` 携 SDP offer 建 WebRTC 上行，RTP 解包
     /// 注入进程媒体总线（鉴权走流级 publish_auth 钩子，AuthReject 原样
@@ -2919,7 +2994,25 @@ impl PipeContext {
                     continue;
                 }
                 PipeContextItem::EmbeddedRoute(embedded_items) => {
-                    if let Some(item) = embedded_items.get(&req.url_path[..]) {
+                    // 目录索引回退：URL 呈目录形态（末段无扩展名，含 `/`、
+                    // `/admin/`、`/admin` 三形态）时优先按 {base}index.html/
+                    // index.htm 探测，命中键用于 MIME 判定与响应路径；文件
+                    // 形态 URL（末段带扩展名）直接精确命中，零额外开销。
+                    let url = &req.url_path[..];
+                    let looks_like_file =
+                        url.rsplit('/').next().is_some_and(|seg| seg.contains('.'));
+                    let mut index_fallback: Option<String> = None;
+                    let item = if looks_like_file {
+                        embedded_items.get(url)
+                    } else {
+                        index_fallback = Self::embedded_dir_index_key(embedded_items, url);
+                        index_fallback
+                            .as_deref()
+                            .and_then(|key| embedded_items.get(key))
+                            .or_else(|| embedded_items.get(url))
+                    };
+                    if let Some(item) = item {
+                        let hit_path: &str = index_fallback.as_deref().unwrap_or(url);
                         let meta = std::env::current_exe()
                             .ok()
                             .and_then(|p| std::fs::metadata(&p).ok());
@@ -2982,7 +3075,7 @@ impl PipeContext {
                                                     ..=only.end as usize]
                                                     .to_vec();
                                                 HttpResponse::partial_content(
-                                                    Self::static_file_mime(&req.url_path),
+                                                    Self::static_file_mime(hit_path),
                                                     *only,
                                                     item.len() as u64,
                                                     data,
@@ -3001,7 +3094,7 @@ impl PipeContext {
                                                     })
                                                     .collect::<Vec<_>>();
                                                 HttpResponse::multipart_byteranges(
-                                                    Self::static_file_mime(&req.url_path),
+                                                    Self::static_file_mime(hit_path),
                                                     item.len() as u64,
                                                     &parts,
                                                 )
@@ -3021,7 +3114,7 @@ impl PipeContext {
                         }
 
                         let mut ret =
-                            HttpResponse::from_mem_file(&req.url_path, item.to_vec(), false, None);
+                            HttpResponse::from_mem_file(hit_path, item.to_vec(), false, None);
                         ret.add_header("Accept-Ranges".into(), "bytes".into());
                         Self::add_validators(&mut ret, meta.as_ref(), Some(etag.as_str()));
                         maybe_execute_postprocess!(ret);
@@ -3033,7 +3126,24 @@ impl PipeContext {
                 // 304/412/416 协商路径只读 ETag/长度，不解压。
                 #[cfg(feature = "embed-zstd")]
                 PipeContextItem::EmbeddedRouteZstd(embedded_items) => {
-                    if let Some(item) = embedded_items.get(&req.url_path[..]) {
+                    // 目录索引回退：与 EmbeddedRoute 分支同口径（目录形态 URL
+                    // 优先探测 index.html/index.htm），命中键用于 MIME 判定
+                    // 与响应路径；文件形态 URL 直接精确命中，零额外开销。
+                    let url = &req.url_path[..];
+                    let looks_like_file =
+                        url.rsplit('/').next().is_some_and(|seg| seg.contains('.'));
+                    let mut index_fallback: Option<String> = None;
+                    let item = if looks_like_file {
+                        embedded_items.get(url)
+                    } else {
+                        index_fallback = Self::embedded_dir_index_key(embedded_items, url);
+                        index_fallback
+                            .as_deref()
+                            .and_then(|key| embedded_items.get(key))
+                            .or_else(|| embedded_items.get(url))
+                    };
+                    if let Some(item) = item {
+                        let hit_path: &str = index_fallback.as_deref().unwrap_or(url);
                         let meta = std::env::current_exe()
                             .ok()
                             .and_then(|p| std::fs::metadata(&p).ok());
@@ -3088,7 +3198,7 @@ impl PipeContext {
                                                     [only.start as usize..=only.end as usize]
                                                     .to_vec();
                                                 HttpResponse::partial_content(
-                                                    Self::static_file_mime(&req.url_path),
+                                                    Self::static_file_mime(hit_path),
                                                     *only,
                                                     item.len(),
                                                     data,
@@ -3107,7 +3217,7 @@ impl PipeContext {
                                                     })
                                                     .collect::<Vec<_>>();
                                                 HttpResponse::multipart_byteranges(
-                                                    Self::static_file_mime(&req.url_path),
+                                                    Self::static_file_mime(hit_path),
                                                     item.len(),
                                                     &parts,
                                                 )
@@ -3126,12 +3236,8 @@ impl PipeContext {
                             }
                         }
 
-                        let mut ret = HttpResponse::from_mem_file(
-                            &req.url_path,
-                            data.to_vec(),
-                            false,
-                            None,
-                        );
+                        let mut ret =
+                            HttpResponse::from_mem_file(hit_path, data.to_vec(), false, None);
                         ret.add_header("Accept-Ranges".into(), "bytes".into());
                         Self::add_validators(&mut ret, meta.as_ref(), Some(etag.as_str()));
                         maybe_execute_postprocess!(ret);
@@ -3398,6 +3504,40 @@ impl PipeContext {
                             .await
                             .unwrap_or_else(|err| eprintln!("WebRTC signaling error: {err}"));
                         return HttpResponse::empty();
+                    }
+                }
+                // 隧道 agent 连入端点：GET + WS 升级请求按挂载路径精确命中
+                #[cfg(feature = "tunnel")]
+                PipeContextItem::TunnelAgentEndpoint(ws_path, registry) => {
+                    if req.method == HttpMethod::GET
+                        && req.url_path == ws_path.as_str()
+                        && req.is_websocket()
+                    {
+                        crate::tunnel::handle_agent_endpoint(registry, req).await;
+                        return HttpResponse::empty();
+                    }
+                }
+                // 隧道外部请求转发：URL 命中声明前缀即经虚拟流转发。
+                // 限速兜底：限速晚于 use_tunnel 注册时这里拦下（注册期已在
+                // use_tunnel 内 panic），隧道转发流不支持限速。
+                #[cfg(feature = "tunnel")]
+                PipeContextItem::TunnelForward(prefixes, registry) => {
+                    if self2
+                        .items
+                        .iter()
+                        .any(|item| matches!(item, PipeContextItem::TransferRate(_, _)))
+                    {
+                        let mut res = HttpResponse::text(
+                            "rate-limited stream does not support tunnel relay",
+                        )
+                        .with_status(500);
+                        maybe_execute_postprocess!(res);
+                        return res;
+                    }
+                    if let Some(res) =
+                        crate::tunnel::maybe_forward_tunneled(prefixes, registry, req).await
+                    {
+                        return res;
                     }
                 }
                 #[cfg(feature = "webtransport")]
@@ -3682,6 +3822,73 @@ impl HttpServer {
         Ok(())
     }
 
+    // ------------------------------------------------------------------
+    // 隧道地址分流（feature `tunnel`）：ws:// / wss:// 地址的 serve_* 语义
+    // ------------------------------------------------------------------
+
+    /// 地址是否为隧道形态（ws:// / wss:// 开头）：本地不监听端口，服务经
+    /// 云端 Hub 反向导出
+    #[cfg(feature = "tunnel")]
+    pub(crate) fn is_tunnel_addr(&self) -> bool {
+        self.addr.starts_with("ws://") || self.addr.starts_with("wss://")
+    }
+
+    /// 隧道模式构造器（feature `tunnel`，2026-12-14 主人要求命名准确化）：
+    /// 不绑定本地地址起监听，而是主动外连云端 Hub 的 WebSocket 地址
+    /// （`ws(s)://host/path?token=...`）把本服务反向导出——`new` 的语义是
+    /// 「绑定本地地址起监听」，本地监听（含 `--health-port` 一类健康口）
+    /// 请用 [`Self::new`]；token 从 URL query 取（可与其他 query 共存），
+    /// `configure`/`shutdown_signal` 等既有方法照常可用，`serve_http` 进入
+    /// 隧道会话循环（断线指数退避重连）。
+    ///
+    /// # Panics
+    ///
+    /// 地址不以 `ws://` / `wss://` 开头时 panic：隧道地址形态错误属配置
+    /// 错误，启动期显式失败优于静默回落（文案与 [`crate::tunnel`] 侧
+    /// `parse_tunnel_addr` 一致）。
+    #[cfg(feature = "tunnel")]
+    pub fn tunnel(addr: impl Into<String>) -> Self {
+        let addr = addr.into();
+        if !addr.starts_with("ws://") && !addr.starts_with("wss://") {
+            panic!("tunnel address must start with ws:// or wss://: {addr}");
+        }
+        Self::new(addr)
+    }
+
+    #[cfg(feature = "tunnel")]
+    pub(crate) fn addr_snapshot(&self) -> String {
+        self.addr.clone()
+    }
+
+    #[cfg(feature = "tunnel")]
+    pub(crate) fn pipe_ctx_snapshot(&self) -> Arc<PipeContext> {
+        Arc::clone(&self.pipe_ctx)
+    }
+
+    /// 带证书入口遇隧道地址明确报错：TLS 由云端承担，agent 端永远不需要
+    /// 证书（wss 走既有客户端 TLS 栈）
+    #[cfg(feature = "tunnel")]
+    fn reject_tunnel_addr(&self, entry: &str) -> anyhow::Result<()> {
+        if self.is_tunnel_addr() {
+            anyhow::bail!(
+                "`{entry}` requires a local listen address; tunnel addresses (ws://) must use serve_http/serve_tunnel — TLS is terminated by the cloud hub"
+            );
+        }
+        Ok(())
+    }
+
+    /// 显式隧道入口别名（与 ws 地址写法的 serve_http 等价）
+    #[cfg(feature = "tunnel")]
+    pub async fn serve_tunnel(&mut self) -> anyhow::Result<()> {
+        if !self.is_tunnel_addr() {
+            anyhow::bail!("serve_tunnel requires a ws:// or wss:// address");
+        }
+        self.serving = true;
+        let result = crate::tunnel::serve_tunnel_entry(self).await;
+        self.serving = false;
+        result
+    }
+
     pub fn shutdown_signal(&mut self) -> anyhow::Result<oneshot::Sender<()>> {
         if self.shutdown_signal.is_some() {
             anyhow::bail!("signal already set");
@@ -3703,6 +3910,12 @@ impl HttpServer {
     }
 
     pub async fn serve_http(&mut self) -> anyhow::Result<()> {
+        // 隧道地址（ws:// / wss://）自动分流：本地不监听端口，服务经云端
+        // Hub 反向导出（route/挂载照常书写）
+        #[cfg(feature = "tunnel")]
+        if self.is_tunnel_addr() {
+            return crate::tunnel::serve_tunnel_entry(self).await;
+        }
         #[cfg(feature = "webtransport")]
         self.warn_webtransport_entry("serve_http");
         self.serving = true;
@@ -3717,6 +3930,8 @@ impl HttpServer {
 
     #[cfg(feature = "tls")]
     pub async fn serve_https(&mut self, cert_file: &str, key_file: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "tunnel")]
+        self.reject_tunnel_addr("serve_https")?;
         #[cfg(feature = "webtransport")]
         self.warn_webtransport_entry("serve_https");
         self.serving = true;
@@ -3736,6 +3951,8 @@ impl HttpServer {
 
     #[cfg(feature = "http2")]
     pub async fn serve_http2(&mut self, cert_file: &str, key_file: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "tunnel")]
+        self.reject_tunnel_addr("serve_http2")?;
         #[cfg(feature = "webtransport")]
         self.warn_webtransport_entry("serve_http2");
         self.serving = true;
@@ -3781,6 +3998,8 @@ impl HttpServer {
 
     #[cfg(feature = "http3")]
     pub async fn serve_http3(&mut self, cert_file: &str, key_file: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "tunnel")]
+        self.reject_tunnel_addr("serve_http3")?;
         self.serving = true;
         let shutdown_signal = self.shutdown_signal.take();
         let pipe_ctx = Arc::clone(&self.pipe_ctx);

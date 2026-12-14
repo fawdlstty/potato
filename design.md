@@ -78,6 +78,7 @@
 
 - **响应头与状态层**（full.rs / global_config.rs）：`ServerConfig::set_alt_svc()` 单次设置后 default_headers 给响应注入 `Alt-Svc`（h3/h2 升级发现入口）；`HttpRequest::basic_auth_credentials()`/`bearer_token()` 与 `HttpResponse::unauthorized_basic(realm)` 认证助手；428/429/503 构造器 + `retry_after_secs`/`rate_limit`（RateLimit-Limit/Remaining/Reset）/`server_timing`；`HttpResponse::mjpeg(rx)` + `mjpeg_frame`（multipart/x-mixed-replace chunked 流）。（用户要求 + AI 演绎）
 - **HTTP Range Requests**（RFC 9110 §14）：`utils/range.rs` 共享解析器（`bytes` 单位大小写不敏感、多区间排序合并、语法非法整头忽略回 200、全越界 416 + `bytes */{size}`、合并后 16 条上限防响应放大）；静态文件路由与嵌入资源路由支持单区间（206/416，超内存上限流式）与多区间（`multipart/byteranges`，总量超限走阻塞池单文件句柄逐区间 seek 泵）；`HttpResponse::partial_content`/`multipart_byteranges` 构造器 + 解析器公开供 handler 复用（HLS/S3 类协议的地基）。If-Range 门控沿用。QPS 中立性：Range 头缺席路径零改动，解析仅在头存在时发生；多区间仅逗号形态触发。（用户要求落实 protocol.md 地基类 + AI 演绎）
+- **目录索引回退**：存在 `{目录}/index.html`（或 index.htm）时访问该目录路径直接命中该文件——磁盘静态路由（`use_location_route`）目录条目按 index.htm→index.html 顺序探测；内嵌路由（`use_embedded_route`/`use_embedded_route_zstd`）URL 呈目录形态（`/admin`、`/admin/`、`/`，末段无扩展名）时按 index.html/index.htm 探测资产表，命中键同时用于 MIME 判定（父目录键形态的 `/admin` 不再误判 octet-stream）；文件形态 URL 直接精确命中零额外开销。（用户要求修复 /admin 404 + AI 演绎实现）
 - **CONNECT 正向代理**：`ctx.use_connect_tunnel` 注册表 + `req.connect_tunnel_to(authority)`（写 200 Connection Established + 连目标 + 双向泵），或 `req.upgrade_tunnel()` 自管泵流；拒绝回落 501。泵用读写半部分离（`HttpStream` 补 AsyncRead/AsyncWrite trait 实现 + `tokio::io::split` / `TcpStream::into_split`），EOF 半关闭传播——曾踩「锁内挂读」双向饿死死锁（down-pump 持目标锁挂读 → up-pump 写不进），所有权模型下结构性不存在；限速流升级为隧道按语义拒绝（RateLimited 变体 trait 读侧返回 Unsupported）。（用户要求 + AI 演绎，死锁案例 2026-12-02）
 - **103 Early Hints**：`ctx.use_early_hints(&[...])` 注册期预构建字节块，HTTP/1.1 GET/HEAD 在最终响应前直写中间响应（1.0 豁免）。（用户要求 + AI 演绎）
 - **Host 虚拟主机**：`ctx.use_vhost(pattern, configure)`，Host 去端口后精确（大小写不敏感）或单层通配（`*.x` 只吃一层标签）匹配，命中即整条改由内层管线处理（防环只递归一层；宏路由是进程级全局表不做 vhost 隔离）。（用户要求 + AI 演绎）
@@ -197,6 +198,19 @@
 - **mutation（方法表改版）**：不在 struct 点字段，写 `impl User {}` 关联函数（无 self——mutation 跳过 handler 根对象不存在，输入全来自参数；带 self/返回 Stream 定向报错）。标注两形态：块级 `#[potato::graphql(mutation)]` 全量 / 裸块级锚点 + 方法级 `#[mutation]` 逐个指定（裸短名非注册宏，块级宏扫描剥除收集；孤立 `#[mutation]` rustc 原生硬报错无静默风险；`#[mutation_x]` 近似名不剥除、原样交 rustc 报 unknown attribute；孤立自注册 stable Rust 四路全堵不可行，块级锚点即最低成本形态）。方法表 `GQL_MUTATIONS: &'static [GqlMutationDesc]` 挂 `GraphqlMutations` trait 关联常量（与 struct 侧 GQL_DESC 互不感知，运行时汇合）；参数字段级优先 variables 兜底、Option 缺省 None、`&GraphqlContext` 注入方法层（子选择集视图可见）；返回类型判定同字段规则，`Result<T,E>` Err 走 per-field 错误。（2026-12-04 四轮拍板）
 - **mutation 执行分流**：宏生成的端点展开处（**具体类型语境**）按 op_kind 在 handler 调用前分流到 `mutate::<T>`——方法调用即触发，handler 副作用零发生（铁证测试覆盖）；query/mutation 双向隔离由查表自然实现（mutation 根层只查方法表）。**探测机制**：`MutationProbe<T>` 零值载体 + `&MutationProbe`（有方法表）/`MutationProbe`（兜底报错）双 impl autoref 探测——**探测接收器必须双引用 `&&Probe`**（单引用方法语法 deref 步先命中兜底，实测），且**只能在具体类型语境探测**（泛型体内方法解析按声明 bound 静态完成、实例化不重解析，泛型 helper 恒退化）——故探测表达式由宏在展开处内联生成 `MutExecFn` 句柄传入运行时，`GraphqlMutations for Vec<T>` 转发元素类型方法表。（AI 演绎，实验实锤）
 - **测试**：`test_graphql_mini.rs`（方法表/双向隔离/执行/信封）、`test_graphql_mutation.rs`（方法表形态/串行完成序/对象递归/参数五项/introspection null）、`test_graphql_scratch.rs`（HTTP 端点级：跳过 handler 铁证/双向隔离/mutationType 输出）。验收四命令全绿（AGENTS.md）。（AI 演绎）
+
+## Responses over WebSocket 反向隧道（`tunnel` feature，2026-12-13 落实）
+
+主人要求：落实 todo_row.md 方案——本地无公网服务经云端反向导出给外部任意 HTTP 客户端调用；配套运行体独立为 localserve 项目（agent + hub 双 bin）。P1（Responses X1 透传）判定由既有 `use_reverse_proxy` 覆盖（流式/连接池/hop-by-hop 全具备），不新增件。（用户要求）
+
+- **用户视角**：agent 端 `HttpServer::tunnel("ws(s)://cloud/ws?token=...")`——构造器命名准确化（2026-12-14 主人要求：`new` 保留给真监听，隧道模式用 `tunnel`），地址以 ws:// 开头即零监听隧道模式，路由与挂载写法与本地监听完全一致（直接挂路由或 `use_reverse_proxy` 反代上游）；hub 端 `ctx.use_tunnel("/ws", |t| t.route(token, prefix))` 按 token 声明导出前缀，外部请求 `<hub><prefix>/<path>` 经隧道打到 agent 同路径（路径原样保留）；前缀已声明但 agent 离线回 502，未声明前缀不接管。（用户要求，写法即 todo_row.md 评审稿示例）
+- **帧协议**：控制帧 WS Text JSON（Hello{token,name}/HelloOk{prefixes}/HelloErr/Ping/Pong）；数据帧 WS Binary `[u64 stream_id BE][u8 flag][payload]`，FLAG_OPEN/DATA/END/CANCEL——一条 WS 连接复用任意条 HTTP/1.1 流，15s 心跳保活。（AI 演绎）
+- **hub 端**：`TunnelRegistry`（token→prefix 路由表 + 在线 agent 表）；管线内 `maybe_forward_tunneled` 最长前缀匹配在线 agent：OPEN+DATA+END 写入请求字节，读响应头后按 CL 收满或 chunked 增量解码（potato Stream body 自动补 chunked 封装，转发侧需还原为裸字节）为 Stream body 直泵。（AI 演绎）
+- **agent 端**：ws 地址分流进隧道入口（serve_http 自动 / `serve_tunnel` 显式）无限重连（1s 起指数退避至 30s，token 错误不重试）；OPEN 帧 → tokio duplex 接既有 HTTP/1.1 管线，`stream_pump` 双向搬运，异常 drop 发 CANCEL。（AI 演绎）
+- **并发模型（关键踩坑）**：TunnelStream 写侧经 `try_send` 入会话级写队列，会话循环 select 统一消费读帧/写帧/心跳——tokio WS `recv()` 等帧期间持有连接锁，fork 式独立泵任务与持锁等待互斥死锁（实测：hub 发帧成功、agent 处理成功、回包永不到达）；select 取消 recv 臂时锁随 future 释放，结构性无死锁。（AI 演绎，实测死锁案例）
+- **资源防护**：单会话并发流上限 64，OPEN 超限不进管线直回 503（文案 "Too Many Concurrent Tunnel Streams"，hub 按 CL 收满透传）；`use_tunnel` 与 `use_transfer_limit` 互斥——注册期 panic、限速晚于挂载由转发臂运行期回 500，同文案 "rate-limited stream does not support tunnel relay"（按流限速语义对 WS 复用流不成立）。（AI 演绎，2026-12-14 语义补齐）
+- **落点与 feature**：`potato/src/tunnel.rs`，feature `tunnel = ["std","websocket","dashmap"]`，full 集成员；serve_http 开头按 ws 地址分流进入隧道入口，serve_https/http2/http3 对 ws 地址拒绝启动（`HttpServer::is_tunnel_addr`）。（AI 演绎）
+- **测试与实测**：单测（帧往返/半帧/chunked 解码/地址解析/路由表/请求序列化）+ 集成 `test_tunnel.rs` 8 例（e2e GET/POST 透传、1.5MB 大 body 分帧完整、未声明前缀 404 不接管、离线 502、错 token 不重试、构造器 ws:// 校验）；验收四命令全绿。localserve 两 bin 实测：本机 hub+agent 三件套四路全通（models、chat 非流式 UTF-8 无损、chat SSE 流式、Responses API）；公网链路（外部 → CF/cloudflared → 家内 hub → WS 隧道 → agent → strata qwen4）四路全通。（AI 演绎，2026-12-13 实测）
 
 ## 已知事实
 

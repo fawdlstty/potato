@@ -207,7 +207,9 @@ impl ChatCompletionsClient {
                 })
                 .collect();
             body["tools"] = serde_json::Value::Array(tools);
-            body["tool_choice"] = serde_json::json!("auto");
+            // tool_choice 不显式下发（2026-12-13）：strata 引擎对该字段死锁
+            // （请求挂起无响应，当日 curl 对照实锤）。OpenAI 语义缺省即 "auto"，
+            // 省略与显式 "auto" 等价，对其余后端零影响。
         }
         match self.core.reasoning_effort {
             Some(effort) => {
@@ -295,6 +297,34 @@ impl ChatCompletionsClient {
             usage,
         })
     }
+
+    /// Runs one completion over the current message log in NON-streaming
+    /// mode (`stream: false`, single JSON reply with Content-Length). The
+    /// engine-safe alternative to [`Self::complete`] for backends whose
+    /// until-close SSE finalize stalls the connection after the last event
+    /// (2026-12-13 strata 实报：HTTP/1.0 SSE 流读完 `[DONE]` 后 handler
+    /// 收尾阻塞，后续请求全部排队饿死；非流式回复 handler 干净返回).
+    /// Usage/tools semantics and the message-log backfill match
+    /// [`Self::complete`].
+    pub async fn complete_nonstream(&mut self) -> Result<AssistantTurn, Error> {
+        let (url, body, headers) = self.build_request(false)?;
+        let mut response = send_request(&mut self.core.session, &url, body, headers).await?;
+        let text = read_checked_body(&mut response).await?;
+        let parsed = parse_response(&text)?;
+        // Message-log backfill mirrors [`Self::chat`]: tool replies log the
+        // invocations (a bare empty assistant entry would lose the call),
+        // text replies log the assistant content.
+        if !parsed.tool_calls.is_empty() {
+            self.core.log_assistant_tool_calls(parsed.tool_calls.clone());
+        } else {
+            self.core.push_assistant_message(parsed.content.clone());
+        }
+        Ok(AssistantTurn {
+            content: parsed.content,
+            tool_calls: parsed.tool_calls,
+            usage: parsed.usage,
+        })
+    }
 }
 
 /// One assistant turn produced by [`ChatCompletionsClient::complete`]: the
@@ -335,10 +365,12 @@ pub(crate) fn normalize_system_first(messages: Vec<ChatMessage>) -> Vec<ChatMess
 }
 
 /// A parsed non-streaming chat completion reply: text content plus any tool
-/// invocations (`message.tool_calls`).
+/// invocations (`message.tool_calls`) and the provider-reported usage when
+/// present (top-level `usage` object; ollama/strata report it per reply).
 pub(crate) struct ParsedReply {
     pub(crate) content: String,
     pub(crate) tool_calls: Vec<ToolCallData>,
+    pub(crate) usage: Option<StreamUsage>,
 }
 
 /// Extracts `choices[0].message` from a non-streaming response: text content
@@ -362,9 +394,16 @@ pub(crate) fn parse_response(text: &str) -> Result<ParsedReply, Error> {
             });
         }
     }
+    let usage = json.get("usage").filter(|usage| usage.is_object()).map(|usage| {
+        StreamUsage {
+            prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
+            completion_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
+        }
+    });
     Ok(ParsedReply {
         content,
         tool_calls,
+        usage,
     })
 }
 
@@ -930,7 +969,9 @@ mod tests {
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
-        assert_eq!(body["tool_choice"], "auto");
+        // tool_choice 不显式下发（2026-12-13 拍板：strata 引擎死锁），OpenAI
+        // 缺省即 auto，省略与显式等价
+        assert!(body.get("tool_choice").is_none(), "tool_choice must not be sent");
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");

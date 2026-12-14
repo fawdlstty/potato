@@ -594,7 +594,17 @@ async fn read_response_head_policy(
         .iter()
         .any(|t| content_type_matches(&content_type, t));
     let is_sse = is_sse_response(&res);
-    let force_uncapped = (force_stream || whitelist_hit) && (is_chunked || no_content_length);
+    // SSE content-type 但响应缺 Transfer-Encoding: chunked（HTTP/1.0
+    // until-close 载体，2026-12-13 strata 引擎实报：Python BaseHTTP 回
+    // `HTTP/1.0 200` + `Content-Type: text/event-stream` 无 chunked/无
+    // Content-Length——旧判定只认「SSE+chunked」，该形态既不流式也无
+    // Content-Length 可读，连接在响应头后被关闭，上游 LLM 端表现为请求
+    // cancelled、流空收场）。无 Content-Length 且 content-type 为 SSE 时
+    // 同样走流式；带 Content-Length 的 SSE 保持旧路径不动。
+    let sse_no_chunked =
+        !is_chunked && no_content_length && content_type_is_event_stream(&content_type);
+    let force_uncapped = (force_stream || whitelist_hit || sse_no_chunked)
+        && (is_chunked || no_content_length);
     let gunzip = policies.auto_decompress
         && res
             .get_header("Content-Encoding")
@@ -614,7 +624,8 @@ async fn read_response_head_policy(
                 _ = stream_chunked_body_to_channel(stream, body_buf, tx).await;
             });
         } else {
-            // 强制流式/白名单：无总量上限，chunked 与非 chunked 分支共用
+            // 强制流式/白名单/无 chunked SSE：无总量上限，chunked 与非
+            // chunked 分支共用（非 chunked = until-close 直转发）
             tokio::spawn(async move {
                 _ = stream_body_to_channel(stream, body_buf, tx, is_chunked).await;
             });
