@@ -1245,8 +1245,12 @@ impl Websocket {
         opts: WebsocketOptions,
     ) -> anyhow::Result<Self> {
         let mut sess = Session::new();
-        if let Some(cfg) = &opts.tls {
-            sess.set_tls_config(cfg.clone());
+        // TLS 配置仅在 tls feature 下生效（无加密构建整体跳过，不报错）
+        #[cfg(feature = "tls")]
+        {
+            if let Some(cfg) = &opts.tls {
+                sess.set_tls_config(cfg.clone());
+            }
         }
         if let Some(proxy) = &opts.proxy {
             sess.set_proxy_config(proxy.clone());
@@ -1732,7 +1736,10 @@ pub struct WebsocketOptions {
     pub permessage_deflate: Option<bool>,
     /// 请求子协议候选（按序）；响应未命中任一即报错
     pub protocols: Vec<String>,
-    /// TLS 配置（wss 生效；缺省 webpki-roots）
+    /// TLS 配置（wss 生效；缺省 webpki-roots）。无 tls feature 构建时
+    /// 字段整体剔除（wss 拨号退化为不支持 TLS 的路径），derive(Default)
+    /// 对 cfg 掉的字段自动适配
+    #[cfg(feature = "tls")]
     pub tls: Option<crate::client::ClientTlsConfig>,
     /// HTTP 正向代理（wss 走 CONNECT 隧道叠加 TLS，ws 走明文代理）
     pub proxy: Option<crate::client::ProxyConfig>,

@@ -1,6 +1,6 @@
 [package]
 name = "potato"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -32,7 +32,7 @@ httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "pkcs8"], optional = true }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "rand_core"], optional = true }
-potato-macro = { version = "0.5.5", path = "../potato-macro" }
+potato-macro = { version = "0.5.6", path = "../potato-macro" }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic"], optional = true }
 ring = { version = "0.17", optional = true }
 linkme = { version = "0.3.37" }
@@ -45,6 +45,8 @@ rustls-pki-types = { version = "1.15.1", optional = true }
 rustls-webpki = { version = "0.103.15", default-features = false, features = ["std"], optional = true }
 serde = { version = "1.0.229", optional = true, features = ["derive"] }
 serde_json = { version = "1.0.151", optional = true, features = ["preserve_order"] }
+sha1 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 smallstr = { version = "0.3.1", optional = true }
 strum = { version = "0.28.0", features = ["derive"], optional = true }
 tokio = { version = "1.53.1", features = [
@@ -68,6 +70,7 @@ dashmap = { version = "6.2.1", optional = true }
 h2 = { version = "0.4.19", optional = true }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
+hmac = { version = "0.13.0", default-features = false }
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio"], optional = true }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"], optional = true }
 instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls"], optional = true }
@@ -102,7 +105,7 @@ libc = "0.2"
 windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_IO"] }
 
 [build-dependencies]
-potato-build = { version = "0.5.5", path = "../potato-build" }
+potato-build = { version = "0.5.6", path = "../potato-build" }
 
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"] }

@@ -1,4 +1,4 @@
-#![cfg(feature = "signatures")]
+#![cfg(all(feature = "signatures", any(feature = "aws-lc", feature = "ring")))]
 //! HTTP Message Signatures（RFC 9421）回归测试：Ed25519 / P-256 签名
 //! roundtrip、篡改检测、时间窗口、RFC 8941 畸形输入健壮性。纯单测，
 //! 不起 HTTP 服务。

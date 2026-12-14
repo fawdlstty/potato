@@ -254,6 +254,17 @@ impl ClientTlsConfig {
     }
 }
 
+/// 非 tls 构建形态下的私有占位配置：让内部管线签名（connect_host /
+/// connect_host_via_proxy / SessionImpl::connect_opts 参数与 Session.tls
+/// 字段）在 tls 关闭时同样成立，调用点无需按 feature 分叉。pub(crate)
+/// 而非 pub——占位类型不得进入公共接口（E0446）；公共 TLS 面（本类型
+/// 真身与 Session::with_tls_config / set_tls_config）一律由
+/// `#[cfg(feature = "tls")]` 剔除。此形态下 TLS 功能整体缺席：
+/// use_ssl=true 在运行时返回"TLS 功能未启用"错误。
+#[cfg(not(feature = "tls"))]
+#[derive(Clone, Default)]
+pub(crate) struct ClientTlsConfig;
+
 /// 构建校验 webpki-roots 的默认客户端 TLS 配置（alpn 可选：h1 空 / h2 / h3）
 #[cfg(feature = "tls")]
 fn client_tls_config(alpn_protocols: Vec<Vec<u8>>) -> tokio_rustls::rustls::ClientConfig {
@@ -402,7 +413,9 @@ async fn connect_host(
             connect_host_tls(host, port, &[], tls_cfg, connect_timeout).await?,
         )),
         #[cfg(not(feature = "tls"))]
-        true => Err(anyhow!("unsupported tls during non-tls build"))?,
+        true => Err(anyhow!(
+            "TLS 功能未启用：需启用 tls feature 与 aws-lc/ring 加密后端之一"
+        ))?,
         false => {
             let tcp_stream = connect_tcp_with_timeout(host, port, connect_timeout).await?;
             Ok(HttpStream::from_tcp(tcp_stream))
@@ -477,7 +490,9 @@ async fn connect_host_via_proxy(
             connect_https_via_proxy(proxy, host, port, tls_cfg, connect_timeout).await?,
         )),
         #[cfg(not(feature = "tls"))]
-        true => Err(anyhow!("unsupported tls during non-tls build"))?,
+        true => Err(anyhow!(
+            "TLS 功能未启用：需启用 tls feature 与 aws-lc/ring 加密后端之一"
+        ))?,
         false => {
             let tcp = connect_tcp_with_timeout(&proxy.host, proxy.port, connect_timeout).await?;
             Ok(HttpStream::from_tcp(tcp))
@@ -1192,12 +1207,14 @@ impl Session {
     }
 
     /// 配置客户端 TLS（自定义根 CA / mTLS / 跳过校验 / ALPN 覆盖）
+    #[cfg(feature = "tls")]
     pub fn with_tls_config(mut self, config: ClientTlsConfig) -> Self {
         self.tls = Some(config);
         self
     }
 
     /// 就地设置客户端 TLS 配置
+    #[cfg(feature = "tls")]
     pub fn set_tls_config(&mut self, config: ClientTlsConfig) {
         self.tls = Some(config);
     }

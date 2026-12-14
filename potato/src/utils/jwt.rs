@@ -3,7 +3,8 @@
 //! 版本的唯一根因；2026-12-04 拍板自研移除）。
 //!
 //! - 固定 header `{"alg":"HS256","typ":"JWT"}`；base64url 无 padding；
-//! - 签名经 [`crate::crypto::hmac_sha256`]（aws-lc / ring 双后端通吃）；
+//! - 签名经 [`crate::crypto::hmac_sha256`]（aws-lc / ring 后端或
+//!   RustCrypto 兜底实现，输出一致）；
 //! - 验签为常数时间比对（防时序侧信道）；
 //! - 语义对齐 `jsonwebtoken::Validation::default()`：`exp`（NumericDate
 //!   秒）默认必填且校验、leeway 60 秒、`iat`/`nbf` 不校验（与使用面一致）。

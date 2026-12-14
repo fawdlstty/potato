@@ -3,14 +3,31 @@
 // 加密后端互斥守门（2026-12-04 拍板）：aws-lc 与 ring 二选一。
 #[cfg(all(feature = "aws-lc", feature = "ring"))]
 compile_error!("features `aws-lc` and `ring` are mutually exclusive");
-// std 树必经 crypto.rs，无后端无法编译；no_std lite 不受影响。
-#[cfg(
-    all(
-        feature = "std",
-        not(any(feature = "aws-lc", feature = "ring")),
-    )
-)]
-compile_error!("select a crypto backend: feature `aws-lc` (default) or `ring`");
+// 后端可用性（2026-12-14 拍板）：std 树允许无加密后端编译——SSL/TLS
+// 能力整体缺席（禁用而非报错）；依赖 SSL 的 feature 在两后端均未启用
+// 时显式报错引导选后端（下面 10 条，每个 feature 一条）；非 SSL 原语
+// （sha1/sha256/hmac-sha256）由 crypto.rs 内 RustCrypto 纯 Rust 实现
+// 兜底，websocket 握手 / jwt / 媒体鉴权 / token 哈希继续可用。
+#[cfg(all(feature = "tls", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `tls` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "http2", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `http2` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "grpc", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `grpc` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "http3", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `http3` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "webtransport", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `webtransport` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "masque", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `masque` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "dns", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `dns` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "doq", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `doq` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "acme", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `acme` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "webrtc", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `webrtc` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
 
 extern crate alloc;
 

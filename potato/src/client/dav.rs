@@ -15,7 +15,12 @@
 
 use anyhow::anyhow;
 
-use super::{ClientTlsConfig, Session};
+/// 公共 TLS 面：webdav feature 不蕴含 tls，ClientTlsConfig 仅在 tls
+/// 构建形态存在（真身为 `super::ClientTlsConfig` 公开定义，非 tls 形态
+/// 是 super 内部 pub(crate) 占位、不得进入公共接口）
+#[cfg(feature = "tls")]
+use super::ClientTlsConfig;
+use super::Session;
 use crate::{HttpMethod, Headers, HttpResponse, HttpResponseBody};
 
 /// PROPFIND 的 Depth 语义
@@ -106,6 +111,7 @@ impl DavClient {
     }
 
     /// 配置客户端 TLS（https 目标的自签名/内网 CA 场景）
+    #[cfg(feature = "tls")]
     pub fn with_tls_config(mut self, config: ClientTlsConfig) -> Self {
         self.sess = self.sess.with_tls_config(config);
         self

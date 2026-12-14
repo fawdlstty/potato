@@ -8,6 +8,13 @@
 //!   （rustls ring provider 无 PQC kx 与 ML-DSA 验签，需 TLS 层 PQC 必须
 //!   用 aws-lc 后端）。
 //!
+//! 无加密后端模式（2026-12-14 拍板）：std 树在 `aws-lc` 与 `ring` 均未
+//! 启用时必须编译通过——通用原语四函数（`sha1` / `sha1_parts` /
+//! `sha256` / `hmac_sha256`）回落 RustCrypto 纯 Rust 实现（sha1 / sha2 /
+//! hmac 三 crate，输出字节与后端实现一致）；TLS provider、ML-KEM /
+//! ML-DSA 与非对称签名随后端整体缺席（禁用而非报错），依赖 SSL 的
+//! feature 由 lib.rs 的 compile_error 引导选后端。
+//!
 //! 公共 API 双后端同名同签名。原语层（digest/hmac/signature）两库为 API
 //! fork、同名同形直通；ML 段字节形态（dk expanded / ek 与公钥原始字节 /
 //! seed→密钥派生 / 签名与密文互通）由跨后端静态向量测试钉死
@@ -37,53 +44,131 @@ pub use aws_lc_rs;
 #[cfg(feature = "ring")]
 pub use ring;
 
+// ---------------------------------------------------------------------------
+// 通用原语（SHA-1 / SHA-256 / HMAC-SHA256）双路径实现：后端在（aws-lc /
+// ring）经 `backend` fork 同形 API；后端不在回落 RustCrypto 纯 Rust 实现
+// （sha1 / sha2 / hmac，no_std 兼容）。两路径输出字节一致，公共函数
+// 签名不变。
+// ---------------------------------------------------------------------------
+
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
+mod primitives {
+    use super::backend;
+
+    pub(super) fn sha1(data: &[u8]) -> [u8; 20] {
+        let d = backend::digest::digest(&backend::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+        let mut out = [0u8; 20];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+
+    pub(super) fn sha1_parts(parts: &[&[u8]]) -> [u8; 20] {
+        let mut ctx = backend::digest::Context::new(&backend::digest::SHA1_FOR_LEGACY_USE_ONLY);
+        for p in parts {
+            ctx.update(p);
+        }
+        let d = ctx.finish();
+        let mut out = [0u8; 20];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+
+    pub(super) fn sha256(data: &[u8]) -> [u8; 32] {
+        let d = backend::digest::digest(&backend::digest::SHA256, data);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+
+    pub(super) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+        let hmac_key = backend::hmac::Key::new(backend::hmac::HMAC_SHA256, key);
+        let tag = backend::hmac::sign(&hmac_key, message);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
+}
+
+#[cfg(not(any(feature = "aws-lc", feature = "ring")))]
+mod primitives {
+    use hmac::{Hmac, KeyInit as _, Mac as _};
+    use sha1::Digest as _;
+    use sha2::Digest as _;
+
+    pub(super) fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut h = sha1::Sha1::new();
+        h.update(data);
+        let d = h.finalize();
+        let mut out = [0u8; 20];
+        out.copy_from_slice(d.as_slice());
+        out
+    }
+
+    pub(super) fn sha1_parts(parts: &[&[u8]]) -> [u8; 20] {
+        let mut h = sha1::Sha1::new();
+        for p in parts {
+            h.update(p);
+        }
+        let d = h.finalize();
+        let mut out = [0u8; 20];
+        out.copy_from_slice(d.as_slice());
+        out
+    }
+
+    pub(super) fn sha256(data: &[u8]) -> [u8; 32] {
+        let mut h = sha2::Sha256::new();
+        h.update(data);
+        let d = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_slice());
+        out
+    }
+
+    pub(super) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+        type HmacSha256 = Hmac<sha2::Sha256>;
+        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
+        mac.update(message);
+        let tag = mac.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(tag.as_slice());
+        out
+    }
+}
+
 /// 计算 SHA-1 摘要（20 字节；仅用于 WebSocket RFC 6455 等协议强制要求场景）。
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let d = backend::digest::digest(&backend::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
-    let mut out = [0u8; 20];
-    out.copy_from_slice(d.as_ref());
-    out
+    primitives::sha1(data)
 }
 
 /// 分段计算 SHA-1 摘要（20 字节）。
 pub fn sha1_parts(parts: &[&[u8]]) -> [u8; 20] {
-    let mut ctx = backend::digest::Context::new(&backend::digest::SHA1_FOR_LEGACY_USE_ONLY);
-    for p in parts {
-        ctx.update(p);
-    }
-    let d = ctx.finish();
-    let mut out = [0u8; 20];
-    out.copy_from_slice(d.as_ref());
-    out
+    primitives::sha1_parts(parts)
 }
 
 /// 计算 SHA-256 摘要（32 字节）。
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let d = backend::digest::digest(&backend::digest::SHA256, data);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(d.as_ref());
-    out
+    primitives::sha256(data)
 }
 
 /// 计算 HMAC-SHA256（32 字节）。
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let hmac_key = backend::hmac::Key::new(backend::hmac::HMAC_SHA256, key);
-    let tag = backend::hmac::sign(&hmac_key, message);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(tag.as_ref());
-    out
+    primitives::hmac_sha256(key, message)
 }
 
 // ---------------------------------------------------------------------------
-// Ed25519 / ECDSA P-256 验证公钥（经典算法，与 ML-DSA 验证面同构）
+// Ed25519 / ECDSA P-256 验证公钥（经典算法，与 ML-DSA 验证面同构）：
+// 仅加密后端可用（2026-12-14 拍板）——非对称签名/验证属后端独占能力，
+// 无后端构建随 signatures 非对称签名面整体缺席（禁用而非报错）
 // ---------------------------------------------------------------------------
 
 /// Ed25519 验证公钥（32 字节原始形态）。
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 #[derive(Clone, Debug)]
 pub struct Ed25519PublicKey {
     bytes: [u8; 32],
 }
 
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 impl Ed25519PublicKey {
     /// 从 32 字节原始公钥构造。
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
@@ -108,11 +193,13 @@ impl Ed25519PublicKey {
 
 /// P-256 验证公钥（SEC1 点形态：未压缩 65 / 压缩 33 字节；64 字节裸 X||Y
 /// 构造时自动补 `0x04` 前缀归一为未压缩形态）。
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 #[derive(Clone, Debug)]
 pub struct P256PublicKey {
     sec1: Vec<u8>,
 }
 
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 impl P256PublicKey {
     /// 从 SEC1（65/33 字节）或裸 X||Y（64 字节）公钥字节构造。
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
@@ -1268,7 +1355,31 @@ mod tls_provider {
     }
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "tls", any(feature = "aws-lc", feature = "ring")))]
+pub use tls_provider::{
+    crypto_provider, default_crypto_provider_arc, install_default_crypto_provider,
+};
+
+// 无后端占位（tls 开、aws-lc/ring 均未启用）：仅为保持符号可解析，让
+// lib.rs 的 compile_error 门成为唯一错误；provider 构造实际不可达。
+#[cfg(all(feature = "tls", not(any(feature = "aws-lc", feature = "ring"))))]
+mod tls_provider {
+    use tokio_rustls::rustls::crypto::CryptoProvider;
+
+    pub fn crypto_provider() -> CryptoProvider {
+        unreachable!("TLS feature requires a crypto backend (aws-lc or ring)")
+    }
+
+    pub fn install_default_crypto_provider() {
+        unreachable!("TLS feature requires a crypto backend (aws-lc or ring)")
+    }
+
+    pub fn default_crypto_provider_arc() -> std::sync::Arc<CryptoProvider> {
+        unreachable!("TLS feature requires a crypto backend (aws-lc or ring)")
+    }
+}
+
+#[cfg(all(feature = "tls", not(any(feature = "aws-lc", feature = "ring"))))]
 pub use tls_provider::{
     crypto_provider, default_crypto_provider_arc, install_default_crypto_provider,
 };

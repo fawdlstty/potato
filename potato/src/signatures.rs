@@ -47,15 +47,25 @@
 //! 解析健壮性：RFC 8941 parser 为手写字节级子集实现（dictionary /
 //! inner list / 参数 / 字符串转义 / 整数 / token / byte sequence），全程
 //! 无 unwrap、无越界索引，畸形输入一律返回错误。
+//!
+//! 后端可用性（2026-12-14 拍板）：非对称签名/验签面（`SigningKey` /
+//! `VerifyingKey` / `sign_request` / `verify_request`）属后端独占能力，
+//! 仅 `aws-lc` 或 `ring` 启用时编译，无加密后端构建整体缺席（禁用而非
+//! 报错）；RFC 8941 解析/序列化与 Content-Digest 的 sha-256 计算不依赖
+//! 后端（sha-256 由 RustCrypto 纯 Rust 实现兜底），保留编译。
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_PAD_INDIFFERENT};
 use base64::Engine;
+
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 use std::sync::Arc;
 
 // 加密后端库别名（aws-lc / ring 双后端同形 API，见 crate::crypto 模块文档）
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 use crate::crypto::backend;
 
 /// 签名密钥（Ed25519、ECDSA P-256 或 ML-DSA-44/65/87）。
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 #[derive(Clone)]
 pub enum SigningKey {
     Ed25519(Arc<backend::signature::Ed25519KeyPair>),
@@ -64,6 +74,7 @@ pub enum SigningKey {
 }
 
 /// 验证密钥（与 [`SigningKey`] 同构）。
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 #[derive(Clone)]
 pub enum VerifyingKey {
     Ed25519(crate::crypto::Ed25519PublicKey),
@@ -71,6 +82,7 @@ pub enum VerifyingKey {
     MlDsa(crate::crypto::MlDsaPublicKey),
 }
 
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 impl VerifyingKey {
     /// 从标准 base64（含 padding）编码的 32 字节 Ed25519 公钥构造。
     pub fn from_ed25519_public_base64(s: &str) -> anyhow::Result<Self> {
@@ -122,6 +134,7 @@ impl VerifyingKey {
     }
 }
 
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 impl SigningKey {
     /// 从 32 字节种子构造 Ed25519 密钥。
     pub fn from_ed25519_seed(seed: &[u8; 32]) -> anyhow::Result<Self> {
@@ -325,6 +338,7 @@ const HEADER_SIG: &str = "Signature";
 /// - covered components 含 `content-digest` 时自动重算并覆盖该头
 ///   （sha-256，RFC 9530 形态）；
 /// - `params.alg` 为空串时按密钥类型自动补全；与密钥类型不符时报错。
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 pub fn sign_request(
     req: &mut crate::HttpRequest,
     key: &SigningKey,
@@ -392,6 +406,7 @@ pub fn sign_request(
 /// 第一个匹配标签）→ created/expires 时间窗口 → alg 与密钥类型一致性 →
 /// covered components 可解析 → content-digest（如覆盖）与 body 比对 →
 /// 重算签名基验签。成功返回 `(keyid, covered components)`（均已小写化）。
+#[cfg(any(feature = "aws-lc", feature = "ring"))]
 pub fn verify_request(
     req: &crate::HttpRequest,
     key: &VerifyingKey,

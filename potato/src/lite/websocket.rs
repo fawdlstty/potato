@@ -321,8 +321,8 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn compute_ws_accept(ws_key: &str) -> String {
-    // std 构建统一走 aws-lc-rs（crate::crypto）；no_std lite 无 aws-lc
-    // （aws-lc-rs 官方不支持 no_std），握手摘要退化为内联 SHA-1（仅
+    // std 构建走 crate::crypto::sha1_parts（aws-lc / ring 后端或 RustCrypto
+    // 兜底实现）；no_std lite 无 std 树，握手摘要退化为内联 SHA-1（仅
     // RFC 6455 魔数常数，无其他加密面）
     #[cfg(feature = "std")]
     {
