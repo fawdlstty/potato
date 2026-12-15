@@ -85,6 +85,13 @@ pub mod a2a;
 #[cfg(feature = "mercure")]
 pub mod mercure;
 
+/// Git smart HTTP 服务端面（feature = "git"）：`#[git_clone]` /
+/// `#[git_push]` 宏（宏名即操作语义，handler 返回 `GitRepo`）+ v0 协议
+/// 引擎（info/refs 广告 + upload-pack 打包流式响应），gitoxide 底层
+/// 积木承担对象库与 pack 生成
+#[cfg(feature = "git")]
+pub mod git;
+
 #[cfg(feature = "tus")]
 pub mod tus;
 

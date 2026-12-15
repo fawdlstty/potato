@@ -27,6 +27,15 @@ aws-lc-rs = { version = "1.19.0", optional = true }
 base64 = { version = "0.23.1", optional = true, default-features = false }
 chrono = { version = "0.4.45", optional = true, default-features = false, features = ["clock", "std"] }
 flate2 = { version = "1.1.10", optional = true }
+gix-hash = { version = "0.29.0", optional = true, default-features = false, features = ["sha1"] }
+gix-object = { version = "0.67.0", optional = true, default-features = false, features = ["sha1"] }
+gix-odb = { version = "0.88.0", optional = true, default-features = false, features = ["sha1"] }
+gix-pack = { version = "0.78.0", optional = true, default-features = false, features = ["generate", "streaming-input", "sha1"] }
+# gix-parallel 仅以 feature 传播形态引入：`parallel` feature 决定 OwnShared
+# 为 Arc（否则 Rc，spawn_blocking 无法跨线程），pack 管线必须在 blocking
+# 线程池执行
+gix-parallel = { version = "0.50.2", optional = true, default-features = false, features = ["parallel"] }
+gix-utils = { version = "0.5.3", optional = true, default-features = false }
 http = { version = "1.5.0", optional = true }
 httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
@@ -108,6 +117,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Wi
 potato-build = { version = "0.5.6", path = "../potato-build" }
 
 [dev-dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem"] }
 time = "0.3.55"
 h3 = { version = "0.0.8" }
@@ -182,6 +192,7 @@ metrics = ["std"]
 jsonrpc = ["std"]
 graphql = ["std", "websocket"]
 webfinger = ["std"]
+git = ["std", "dep:gix-hash", "dep:gix-object", "dep:gix-odb", "dep:gix-pack", "dep:gix-parallel", "dep:gix-utils"]
 dns = ["std", "tls"]
 doq = ["dns", "dep:quinn"]
 ai = ["std"]
@@ -246,6 +257,7 @@ full = [
     "tus",
     "tunnel",
     "signatures",
+    "git",
     "media",
     "flv",
     "hls",

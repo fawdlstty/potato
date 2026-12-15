@@ -1983,6 +1983,205 @@ fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     .into()
 }
 
+/// Git smart HTTP 读面端点标注（feature = "std"，todo_git.md 方案 A）：
+/// 覆盖该模板前缀下 upload-pack 的全部请求形态
+/// （`GET <仓>/info/refs?service=git-upload-pack` 广告 +
+/// `POST <仓>/git-upload-pack` 打包流式应答），协议引擎在 potato::git
+/// 库内，handler 只描述「鉴权 + 开仓」：返回 `anyhow::Result<GitRepo>`——
+/// Ok 即认可放行（框架接管广告/pack 协议面），Err 即拒绝（无凭据 → 401
+/// 弹凭据重试，带凭据仍拒 → 404 与不存在同形）；URL 查询参数（`?service=`
+/// 等）不注入 handler，经 `req` 的 query 直接读取。
+///
+/// ```ignore
+/// #[potato::git_clone("/{username}/{reponame}.git")]
+/// async fn serve_git_clone(
+///     req: &mut potato::HttpRequest,
+///     username: String,
+///     reponame: String,
+/// ) -> anyhow::Result<potato::GitRepo> {
+///     let Some((user, pass)) = req.basic_auth_credentials() else {
+///         anyhow::bail!("未携带凭据");
+///     };
+///     check_account(&user, &pass)?;
+///     potato::GitRepo::open(format!("./repos/{username}/{reponame}.git"))
+/// }
+/// ```
+///
+/// 路径模板特例：末段允许「参数 + 字面后缀」形态（`{reponame}.git`，
+/// `.git` 是 git 托管惯例不是业务段）；该特例只在 git 家族宏内部处理，
+/// 通用路由宏「参数占满整段」规则不变。注入的路径参数值已剥字面后缀。
+/// 标注面经 `use_handlers()` 随宏路由统一收编，无 git 专属挂载。
+#[cfg(feature = "std")]
+#[proc_macro_attribute]
+pub fn git_clone(attr: TokenStream, input: TokenStream) -> TokenStream {
+    git_route_macro(attr.into(), input.into(), "Clone").into()
+}
+
+/// Git smart HTTP 写面端点标注（feature = "std"）：覆盖 receive-pack
+/// 形态（`GET <仓>/info/refs?service=git-receive-pack` 广告 +
+/// `POST <仓>/git-receive-pack` 收包）。**挂上即允许推送**——写授权在
+/// push handler 里判，只有可写账户返回 Ok。handler 形态与 [`git_clone`]
+/// 完全同构（读写差异由宏名表达），同模板可并存。
+#[cfg(feature = "std")]
+#[proc_macro_attribute]
+pub fn git_push(attr: TokenStream, input: TokenStream) -> TokenStream {
+    git_route_macro(attr.into(), input.into(), "Push").into()
+}
+
+/// [`git_clone`] / [`git_push`] 属性宏展开主体。
+fn git_route_macro(
+    attr: proc_macro2::TokenStream,
+    input: proc_macro2::TokenStream,
+    op: &str,
+) -> proc_macro2::TokenStream {
+    let root_fn =
+        syn::parse2::<syn::ItemFn>(input).expect("#[git_clone]/#[git_push] must annotate a function");
+    if root_fn
+        .sig
+        .inputs
+        .iter()
+        .any(|arg| matches!(arg, syn::FnArg::Receiver(_)))
+    {
+        panic!("#[git_clone]/#[git_push] does not support controller methods (&self)");
+    }
+    if root_fn.sig.asyncness.is_none() {
+        panic!("#[git_clone]/#[git_push] handler must be `async fn`");
+    }
+    let route_path = parse_route_path_attr(attr);
+    if route_path.is_empty() {
+        panic!(
+            "`path` argument is required, e.g. #[potato::git_clone(\"/{{username}}/{{reponame}}.git\")]"
+        );
+    }
+    if !route_path.starts_with('/') {
+        panic!("route path must start with '/'");
+    }
+    // 模板校验（与运行期 git 分发器 parse_git_template 同规则）：每段
+    // `{name}` 或 `{name}+字面后缀`；段名必须与 handler 参数对应。
+    let template_params: Vec<String> = route_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let inner = seg.strip_prefix('{').unwrap_or_else(|| {
+                panic!(
+                    "git route path segments must be parameters, e.g. /{{username}}/{{reponame}}.git (got segment `{seg}`)"
+                )
+            });
+            let (name, _) = inner.split_once('}').unwrap_or_else(|| {
+                panic!("git route path segment `{seg}` missing closing brace")
+            });
+            if name.is_empty() || name.contains('{') {
+                panic!("invalid git route path segment `{seg}`");
+            }
+            name.to_string()
+        })
+        .collect();
+
+    let fn_ident = &root_fn.sig.ident;
+    let mut param_lets: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut call_args: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut has_req = false;
+    for arg in root_fn.sig.inputs.iter() {
+        let syn::FnArg::Typed(arg) = arg else {
+            continue;
+        };
+        let pat_str = arg.pat.to_token_stream().to_string();
+        let arg_name = pat_str.strip_prefix("mut ").unwrap_or(&pat_str).to_string();
+        let ty_str = arg.ty.to_token_stream().to_string().type_simplify();
+        let ident = Ident::new(&arg_name, Span::call_site());
+        if ty_str == "& mut HttpRequest" {
+            has_req = true;
+            call_args.push(quote! { req });
+        } else if ARG_TYPES.contains(ty_str.as_str()) {
+            if !template_params.contains(&arg_name) {
+                panic!(
+                    "#[git_clone]/#[git_push] parameter `{arg_name}` of type `{ty_str}` is not declared in route template `{route_path}`; git handlers only receive `&mut HttpRequest` and path parameters"
+                );
+            }
+            if ty_str == "String" {
+                param_lets.push(quote! {
+                    let #ident: String = match req.path_param(#arg_name) {
+                        Some(v) => v.into_owned(),
+                        None => return potato::HttpResponse::bad_request(format!("miss arg: {}", #arg_name)),
+                    };
+                });
+            } else {
+                let arg_ty = &arg.ty;
+                param_lets.push(quote! {
+                    let #ident: #arg_ty = match req.path_param(#arg_name) {
+                        Some(v) => match v.parse() {
+                            Ok(parsed) => parsed,
+                            Err(_) => return potato::HttpResponse::bad_request(
+                                format!("arg[{}] is not {} type", #arg_name, #ty_str),
+                            ),
+                        },
+                        None => return potato::HttpResponse::bad_request(format!("miss arg: {}", #arg_name)),
+                    };
+                });
+            }
+            call_args.push(quote! { #ident });
+        } else {
+            panic!(
+                "#[git_clone]/#[git_push] unsupported parameter `{arg_name}` of type `{ty_str}` (expect `&mut HttpRequest` or path parameters declared in the route template)"
+            );
+        }
+    }
+    if !has_req {
+        panic!(
+            "#[git_clone]/#[git_push] handler requires a `&mut potato::HttpRequest` parameter (auth state is read from the request)"
+        );
+    }
+
+    // 返回类型校验：`anyhow::Result<GitRepo>`（Ok 放行 / Err 拒绝）。
+    let ret_str = match &root_fn.sig.output {
+        syn::ReturnType::Default => String::new(),
+        syn::ReturnType::Type(_, ty) => ty.to_token_stream().to_string().type_simplify(),
+    };
+    let ret_inner = strip_result_shell(&ret_str);
+    if ret_inner != Some("GitRepo") {
+        panic!(
+            "#[git_clone]/#[git_push] return type must be `anyhow::Result<GitRepo>`, got `{}`",
+            if ret_str.is_empty() { "()" } else { &ret_str }
+        );
+    }
+
+    let wrapper_ident = format_ident!("__potato_git_wrapper_{}", fn_ident);
+    let op_ident = Ident::new(op, Span::call_site());
+    let serve_call = match op {
+        "Clone" => quote! { potato::git::serve_upload_pack(req, __potato_repo).await },
+        "Push" => quote! { potato::git::serve_receive_pack(req, __potato_repo).await },
+        _ => unreachable!(),
+    };
+    quote! {
+        #root_fn
+
+        #[doc(hidden)]
+        fn #wrapper_ident(
+            req: &mut potato::HttpRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = potato::HttpResponse> + Send + '_>>
+        {
+            Box::pin(async move {
+                #(#param_lets)*
+                let __potato_repo = match #fn_ident(#(#call_args),*).await {
+                    std::result::Result::Ok(repo) => repo,
+                    std::result::Result::Err(err) => {
+                        return potato::git::auth_reject_response(req, err);
+                    }
+                };
+                #serve_call
+            })
+        }
+
+        potato::inventory::submit! {
+            potato::git::GitRouteFlag {
+                path: #route_path,
+                op: potato::git::GitOp::#op_ident,
+                handler: #wrapper_ident,
+            }
+        }
+    }
+}
+
 /// HLS 直播声明式挂载标注（feature = "std" + potato `hls`；写了即挂载，
 /// `HttpServer::serve()` 自动装配，configure 零手挂）：
 ///

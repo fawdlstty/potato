@@ -127,6 +127,7 @@ fn graphql_impl(item: syn::ItemImpl, all_mutations: bool) -> proc_macro2::TokenS
 
     let desc_static = gen_mutation_desc(&method_metas);
     let exec_arms = gen_mutation_exec_arms(ty, &method_metas);
+    let mutation_client_macros = gen_mutation_client_macros(ty, &method_metas);
 
     let mut out_item = item.clone();
     // 剥除已收集的方法级 #[mutation] 标记（原 impl 块干净透传）
@@ -184,6 +185,8 @@ fn graphql_impl(item: syn::ItemImpl, all_mutations: bool) -> proc_macro2::TokenS
                 })
             }
         }
+
+        #mutation_client_macros
     }
 }
 
@@ -644,6 +647,30 @@ fn graphql_struct(item: syn::ItemStruct) -> proc_macro2::TokenStream {
     let stream_arms = metas.iter().map(gen_stream_arm);
 
     let builder = gen_builder_macro(struct_name, &metas);
+    let client_query_macro = gen_client_query_macro(struct_name, &struct_name_str);
+
+    // 字段同名只读访问器（方法与字段分属不同 namespace 可共存）：客户端
+    // 反序列化产物字段恒为 Value 态，直读内值；服务端惰性态误读 panic。
+    let accessors = metas.iter().map(|f| {
+        let ident = &f.ident;
+        let ty = &f.ty;
+        let name = &f.name;
+        let doc = format!(
+            "字段 `{name}` 已物化值的只读访问（客户端反序列化产物直读；服务端惰性态 panic）。"
+        );
+        let lazy_panic = format!(
+            "field `{name}` read on a non-materialized (server-side lazy) value"
+        );
+        quote! {
+            #[doc = #doc]
+            pub fn #ident(&self) -> &#ty {
+                match &self.#ident {
+                    potato::graphql::Field::Value(__v) => __v,
+                    _ => panic!(#lazy_panic),
+                }
+            }
+        }
+    });
 
     let struct_attrs = &item.attrs;
     let struct_vis = &item.vis;
@@ -752,6 +779,159 @@ fn graphql_struct(item: syn::ItemStruct) -> proc_macro2::TokenStream {
         }
 
         #builder
+
+        impl #struct_name {
+            #(#accessors)*
+        }
+
+        #client_query_macro
+    }
+}
+
+/// 客户端查询 DSL 宏生成：`XxxQuery!`（结构名 + Query，与 XxxBuilder!
+/// 同构词法）。宏体在调用点展开——非 metavariable 的结构名按调用点作用
+/// 域解析，跨模块使用需 `use 模块::{Xxx, XxxQuery};` 双导入。四臂语法
+/// （端点路径由 `GraphqlClient` 方法首参携带，宏产物不带路径；mutation
+/// 由 impl 展开生成的每方法宏承担，见 `gen_mutation_client_macros`）：
+///
+/// - `XxxQuery!()`                        → query（全字段选择集）
+/// - `XxxQuery!(id: 1, role: role)`       → query + variables
+/// - `XxxQuery!(tick)`                    → subscription（Stream 字段）
+/// - `XxxQuery!(tick, limit: 5)`          → subscription + variables
+fn gen_client_query_macro(
+    struct_name: &syn::Ident,
+    struct_name_str: &str,
+) -> proc_macro2::TokenStream {
+    let macro_name = syn::Ident::new(&format!("{struct_name_str}Query"), struct_name.span());
+    let macro_mod = format_ident!(
+        "__{}_potato_query_macro",
+        struct_name.to_string().to_lowercase()
+    );
+    let doc = format!(
+        "客户端查询 DSL 宏（与 `{struct_name_str}` 共生，`#[potato::graphql]` 顺带生成）：\
+         参数值直接内联，返回 `GqlCall` 供 `GraphqlClient::query/subscribe` 使用\
+         （端点路径为方法首参）。\
+         注意：宏体内结构名按调用点作用域解析，跨模块需 `use 模块::{{ {struct_name_str}, {macro_name} }};` 双导入。"
+    );
+    quote! {
+        #[doc = #doc]
+        #[allow(unused_macros)]
+        mod #macro_mod {
+            // 与 XxxBuilder! 同款私有子模块舞步：宏与同名 type 分属不同 ns，
+            // 但裸名 pub use 先解析到 type ns 撞 E0255；子模块内转让每步
+            // use 均为路径解析（子模块内无同名 type），跨模块双导入全通。
+            macro_rules! #macro_name {
+                // query 无参：根对象全字段选择集
+                () => {
+                    potato::graphql::client::compose_query(
+                        &<#struct_name as potato::graphql::GraphqlObject>::GQL_DESC,
+                        ::std::vec::Vec::new(),
+                    )
+                };
+                // query 带参（值直接内联 → variables 信封）
+                ($($n:ident : $v:expr),* $(,)?) => {
+                    potato::graphql::client::compose_query(
+                        &<#struct_name as potato::graphql::GraphqlObject>::GQL_DESC,
+                        ::std::vec![
+                            $((::std::stringify!($n), potato::graphql::client::__inline(&$v))),*
+                        ],
+                    )
+                };
+                // subscription 无参（Stream 字段即订阅源）
+                ($f:ident) => {
+                    potato::graphql::client::compose_sub(
+                        &<#struct_name as potato::graphql::GraphqlObject>::GQL_DESC,
+                        ::std::stringify!($f),
+                        ::std::vec::Vec::new(),
+                    )
+                };
+                // subscription 带参
+                ($f:ident, $($n:ident : $v:expr),* $(,)?) => {
+                    potato::graphql::client::compose_sub(
+                        &<#struct_name as potato::graphql::GraphqlObject>::GQL_DESC,
+                        ::std::stringify!($f),
+                        ::std::vec![
+                            $((::std::stringify!($n), potato::graphql::client::__inline(&$v))),*
+                        ],
+                    )
+                };
+            }
+
+            pub(crate) use #macro_name as #macro_name;
+        }
+
+        #[allow(unused_imports)]
+        pub(crate) use #macro_mod::#macro_name;
+    }
+}
+
+/// 每方法 mutation 宏生成：`#[potato::graphql(mutation)]` impl 展开时按
+/// 方法表逐方法产出 `XxxRename!` 系宏（结构名 + 方法名首字母大写，与
+/// `XxxQuery!` 同构词法）。返回类型在展开期经 `analyze_ty(&strip_result(..))
+/// .tyref_expr()` 烘焙为 `&'static GqlTypeRef`——宏体不再跑 MutationProbe
+/// 探测与方法表查找，方法存在性检查随宏存在性升为编译期。宏体同样在调用
+/// 点展开，返回类型涉及的对象路径按调用点作用域解析（跨模块需导入宏名与
+/// 相关类型）。
+fn gen_mutation_client_macros(
+    ty: &syn::Type,
+    metas: &[MutationMethodMeta],
+) -> proc_macro2::TokenStream {
+    let struct_ident = match ty {
+        syn::Type::Path(p) if p.qself.is_none() => {
+            &p.path.segments.last().expect("non-empty path").ident
+        }
+        _ => panic!("#[graphql] mutation impl target must be a plain path type"),
+    };
+    let macros = metas.iter().map(|m| {
+        let method_name = capitalize_first(&m.ident.to_string());
+        let macro_name_str = format!("{}{}", struct_ident, method_name);
+        let macro_name = syn::Ident::new(&macro_name_str, struct_ident.span());
+        let macro_mod = format_ident!("__{}_potato_query_macro", macro_name_str.to_lowercase());
+        let field = m.ident.to_string();
+        let tyref = match &m.ret {
+            Some(t) => analyze_ty(&strip_result(t)).tyref_expr(),
+            None => {
+                quote! { &(potato::graphql::GqlTypeRef::Nullable(&potato::graphql::GqlTypeRef::Named(potato::graphql::GQL_SCALAR_STRING))) }
+            }
+        };
+        let doc = format!(
+            "mutation 调用宏（与 `{struct_ident}::{field}` 共生，`#[potato::graphql(mutation)]` \
+             impl 顺带生成）：参数值直接内联渲染为根字段调用文本，返回 \
+             `GqlCall` 供 `GraphqlClient::mutate` 使用（端点路径为方法首参）。\
+             注意：宏体内类型按调用点作用域解析。"
+        );
+        quote! {
+            #[doc = #doc]
+            #[allow(unused_macros)]
+            mod #macro_mod {
+                // 与 XxxQuery! 同款私有子模块舞步（跨模块双导入全通）
+                macro_rules! #macro_name {
+                    ($($n:ident : $v:expr),* $(,)?) => {
+                        potato::graphql::client::compose_mutation_typed(
+                            #tyref,
+                            #field,
+                            ::std::vec![
+                                $((::std::stringify!($n), potato::graphql::client::__inline(&$v))),*
+                            ],
+                        )
+                    };
+                }
+
+                pub(crate) use #macro_name as #macro_name;
+            }
+
+            #[allow(unused_imports)]
+            pub(crate) use #macro_mod::#macro_name;
+        }
+    });
+    quote! { #(#macros)* }
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
     }
 }
 

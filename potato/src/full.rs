@@ -36,6 +36,10 @@ pub use crate::dns::{
 /// DoQ 服务器三件套（feature `doq`，RFC 9250 QUIC 承载）
 #[cfg(feature = "doq")]
 pub use crate::dns::DoqServer;
+/// git 仓库句柄（feature `git`）：`#[git_clone]` / `#[git_push]` handler
+/// 的返回值——Ok 放行（框架接管广告/打包协议面），Err 拒绝
+#[cfg(feature = "git")]
+pub use crate::git::GitRepo;
 /// RTMP 类型化服务器三件套（feature `rtmp`）：`RtmpServer`（new /
 /// configure / shutdown_signal / set_shutdown_grace / serve，退出时连接
 /// 排空）的 crate 根别名（完整面经 `potato::media::rtmp`）
@@ -1484,18 +1488,34 @@ impl Websocket {
             // 按帧头解析，字节流整体错位（表现为好端端的连接被误判
             // masking violation / unsupported opcode 而关闭）。
             // 阶段一（可取消）：等待帧头 ≥2 字节进入 rbuf；取消即续等，
-            // 已读字节留 rbuf 不丢。
+            // 已读字节留 rbuf 不丢。读等待拆成短持有窗口循环：锁只在每个
+            // 窗口内被读 await 占用，窗口间隙放锁 yield——fork 只写句柄
+            // （graphql 订阅泵/隧道出向泵）的 send_impl 与读侧共用同一把
+            // stream 锁，若读侧持锁跨整段 idle await，泵写会被饿死到空闲
+            // ping 超时才放行（订阅帧 60s 一批实证），窗口化即解。
             let header_ready = {
-                let mut stream = self.stream.lock().await;
-                match tokio::time::timeout(
-                    timeout,
-                    Self::fill_buffer(&mut self.rbuf, &mut stream, 2),
-                )
-                .await
-                {
-                    Ok(Ok(())) => true,
-                    Ok(Err(err)) => return Err(err),
-                    Err(_) => false,
+                let deadline = tokio::time::Instant::now() + timeout;
+                loop {
+                    let mut stream = self.stream.lock().await;
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break false;
+                    }
+                    let window = std::cmp::min(deadline - now, Duration::from_millis(50));
+                    match tokio::time::timeout(
+                        window,
+                        Self::fill_buffer(&mut self.rbuf, &mut stream, 2),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => break true,
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            // 窗口到期：先放锁再续等，微 yield 让写侧竞争锁
+                            drop(stream);
+                            tokio::task::yield_now().await;
+                        }
+                    }
                 }
             };
             if !header_ready {

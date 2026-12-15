@@ -197,7 +197,9 @@
 - **执行上下文 `GraphqlContext`**（三步全显式）：①注入——wrapper 类型特判注入形参；②判断——`get`（本层字段参数遮蔽 variables）、`contains`/`field`/`selection`（当前层折叠后选择集）；③交接——`.build(g)` 绑定，带参闭包收到的不是 g 本体而是逐层收窄的子层视图。graphql 通道 handler 具名参数从 variables 按名提取（var_get 完成类型转换），缺失/类型不符请求级错误。（用户要求 + AI 演绎）
 - **mutation（方法表改版）**：不在 struct 点字段，写 `impl User {}` 关联函数（无 self——mutation 跳过 handler 根对象不存在，输入全来自参数；带 self/返回 Stream 定向报错）。标注两形态：块级 `#[potato::graphql(mutation)]` 全量 / 裸块级锚点 + 方法级 `#[mutation]` 逐个指定（裸短名非注册宏，块级宏扫描剥除收集；孤立 `#[mutation]` rustc 原生硬报错无静默风险；`#[mutation_x]` 近似名不剥除、原样交 rustc 报 unknown attribute；孤立自注册 stable Rust 四路全堵不可行，块级锚点即最低成本形态）。方法表 `GQL_MUTATIONS: &'static [GqlMutationDesc]` 挂 `GraphqlMutations` trait 关联常量（与 struct 侧 GQL_DESC 互不感知，运行时汇合）；参数字段级优先 variables 兜底、Option 缺省 None、`&GraphqlContext` 注入方法层（子选择集视图可见）；返回类型判定同字段规则，`Result<T,E>` Err 走 per-field 错误。（2026-12-04 四轮拍板）
 - **mutation 执行分流**：宏生成的端点展开处（**具体类型语境**）按 op_kind 在 handler 调用前分流到 `mutate::<T>`——方法调用即触发，handler 副作用零发生（铁证测试覆盖）；query/mutation 双向隔离由查表自然实现（mutation 根层只查方法表）。**探测机制**：`MutationProbe<T>` 零值载体 + `&MutationProbe`（有方法表）/`MutationProbe`（兜底报错）双 impl autoref 探测——**探测接收器必须双引用 `&&Probe`**（单引用方法语法 deref 步先命中兜底，实测），且**只能在具体类型语境探测**（泛型体内方法解析按声明 bound 静态完成、实例化不重解析，泛型 helper 恒退化）——故探测表达式由宏在展开处内联生成 `MutExecFn` 句柄传入运行时，`GraphqlMutations for Vec<T>` 转发元素类型方法表。（AI 演绎，实验实锤）
-- **测试**：`test_graphql_mini.rs`（方法表/双向隔离/执行/信封）、`test_graphql_mutation.rs`（方法表形态/串行完成序/对象递归/参数五项/introspection null）、`test_graphql_scratch.rs`（HTTP 端点级：跳过 handler 铁证/双向隔离/mutationType 输出）。验收四命令全绿（AGENTS.md）。（AI 演绎）
+- **客户端**（`GraphqlClient` + `XxxQuery!`/每方法 mutation 宏，2026-12-15 落地，同日拍板路径方法首参 + mutation 每方法宏）：结构定义两端共用——`#[potato::graphql]` struct 顺带生成 `XxxQuery!`（构词与 `UserBuilder!` 对称，Builder 同款私有子模块舞步防同名 type ns 撞 E0255；宏体走 `potato::graphql::` 绝对路径——宏生成在 struct 所在 crate，`$crate` 会指向用户 crate）。`XxxQuery!` 四臂：`()` query 全字段选择集、`(id: 1, ...)` 带参（值经 `__inline` 进 variables 信封）、`(tick[, limit: 2])` subscription（同路径 GET 变体 WS 升级 graphql-transport-ws 客户端镜像，Stream 字段选择集按 item 类型）。mutation 走每方法宏：`#[potato::graphql(mutation)]` impl 展开逐方法生成 `XxxRename!` 系宏（结构名 + 方法名首字母大写，返回 `GqlCall` 供 `mutate` 使用；参数值内联渲染成根字段调用文本；返回类型展开期经 `analyze_ty(&strip_result(..)).tyref_expr()` 烘焙成 `&'static GqlTypeRef` 直接追选择集——宏体不再跑 MutationProbe 探测与方法表查找，方法存在性检查随宏存在性升编译期）。端点路径是客户端方法首参——`query/mutate/subscribe/query_raw` 统一 `(path, 载荷)` 形态，宏产物不携带路径。选择集按 GQL_DESC 树自动渲染（union 展开内联片段 + `__typename`）；响应 mutation/订阅 data 剥根字段再反序列化（query 的 data 即 T 形状）；错误 `Result<T, Vec<GraphqlError>>` 信封原样；逃生门 `query_raw`（手写完整 query 零校验）。`Field<T>` 补 `Deserialize`（物化为 Value 态）/`Debug`/`value_of` + 宏生成字段同名只读访问器（客户端直读内值；订阅源字段声明用裸结构体字面量，Builder! 表达式臂会再包一层 Value 冲突）。宏期检测边界：根字段名/参数名/参数类型存在性服务端 schema 才知道，编译期保结构正确性 + mutation 方法存在性（宏随方法共生）。（用户拍板 DSL 值内联 + 路径方法首参/mutation 每方法宏 + AI 演绎）
+- **WS recv 短持有窗口**（fork 泵饿死修复，2026-12-15）：`Websocket::recv` 阶段一读等待原本持 stream 锁跨整段 idle await，fork 只写句柄（graphql 订阅泵/隧道出向泵）的 `send_impl` 同锁被饿死到空闲 ping 超时（订阅帧 60s 一批实证）——改为 50ms 窗口循环：锁只在窗口内被读 await 占用，窗口到期先 `drop` 锁守卫再 yield 续等，数据到达窗口内的 poll 即时完成无额外延迟。（AI 演绎，实验实锤）
+- **测试**：`test_graphql_mini.rs`（方法表/双向隔离/执行/信封）、`test_graphql_mutation.rs`（方法表形态/串行完成序/对象递归/参数五项/introspection null）、`test_graphql_scratch.rs`（HTTP 端点级：跳过 handler 铁证/双向隔离/mutationType 输出）、`test_graphql_client.rs`（客户端端到端：宏四臂/每方法 mutation 宏/query/Vec/union/mutation 标量与对象/订阅全生命周期/query_raw/错误形态）。验收四命令全绿（AGENTS.md）。（AI 演绎）
 
 ## Responses over WebSocket 反向隧道（`tunnel` feature，2026-12-13 落实）
 
@@ -211,6 +213,58 @@
 - **资源防护**：单会话并发流上限 64，OPEN 超限不进管线直回 503（文案 "Too Many Concurrent Tunnel Streams"，hub 按 CL 收满透传）；`use_tunnel` 与 `use_transfer_limit` 互斥——注册期 panic、限速晚于挂载由转发臂运行期回 500，同文案 "rate-limited stream does not support tunnel relay"（按流限速语义对 WS 复用流不成立）。（AI 演绎，2026-12-14 语义补齐）
 - **落点与 feature**：`potato/src/tunnel.rs`，feature `tunnel = ["std","websocket","dashmap"]`，full 集成员；serve_http 开头按 ws 地址分流进入隧道入口，serve_https/http2/http3 对 ws 地址拒绝启动（`HttpServer::is_tunnel_addr`）。（AI 演绎）
 - **测试与实测**：单测（帧往返/半帧/chunked 解码/地址解析/路由表/请求序列化）+ 集成 `test_tunnel.rs` 8 例（e2e GET/POST 透传、1.5MB 大 body 分帧完整、未声明前缀 404 不接管、离线 502、错 token 不重试、构造器 ws:// 校验）；验收四命令全绿。localserve 两 bin 实测：本机 hub+agent 三件套四路全通（models、chat 非流式 UTF-8 无损、chat SSE 流式、Responses API）；公网链路（外部 → CF/cloudflared → 家内 hub → WS 隧道 → agent → strata qwen4）四路全通。（AI 演绎，2026-12-13 实测）
+
+## Git smart HTTP（`git` feature，2026-12-15 全阶段落实）
+
+- **用户视角**：`#[potato::git_clone("/{user}/{repo}.git")]` / `#[potato::git_push(...)]`
+  标 async handler 即 git 托管端点，宏名即操作语义、读写拆分，挂 `#[git_push]` 即允许推送。
+  handler 自理鉴权与选仓，返回 `anyhow::Result<GitRepo>`：
+  `Ok` 即认可放行走协议、`Err` 即拒绝（错误内容即原因）；拒绝状态码框架自动映射
+  （handler 无感知）：请求无 `Authorization` 头 → 401 + `WWW-Authenticate: Basic`
+  （git 客户端弹凭据重试），带凭据（哪怕错的）→ 404（不暴露仓存在性防死循环）。
+  端点不标 `#[http_*]`：随 `use_handlers()` 收编，通用精确/动态路由表未命中后由 git
+  分发器按 smart HTTP 形态匹配（GET `/info/refs?service=` / POST
+  `/git-{upload,receive}-pack`），缺失/未知 service 与未挂载 op 一律 403（不做 dumb
+  回退）。`{reponame}.git` 参数带字面后缀是 git 家族宏专属形态（参数注入值剥后缀），
+  通用路由"参数占满整段"规则不放宽。（用户要求挂载形态 + AI 演绎）
+- **upload-pack（clone/fetch，v0/v2 同引擎等价对象集）**：v0——info/refs pkt-line 广告
+  （`# service` 头 + flush + refs，HEAD 首条挂能力声明于 NUL 后、annotated tag 紧跟
+  `<ref>^{}` peel 条目、空仓回 zero-id capabilities 行、C locale 排序）+ POST 打包流式
+  响应（want/have/done 单轮协商，无 done 的 peek-EOF 回合只回 shallow-update 段）。
+  能力全量广告 `ofs-delta no-progress include-tag side-band-64k shallow filter
+  deepen-since deepen-not deepen-relative allow-reachable-sha1-in-want`：include-tag
+  （peel 目标在打包集的 annotated tag 随包补送）、side-band-64k（NAK 裸 pkt 行、pack
+  band 1 每帧 ≤65515 数据、泵失败 band 3，未协商客户端仍裸字节流）、shallow（deepen 系
+  + 客户端边界/服务端 `.git/shallow` 截断 + unshallow 补全）、filter（blob:none/
+  blob:limit/tree/object:type/combine，sparse:oid ERR 拒绝）、want 校验 = odb 存在 +
+  广告 tip 或可达。v2——`Git-Protocol: version=2` 头分流：广告首 pkt `version 2`
+  （agent / ls-refs=unborn / fetch=shallow filter / object-format=sha1，无 service 行）
+  + ls-refs（peel/symrefs/unborn/ref-prefix）+ fetch（acknowledgments/shallow-info/
+  packfile 分节，done 回合 packfile 恒 side-band-64k 分帧，stateless 零会话状态）；
+  push 面恒 v0（git 2.43 无 push v2 形态）。（AI 演绎）
+- **receive-pack（push）**：广告无 HEAD/peel 条目，能力 `report-status delete-refs
+  ofs-delta side-band-64k no-thin atomic push-options quiet`（receive-pack 默认被假定
+  支持 thin，禁发须广告 no-thin）；POST 命令解析 → gix-pack `Bundle
+  ::write_to_directory` 收包落盘（Verify 模式）→ 全对象连通性检查 → CAS（不一致
+  `fetch first`）→ ref 更新（删 ref = loose 删档 + packed-refs 组级重写）→ 状态报告
+  （band 1 分帧）；atomic = 预检失败全不动 + apply 失败快照回滚。钩子 = GitRepo
+  builder 式闭包 `pre_receive`/`post_receive`（pre Err 整批拒绝、post Err 只记日志，
+  push-options 传入钩子）；浅仓推送对象更新拒绝（shallow update not allowed）。
+  真 git 2.43 实测 clone/fetch --deepen/--unshallow/clone --filter=blob:none 补拉/
+  push 全链（force/atomic/钩子拒绝）+ v2 全链 + fsck 全通。（AI 演绎）
+- **对象引擎**：gix 底层积木三步管线（count objects_unthreaded TreeContents 展开 →
+  entry iter_from_counts → bytes FromEntriesIter 写任意 Write），不开 gix 门面；
+  pack 泵在 spawn_blocking 线程池经 mpsc 批量泵进 chunked 响应。refs 广告与
+  pkt-line 手写（不拉 gix-ref，packed-refs + loose 覆盖 + peel）。坑：odb handle
+  并发 find 必须 `prevent_pack_unload()`（否则运行中 pack 卸载直接 panic）；
+  OwnShared=Arc 由 **gix-parallel** 的 `parallel` feature 决定（非 gix-features），
+  决定 spawn_blocking 可行性。（AI 演绎）
+- **落点**：`potato/src/git.rs`（GitRepo + 协议引擎 + 分发器）+ `potato-macro` 双宏
+  + server Handlers 管线分发点；feature `git = ["std", gix-hash/gix-object/gix-odb/
+  gix-pack/gix-parallel/gix-utils]`（均 default-features=false、sha1），full 集成员。
+  单测 `test_git.rs` 53 例（鉴权映射/广告格式/全量 clone index-pack --strict
+  校验/未知 want/shallow/filter/deepen/v2 广告与 ls-refs/fetch 分节与引擎等价/
+  push 面/service 403/后缀匹配）+ 4 个真 git e2e `#[ignore]`。（AI 演绎）
 
 ## 已知事实
 

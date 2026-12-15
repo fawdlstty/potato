@@ -28,6 +28,7 @@ use serde_json::{Map, Value};
 use crate::HttpMethod;
 use crate::{HttpRequest, HttpResponse};
 
+pub mod client;
 pub mod executor;
 pub mod lexer;
 pub mod parser;
@@ -300,6 +301,36 @@ impl<T: Send + 'static> Field<T> {
         + 'static,
     ) -> Self {
         Field::Stream(Box::new(f))
+    }
+
+    /// 已物化值的只读访问（客户端反序列化产物恒为 `Value` 态；服务端侧
+    /// Sync/Async/Stream 态返回 None）。
+    pub fn value_of(&self) -> Option<&T> {
+        match self {
+            Field::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// `Debug`：`Value` 透传内值，闭包/流态只显形态（客户端 `expect_err` 与
+/// 诊断用）。
+impl<T: std::fmt::Debug> std::fmt::Debug for Field<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Field::Value(v) => write!(f, "Field::Value({v:?})"),
+            Field::Sync(_) => f.write_str("Field::Sync(..)"),
+            Field::Async(_) => f.write_str("Field::Async(..)"),
+            Field::Stream(_) => f.write_str("Field::Stream(..)"),
+        }
+    }
+}
+
+/// 反序列化：客户端把 GraphQL 响应直接收进 `#[potato::graphql]` 结构体
+/// （字段物化为 `Value` 态，配 `value_of`/宏生成的字段访问器读取）。
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Field<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(d).map(Field::Value)
     }
 }
 

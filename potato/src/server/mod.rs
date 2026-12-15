@@ -2895,6 +2895,19 @@ impl PipeContext {
                             maybe_execute_postprocess!(res2);
                             return res2;
                         } else {
+                            // #[git_clone]/#[git_push] 宏路由（feature `git`）：
+                            // 通用精确/动态表未命中后按 git smart HTTP 请求
+                            // 形态（模板前缀 + 末段 + service）分发；未命中
+                            // 返回 None 继续管线。经 Handlers 管线项随
+                            // use_handlers() 统一收编，无 git 专属接线。
+                            #[cfg(feature = "git")]
+                            {
+                                req.url_path_params.clear();
+                                if let Some(mut res) = crate::git::dispatch_git(req).await {
+                                    maybe_execute_postprocess!(res);
+                                    return res;
+                                }
+                            }
                             continue;
                         }
                     }
