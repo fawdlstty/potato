@@ -4316,6 +4316,20 @@ impl HttpResponse {
     ) {
         match &self.body {
             HttpResponseBody::Data(data) => {
+                // 常量空 200 快路径（与 write_to_stream 同款守卫同款字节）：
+                // 批路径下的空 200 免序列化，静态字节直接入批。
+                // HEAD 等方法级体抑制不影响本形态（体本就为空）。
+                if self.http_code == 200
+                    && self.version == "HTTP/1.1"
+                    && self.headers.is_empty()
+                    && self.multi_headers.is_empty()
+                    && self.trailers.is_empty()
+                    && data.is_empty()
+                    && !matches!(cmode, CompressMode::Gzip)
+                {
+                    ret.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
                 let suppress_body = Self::status_disallows_response_body(self.http_code);
                 // 方法级抑制（HEAD）：与 write_to_stream 对齐——Content-Length
                 // 照常声明，但 body 字节不落盘
@@ -4436,6 +4450,22 @@ impl HttpResponse {
         }
         match &mut self.body {
             HttpResponseBody::Data(data) => {
+                // 常量空 200 快路径：最常见响应形态（HTTP/1.1、200、空体、
+                // 零头零尾、无压缩）免整段序列化，静态字节直写。字节与通用
+                // 分支逐字节一致（状态行 + CL: 0 + 终止空行，空体免 writev）。
+                // WFB 类基准的 GET / 与 POST /user 双受测路由均落此形态。
+                if self.http_code == 200
+                    && self.version == "HTTP/1.1"
+                    && self.headers.is_empty()
+                    && self.multi_headers.is_empty()
+                    && self.trailers.is_empty()
+                    && data.is_empty()
+                    && !matches!(cmode, CompressMode::Gzip)
+                {
+                    static EMPTY_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    stream.write_all(EMPTY_200).await?;
+                    return Ok(());
+                }
                 let mut payload_tmp: Vec<u8> = vec![];
                 let mut cmode = cmode;
                 if cmode == CompressMode::Gzip

@@ -36,8 +36,8 @@
 - 请求特判头判别值分派：解析期每头单次 HeaderItem 判别值分派，替代 Content-Length/Transfer-Encoding/Host/Expect 逐头最多 4 次大小写不敏感字符串比较；拒绝与合并语义不变。（AI 演绎）
 - 读路径零拷贝零清零：请求读取经 `HttpStream::read_into_vec` 直读连接缓冲备用容量（省每请求 4KB 栈缓冲清零与中转 memcpy）；空缓冲跳过解析调用（httparse 对空输入必然 Partial，省一次 48 槽头数组初始化）；头区大小校验单点化（解析函数内部承担，连接循环顶同款重复检查删除）。（AI 演绎）
 - d8 批合并 piece 池化：ResponseBatcher 序列化经 `HttpResponse::as_bytes_into`（与公开 `as_bytes` 同源同字节序，仅目标缓冲由调用方提供）写入 flush 后回收的复用缓冲，免每响应一次序列化堆分配；线上字节形态不变。曾试验的文本构造器 `Into<Cow<'static, str>>` 收紧（API break）实测仅 ~0.6%（噪声级）已还原为 `Into<String>`。（AI 演绎；注：分项增益 d8 +12.7%/d1 +3.9% 为 fat-profile 时代读数，2026-11-26 下午 plain 口径新旧 ABBA 复测工作树整体 vs 0.4.7 ≈持平）
-- 每核 current-thread 拓扑（方案A，按协议入口分化默认）：TLS（serve_https）与 h2（serve_http2）release 默认启用每核拓扑——N 个工作线程各持独立 current-thread runtime 与 SO_REUSEPORT 监听，连接终身单线程亲和，TLS 握手与 h2 连接处理落 worker 本地后台任务（accept 不被握手阻塞），ABBA 实证 TLS d1 +32.6~36.1%/d8 +13.3~13.6%；plain h1（serve_http）2026-12-09 起默认共享监听拓扑——同机同客户端 ABBA 实测 zrk 闭环负载下共享 work-stealing 拓扑 CPU 效率更优（d1 CPU/req 8.4 vs 9.9µs、d8 2.3 vs 2.6µs，与 hyper 同窗打平），根因是 SO_REUSEPORT 内核哈希连接分配忙闲不均（20 worker 最忙/最闲 3.8 倍，共享拓扑 1.9 倍）。`POTATO_PER_CORE` 显式覆盖所有入口（=0 关闭、其余值含 =1 开启），debug 构建默认共享监听。停机语义：serve future 被丢弃时 watch 发送端释放，worker 随之退出（测试钉死）；全部 worker 绑定失败回 Err。边界：h3（QUIC/UDP）与 acme（动态 acceptor）仍走共享拓扑；accept 错误时 worker 线程退出；Windows 无 REUSEPORT 走下条专属拓扑，其余无 REUSEPORT 平台自动回退。公开 API 零变化。（AI 演绎，主人指令拍板默认化 + 2026-12-09 主人推翻 per-core 全默认后拍板分化）
-- Windows per-core 拓扑（无 SO_REUSEPORT 等价形态）：Windows 缺 SO_REUSEPORT，此前回退共享监听 + 多线程 runtime（工作窃取 + 跨线程 IOCP 唤醒），ABBA 落后 actix 30%/21%；现 http1/https/http2/h2c 四入口在 per-core 启用时改走「单 listener + 专用 accept 线程 round-robin 分发到 N 个 per-core current-thread runtime」——连接终身单线程，拓扑与 actix-server 同构，与 Linux per-core 共用 handle_conn 入口；环回 listener bind 前附加 SIO_LOOPBACK_FAST_PATH（Win8+，失败静默）。停机/退出计数语义与 Linux per-core 对齐。ABBA 实证 Windows 口径 vs actix d1 1.30→0.99、d8 1.21→0.90，vs ntex d1 1.27→0.95、d8 1.11→0.84（各 3/3 同向）。（AI 演绎，主人指令「找到 Windows 口径落后原因并尽可能修复」）
+- 每核 current-thread 拓扑（方案A，全入口 release 默认启用，默认中央 accept 分发形态）：N 个工作线程各持独立 current-thread runtime，连接终身单线程亲和（无工作窃取与跨线程唤醒，线程本地池命中率 100%）；TLS 握手与 h2 连接处理落 worker 本地后台任务（accept 不被握手阻塞）。连接分配默认走「单 listener + 专用 accept 线程 round-robin 均衡分发」（serve_per_core_dispatched，全平台统一实现，无 SO_REUSEPORT 依赖）；`POTATO_PER_CORE_BALANCED=0` 退回 SO_REUSEPORT 形态（内核四元组哈希分配，忙闲不均风险：实测 64 连接 20 worker 6 个全空闲、最忙/中位 2.6 倍）。plain h1（serve_http）2026-12-16 起 release 默认启用每核拓扑——2026-12-09「plain h1 默认共享」的结论被推翻：闭环压测的吞吐上限在每请求唤醒延迟链而非服务端 CPU 饱和（per-core CPU/req 略高但吞吐更高），本机 20 核 d1 同二进制 env ABBA 分发形态 vs 共监听 +9.0%/+19.0%/+70.7%（64/256/512 连接中位），vs 榜首 may_minihttp WFB 同形 +5.8%/+18.0%/+11.6%（此前共享形态落后 may 6.7%；注意该组为 20 核不钉核读数——WFB 同款钉 4 核形态下对 may 64/256c 为 0.90/0.89 仍落后，见榜单节环境偏差条目）；vs SO_REUSEPORT 形态 ±3% 带内等效，分发形态凭无哈希偏斜风险与全平台统一胜出为默认。debug 构建默认共享监听便于调试；`POTATO_PER_CORE` 显式覆盖所有入口（=0 关闭、其余值含 =1 开启）。停机语义：serve future 被丢弃时 watch 发送端释放，worker 随之退出（测试钉死）；绑定失败回 Err。边界：h3（QUIC/UDP）与 acme（动态 acceptor）仍走共享拓扑；accept 错误时线程退出。公开 API 零变化。（AI 演绎，2026-12-16 榜单调查后修订默认）
+- Windows per-core 拓扑（与 Linux 统一实现）：分发形态 serve_per_core_dispatched 为全平台唯一分发实现（单 listener + 专用 accept 线程 round-robin 分发到 N 个 per-core current-thread runtime，连接终身单线程），http1/https/http2/h2c 四入口 per-core 启用时统一走此形态；环回 listener bind 前附加 SIO_LOOPBACK_FAST_PATH（Win8+，失败静默）。停机/退出计数语义各平台对齐。ABBA 实证 Windows 口径 vs actix d1 1.30→0.99、d8 1.21→0.90，vs ntex d1 1.27→0.95、d8 1.11→0.84（各 3/3 同向）。（AI 演绎，主人指令「找到 Windows 口径落后原因并尽可能修复」；2026-12-16 实现与 Linux 统一）
 - per-core 内核协同开关（实验）：`POTATO_PER_CORE_PIN=1` 启用——worker 线程经 sched_setaffinity 绑到进程可用核列表第 worker_idx 核（读掩码映射，taskset 段位下正确），listener 经 SO_INCOMING_CPU 把 RX 软中断定向同核；系统调用失败或平台不支持静默不启用。WSL2 环回 ABBA 实测无效果（loopback 不经物理 NIC 中断路由），默认关，物理网卡生产环境有效性待复测。（AI 演绎）
 - 静态响应模板快路径（方案C）：`potato::register_static_template(path, method, body)` 登记后，命中门控（GET、keep-alive、无压缩协商、无请求体）的请求跳过管线分发/响应构造/序列化，直接写预构造字节（Date 按秒刷新）；未登记时原子开关短路零开销。模板字节按秒刷新：已构建 pieces 表（Date 前缀/后缀泄漏驻留）稳态走读锁快速路径直查（借鉴 apex 零分配查表；此前稳态命中也拿写锁，per-core 多 worker 逐请求写锁 CAS 是 d8 热路径共享竞争点，ABBA d8 +7.6%）。宏自动登记（方案C 自动化）：`#[http_get]` 修饰的零参同步 `-> &'static str` 且函数体为单一字符串字面量或 const/static 别名裸路径（`{ BODY }` 形态，加宽后 const 别名同样命中——此前 const 别名静默不登记导致默认形态从未命中模板，是 2026-11-27 之前"模板剩余收益缩水"结论的测量假象根源）的 handler，路由宏展开期自动经 inventory 提交 `StaticTemplateFlag`，服务开始时收集进模板表，用户零配置获得快路径；连接级守卫 `PipeContext::allows_static_templates`（仅默认管线形态——无 CORS/预处理/后处理等附加管线项——允许命中）把「绕过管线项」风险变成硬保证，带管线项实例自动不命中。语义无损：命中模板的响应字节与正常路径一致；bare path 体类型为 `&'static str` 必为 const/static 项，静态初始化必然合法，零破坏。加宽+默认化后 serve2 /hello 口径同二进制 ABBA（vs 未命中旧形态）d1 +9.9%/d8 +11.6%（4/4 干净对全同向）。（AI 演绎，主人指令"全部落实"拍板自动化；钉测 test_static_template_auto.rs 钉收集/命中/守卫/const 别名四环节）
 - 连接任务按 server 隔离与停机 drain：连接/握手任务集、活跃连接计数与 drain 通知随 `PipeContext`（server 实例）隔离（`ConnectionScope`），`drain_connections` 宽限等待后仅 abort 本 server 的任务——同进程多 server 并存时停机互不影响对方在途连接；连接配额（max_connections）随之按 server 各自计数。（用户拍板按 server 隔离，AI 演绎实现）
@@ -162,6 +162,8 @@
 - 内容：`benchmark/web-frameworks/` 为 the-benchmarker/web-frameworks 的克隆（浅克隆），新增 `rust/potato/` 参赛目录（config.yaml、Cargo.toml、src/main.rs），实现 v2 六路由契约（静态/动态路由、方法分发、JSON 序列化/反序列化、multipart 上传），监听 3000 端口。二进制必须命名 `server`（语言模板固定取 `target/release/server`）。（AI 演绎，规格依据仓库 SCENARIO.md 与 .spec/v2/*.feature）
 - 契约要点：v2 为默认契约（config.yaml 省略 specs 即选 v2）；seed 参数与用户 ID 需按原始查询串/解码后校验（重复参数名、8 位 ASCII 数字、8 位小写字母）；媒体类型白名单外返回 415；上传要求识别重复 file 部件、filename="" 未选中输入与头残缺段。验收方式：WSL 装 cucumber/rspec 后跑官方套件 `BENCHMARK_URL=http://127.0.0.1:3000 cucumber --require .spec/support --require .spec/step_definitions .spec/v2`（382 场景全过，2026-12-02）；本机 core.autocrlf 会把 deserialization.json 尾部 LF 检出成 CRLF 破坏其 10,742 字节定长断言，跑前需 `git show HEAD:deserialization.json > deserialization.json` 恢复 LF。（AI 演绎）
 - 参赛实现依赖 potato API：`raw_query()` 原始查询串访问、multipart 元数据（`body_dup_files`/`body_unselected_files`/`body_malformed_multipart`）、`PipeContext::set_disable_compress` 响应压缩开关（v2 要求响应不得带 Content-Encoding）。已随 0.5.0 发布，Cargo.toml 引 `potato = "0.5"`。（AI 演绎）
+- 版本-成绩归因（2026-12-16 同窗 ABBA 三方向实测：crates.io 0.5.5 / 0.5.6 / 本地工作树三个服务端，上游 main.rs 逐字同源 + wfb profile + 服务端钉 0-3/客户端钉 4-19/15s 闭环 d1，三版本 GET / 响应字节逐位一致）：已发布 0.5.6 与 0.5.5 服务端热路径**源码级一致**（唯一差异在 TLS 构建器与 cfg 门控），同窗配对 0.975~0.987 带内等效——榜单钉 `potato = "0.5.5"`（caret）下一轮会解析到 0.5.6，**成绩不会变**；本地未提交优化（分发翻转/读快路径/常量空 200/covers_all）同窗实测 +8.6%/+8.6%/+11.2%（64/256/512c 干净对中位，四物理核环境 +13.6%）才是真实版本效应——**必须提交并发布新版（0.5.7）榜单才会改写**。复刻台：`~/tmp/wfb_v/{serve055,serve056,servelocal}`。（AI 演绎实测）
+- 环境偏差定案（同上 + E2 四物理核 / E3 全核不钉 / E4 客户端不钉核矩阵）：may 差距跨环境稳健复现（本地 0.816~0.867 vs 榜单 0.818~0.846，±6% 内）；ohkami 差距仅 64c 复现（0.94 vs 0.90），256/512c 本地 0.94~0.95 vs 榜单 0.83~0.84（约 +13pp 环境偏差），客户端争核（E4）仅解释 ~2pp 非主因。榜单机器对所有框架有 1.4~2.0× RTT 抬升（随并发放大）并按 CPU/req 差异放大排名差距（potato-ohkami RTT 差距被放大 2.6 倍）；仅改服务端核形态即可让同对二进制摆动 18pp（local vs may @512c：E2 四物理核 0.817 vs E3 全核不钉 0.999）——「A 这边快 B 那边快、换环境评分乱跳」是闭环压测环境敏感性的固有现象，跨环境只有同窗配对比率可信。（AI 演绎实测）
 - 修复 d1 重构回归：请求解析 SpecialHeader 分派重构时 Content-Length/Transfer-Encoding/Host 三头校验后未入库，导致 content-length 请求体被静默丢弃、chunked 永不识别；已补回三头入库（校验语义不变）。（AI 演绎发现并修复，2026-11-26）
 - 上游流程：改动不提交，待主人确认后自行 commit/push 至 fawdlstty/web-frameworks 并向 the-benchmarker/web-frameworks develop 分支发 PR。（用户要求）
 
@@ -226,32 +228,54 @@
   分发器按 smart HTTP 形态匹配（GET `/info/refs?service=` / POST
   `/git-{upload,receive}-pack`），缺失/未知 service 与未挂载 op 一律 403（不做 dumb
   回退）。`{reponame}.git` 参数带字面后缀是 git 家族宏专属形态（参数注入值剥后缀），
-  通用路由"参数占满整段"规则不放宽。（用户要求挂载形态 + AI 演绎）
+  通用路由"参数占满整段"规则不放宽。路由参数解码后过安全守卫（禁 `/` `\` `..`
+  前导点与控制字符，封 `%2f..%2f` 类穿越，违规 400）；`service` 参数多值一律 400。
+  HTTP/1.0 请求的 git 流式响应降级为整段缓冲 + Content-Length（chunked 仅 1.1+）；
+  通用 chunked 端点不降级（备案：需动响应写管线，牵连 server/mod.rs，暂缓）。
+  （用户要求挂载形态 + AI 演绎）
 - **upload-pack（clone/fetch，v0/v2 同引擎等价对象集）**：v0——info/refs pkt-line 广告
-  （`# service` 头 + flush + refs，HEAD 首条挂能力声明于 NUL 后、annotated tag 紧跟
-  `<ref>^{}` peel 条目、空仓回 zero-id capabilities 行、C locale 排序）+ POST 打包流式
-  响应（want/have/done 单轮协商，无 done 的 peek-EOF 回合只回 shallow-update 段）。
-  能力全量广告 `ofs-delta no-progress include-tag side-band-64k shallow filter
-  deepen-since deepen-not deepen-relative allow-reachable-sha1-in-want`：include-tag
-  （peel 目标在打包集的 annotated tag 随包补送）、side-band-64k（NAK 裸 pkt 行、pack
-  band 1 每帧 ≤65515 数据、泵失败 band 3，未协商客户端仍裸字节流）、shallow（deepen 系
-  + 客户端边界/服务端 `.git/shallow` 截断 + unshallow 补全）、filter（blob:none/
-  blob:limit/tree/object:type/combine，sparse:oid ERR 拒绝）、want 校验 = odb 存在 +
-  广告 tip 或可达。v2——`Git-Protocol: version=2` 头分流：广告首 pkt `version 2`
+  （`# service` 头 + flush + refs，HEAD 首条挂能力声明与 `symref=HEAD:<target>`/`agent`
+  于 NUL 后、annotated tag 紧跟 `<ref>^{}` peel 条目（peel 失败丢属性照常广告，不炸
+  整份广告）、空仓回 zero-id capabilities 行、C locale 排序）+ POST 打包流式响应
+  （`Content-Type` 严校验 403；`Content-Encoding: gzip` 请求体流式解码（真 git >1KB
+  恒 gzip），解压上限 100MB 防炸弹；want/have/done 协商按客户端请求分档应答：
+  `multi_ack_detailed` 档每公共点 `ACK <oid> common` + done 回合裸 ACK，`multi_ack`
+  档 `ACK continue`，单 ack 档首公共点裸 ACK，done 无公共点 NAK；公共点判定 =
+  `odb.contains`（对齐 git got_oid has_object 口径）；无 done 的 peek-EOF 回合回
+  shallow-update 段）。能力全量广告 `multi_ack_detailed multi_ack ofs-delta
+  no-progress include-tag side-band-64k shallow filter deepen-since deepen-not
+  deepen-relative allow-reachable-sha1-in-want agent=potato/<ver>`：include-tag
+  （peel 目标在打包集的 annotated tag 随包补送）、side-band-64k 与 side-band 双档分帧
+  （NAK 裸 pkt 行、pack band 1 每帧 ≤65515/1000 数据、泵失败 band 3，未协商客户端仍
+  裸字节流）、shallow（deepen 系 + 客户端边界/服务端 `.git/shallow` graft 截断 +
+  unshallow 补全）、filter（blob:none/blob:limit/tree/object:type/combine，sparse:oid
+  ERR 拒绝；blob:limit 走 odb header 查 size 不读全量；树遍历深度上限 2048 防深树
+  栈溢出）、want 校验 = odb 存在 + 广告 tip 或可达，want 直指 tree 展开整棵子树闭包
+  （对齐 rev-list --objects）。pkt-line 解析流式化（不整包物化，防填充体内存放大）。
+  v2——`Git-Protocol: version=2` 头分流：广告首 pkt `version 2`
   （agent / ls-refs=unborn / fetch=shallow filter / object-format=sha1，无 service 行）
   + ls-refs（peel/symrefs/unborn/ref-prefix）+ fetch（acknowledgments/shallow-info/
   packfile 分节，done 回合 packfile 恒 side-band-64k 分帧，stateless 零会话状态）；
   push 面恒 v0（git 2.43 无 push v2 形态）。（AI 演绎）
 - **receive-pack（push）**：广告无 HEAD/peel 条目，能力 `report-status delete-refs
   ofs-delta side-band-64k no-thin atomic push-options quiet`（receive-pack 默认被假定
-  支持 thin，禁发须广告 no-thin）；POST 命令解析 → gix-pack `Bundle
-  ::write_to_directory` 收包落盘（Verify 模式）→ 全对象连通性检查 → CAS（不一致
-  `fetch first`）→ ref 更新（删 ref = loose 删档 + packed-refs 组级重写）→ 状态报告
-  （band 1 分帧）；atomic = 预检失败全不动 + apply 失败快照回滚。钩子 = GitRepo
-  builder 式闭包 `pre_receive`/`post_receive`（pre Err 整批拒绝、post Err 只记日志，
-  push-options 传入钩子）；浅仓推送对象更新拒绝（shallow update not allowed）。
-  真 git 2.43 实测 clone/fetch --deepen/--unshallow/clone --filter=blob:none 补拉/
-  push 全链（force/atomic/钩子拒绝）+ v2 全链 + fsck 全通。（AI 演绎）
+  支持 thin，禁发须广告 no-thin）；POST `Content-Type` 严校验 403 → 命令解析 →
+  gix-pack `Bundle::write_to_directory` 收包进隔离区 `objects/tmp-potato-quarantine-*`
+  （Verify 模式，alternates 回指主库供 combined 连通性检查）→ 全对象连通性检查（现有
+  refs 可达对象作 seen 种子截断、服务端 shallow graft 截父链；失败整批 ng
+  `missing necessary objects` 并丢弃隔离区，不污染主库）→ migrate 进 objects/pack →
+  pre-receive（Err 整批拒）→ CAS（不一致 `fetch first`，读失败 per-ref ng 不 500）→
+  ref 更新（删 ref = loose 删档 + packed-refs 组级重写；thin 兜底解包现场重开 odb）→
+  状态报告（band 1 分帧，ng 原因 256 字节截断防畸形 pkt）；atomic = 预检失败全不动 +
+  apply 失败快照回滚。**写路径串行化**：进程级 per-repo 写锁覆盖 pre-receive→CAS→
+  apply→回滚整段，ref 落盘唯一临时名 + fsync + rename 原子写（packed-refs 同款，消除
+  并发丢更新/撕裂）；non-bare 仓拒更新/删检出分支（denyCurrentBranch 语义）；同 push
+  重复 refname 拒 `multiple updates for ref`；unpack 失败全部命令（含 delete）ng
+  `unpacker error`。钩子 = GitRepo builder 式闭包 `pre_receive`/`post_receive`
+  （pre Err 整批拒绝；post 仅成功集非空才触发且只收成功子集，Err 只记日志，
+  push-options 传入钩子）。真 git 2.43 实测 clone/fetch --deepen/--unshallow/
+  clone --filter=blob:none 补拉/增量 fetch 协商（gzip）/push 全链（force/atomic/
+  钩子拒绝/并发同 ref）+ v2 全链 + fsck 全通。（AI 演绎）
 - **对象引擎**：gix 底层积木三步管线（count objects_unthreaded TreeContents 展开 →
   entry iter_from_counts → bytes FromEntriesIter 写任意 Write），不开 gix 门面；
   pack 泵在 spawn_blocking 线程池经 mpsc 批量泵进 chunked 响应。refs 广告与
@@ -259,12 +283,19 @@
   并发 find 必须 `prevent_pack_unload()`（否则运行中 pack 卸载直接 panic）；
   OwnShared=Arc 由 **gix-parallel** 的 `parallel` feature 决定（非 gix-features），
   决定 spawn_blocking 可行性。（AI 演绎）
+- **已知限制（备案）**：multi_ack 的 ready 早停（ok_to_give_up）未实现（只多协商
+  几回合，客户端 MAX_IN_VAIN 自收束）；v0 ofs-delta 协商不读（恒按 gix 打包形态产
+  出，仅影响化石客户端）；refname 需 UTF-8（非 UTF-8 整请求 400，跨平台文件名语义
+  约束）；v2 want 仅查对象存在性 = 按 oid 读取 oracle（与 git 语义一致，公开读端点
+  部署需知悉）；请求体先读后鉴权（框架管线架构，惰性 body 暂缓）；git 家族模板不
+  支持字面路径段（`/git/{repo}.git` 类挂载需参数段直连）。（AI 演绎）
 - **落点**：`potato/src/git.rs`（GitRepo + 协议引擎 + 分发器）+ `potato-macro` 双宏
   + server Handlers 管线分发点；feature `git = ["std", gix-hash/gix-object/gix-odb/
   gix-pack/gix-parallel/gix-utils]`（均 default-features=false、sha1），full 集成员。
-  单测 `test_git.rs` 53 例（鉴权映射/广告格式/全量 clone index-pack --strict
+  单测 `test_git.rs` 86 例（鉴权映射/广告格式/全量 clone index-pack --strict
   校验/未知 want/shallow/filter/deepen/v2 广告与 ls-refs/fetch 分节与引擎等价/
-  push 面/service 403/后缀匹配）+ 4 个真 git e2e `#[ignore]`。（AI 演绎）
+  push 面（并发/回滚/隔离区/denyCurrent）/协商分档/gzip/穿越守卫/service 403/
+  后缀匹配）+ 4 个真 git e2e 非 ignore（git 二进制缺失自动跳过）。（AI 演绎）
 
 ## 已知事实
 

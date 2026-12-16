@@ -89,8 +89,11 @@ enum QueueOutcome {
 
 impl ResponseBatcher {
     fn new() -> Self {
+        // 惰性容量：keep-alive 直写稳态（batch 全程为空）不需要预分配，
+        // 48KB 预留只在首个响应真正入队时按需增长（跨 flush 复用容量
+        // 语义不变）
         Self {
-            buf: Vec::with_capacity(BATCH_MAX_BYTES + BATCH_MAX_PAYLOAD),
+            buf: Vec::new(),
             pending_count: 0,
         }
     }
@@ -274,16 +277,22 @@ fn set_loopback_fast_path(socket: &tokio::net::TcpSocket, addr: SocketAddr) {
     }
 }
 
-/// Windows per-core 拓扑专用：绑定为 std listener（不经 tokio IOCP 注册），
-/// 供专用 accept 线程以非阻塞轮询方式收取连接。环回地址附加
-/// SIO_LOOPBACK_FAST_PATH（bind 前设置）。
-#[cfg(windows)]
+/// per-core 分发形态：绑定为 std listener（不经调用方 runtime 的 IO
+/// driver 注册），供专用 accept 线程以非阻塞轮询方式收取连接。
+/// Windows 环回地址附加 SIO_LOOPBACK_FAST_PATH（bind 前设置）。
 fn bind_std_listener(addr: SocketAddr) -> anyhow::Result<std::net::TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
+    #[cfg(windows)]
     set_loopback_fast_path(&socket, addr);
+    // 与 std::net::TcpListener::bind 的平台默认对齐：Unix 设 SO_REUSEADDR
+    // （tokio TcpSocket 不像 std 那样默认设置）。否则同端口上一轮连接的
+    // TIME_WAIT（60s 窗口）会让 bind EADDRINUSE——per-core 测试端口固定
+    // 从 15400 起步连续跑必撞，serve 静默失败只表现成客户端连接拒绝。
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     Ok(socket.listen(1024)?.into_std()?)
 }
@@ -888,10 +897,17 @@ static STATIC_TEMPLATES: LazyLock<std::sync::RwLock<Vec<StaticTemplateEntry>>> =
     });
 
 /// 已构建 pieces 快照：不可变泄漏表 + 原子指针（读侧无锁）。稳态每请求
-/// 一次 Acquire 原子读直查（零 CAS、零锁）；重建仅在模板首命中/登记时发生
+/// 一次 Acquire 原子读直查（零 CAS、零锁）；重建仅在模板首命中时发生
 /// （发布锁内 double-check），旧快照有意泄漏不回收——条目全部是 'static
 /// 字节段，快照总量以模板登记数为界，发布事件有限，无泄漏增长风险。
-struct BuiltTemplatePieces(Vec<BuiltTemplateEntry>);
+/// `covers_all`：entries 已含全部登记条目（merged.len() == 表 len）。置位后
+/// 快照内 miss 即表内 miss——WFB/静态模板混挂场景下未命中模板的请求
+/// （如 POST/动态路径）不再每请求进 RwLock 读锁重扫（闭环压测热点实测
+/// ~11% 采样耗在 miss 重扫上）。
+struct BuiltTemplatePieces {
+    entries: Vec<BuiltTemplateEntry>,
+    covers_all: bool,
+}
 
 static STATIC_TEMPLATE_PIECES: std::sync::atomic::AtomicPtr<BuiltTemplatePieces> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -957,21 +973,57 @@ fn static_template_pieces(
         // （并发读读无冲突）。
         let snapshot = STATIC_TEMPLATE_PIECES.load(std::sync::atomic::Ordering::Acquire);
         if !snapshot.is_null() {
-            let entries: &[BuiltTemplateEntry] = unsafe { &*snapshot }.0.as_slice();
+            let built = unsafe { &*snapshot };
+            let entries: &[BuiltTemplateEntry] = built.entries.as_slice();
             if let Some((_, _, v)) = entries
                 .iter()
                 .find(|(p, m, _)| *p == path && *m == method)
             {
                 return Some(*v);
             }
+            if built.covers_all {
+                // 快照已含全部登记条目：表内必无此 (path, method)，免锁返回
+                return None;
+            }
         }
     }
-    let templates = STATIC_TEMPLATES.read().unwrap();
-    let static_key = templates
-        .iter()
-        .find(|(p, m, _)| *p == path && *m == method)
-        .map(|(p, m, b)| (*p, *m, *b))?;
-    drop(templates);
+    let static_key = {
+        let templates = STATIC_TEMPLATES.read().unwrap();
+        let static_key = templates
+            .iter()
+            .find(|(p, m, _)| *p == path && *m == method)
+            .map(|(p, m, b)| (*p, *m, *b));
+        let Some(static_key) = static_key else {
+            // 表内无此条目。若全部登记条目均已构建（快照 entries.len() 达到
+            // 表长），补发布一份带完备标记的快照：此后该 (path, method) 的
+            // miss 走快照快路径零锁返回——否则未命中模板的请求（WFB 场景
+            // 的主测路由）将每请求拿 RwLock 读锁重扫（实测 ~11% 采样热点）。
+            // 表长读取在锁内完成，drop 后再进发布锁（两锁无嵌套）。
+            let table_len = templates.len();
+            drop(templates);
+            let publish = STATIC_TEMPLATE_PIECES_PUBLISH.lock().unwrap();
+            // SAFETY：同上，快照指针永不悬垂。
+            let old_snapshot = STATIC_TEMPLATE_PIECES.load(std::sync::atomic::Ordering::Acquire);
+            if !old_snapshot.is_null() {
+                let old = unsafe { &*old_snapshot };
+                if !old.covers_all && old.entries.len() == table_len {
+                    let leaked: &'static mut BuiltTemplatePieces =
+                        Box::leak(Box::new(BuiltTemplatePieces {
+                            entries: old.entries.clone(),
+                            covers_all: true,
+                        }));
+                    STATIC_TEMPLATE_PIECES.store(
+                        leaked as *mut BuiltTemplatePieces,
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+            }
+            drop(publish);
+            return None;
+        };
+        drop(templates);
+        static_key
+    };
 
     let bytes = crate::HttpResponse::html(static_key.2.to_string())
         .as_bytes(crate::CompressMode::None, Some(method));
@@ -987,6 +1039,9 @@ fn static_template_pieces(
         // 写出端按空后缀跳过 Date 补插
         None => (Box::leak(bytes.into_boxed_slice()), &[] as &'static [u8]),
     };
+    // 表长在锁内取（登记须发生在服务开始前，运行期恒定）：merged 达到表长
+    // 即快照完备，后续 miss 免锁
+    let table_len = STATIC_TEMPLATES.read().unwrap().len();
     // 发布新快照：发布锁内 double-check（并发同模板构建只发布一份，先到
     // 者已被后者快照收录则直接复用），旧快照整体泄漏不回收。
     let publish = STATIC_TEMPLATE_PIECES_PUBLISH.lock().unwrap();
@@ -995,7 +1050,7 @@ fn static_template_pieces(
     let old: &[BuiltTemplateEntry] = if old_snapshot.is_null() {
         &[]
     } else {
-        unsafe { &*old_snapshot }.0.as_slice()
+        unsafe { &*old_snapshot }.entries.as_slice()
     };
     if let Some((_, _, v)) = old
         .iter()
@@ -1005,8 +1060,9 @@ fn static_template_pieces(
     }
     let mut merged = old.to_vec();
     merged.push((static_key.0, static_key.1, pieces));
+    let covers_all = merged.len() >= table_len;
     let leaked: &'static mut BuiltTemplatePieces =
-        Box::leak(Box::new(BuiltTemplatePieces(merged)));
+        Box::leak(Box::new(BuiltTemplatePieces { entries: merged, covers_all }));
     STATIC_TEMPLATE_PIECES.store(
         leaked as *mut BuiltTemplatePieces,
         std::sync::atomic::Ordering::Release,
@@ -4174,31 +4230,49 @@ impl HttpServer {
                     );
                     tokio::pin!(read);
                     // Err(None) = 超时；Err(Some(msg)) = 解析错误
-                    // 读阶段超时懒重臂（持续请求热路径）：每请求仍取一次
-                    // Instant::now 判断，但距上次重臂不足 SLACK 时沿用现有
-                    // armed deadline 跳过 reset——持续流量下空闲预算始终
-                    // ≥ timeout-SLACK，空闲语义从「timeout 整」放宽为
-                    // 「timeout-SLACK ~ timeout」（SLACK=min(timeout/4,1s)，
-                    // 默认 10s 级超时下窗口偏差 <0.25s）。安全性：Sleep 已
-                    // 触发 ⟹ now-last_rearm ≥ timeout ≥ SLACK，重臂条件必然
-                    // 成立，不会把已触发的 Sleep 留给下一次 select 误杀活跃
-                    // 连接。biased select 先读后钟，poll 顺序与 timeout()
-                    // 等价；超时分支丢弃未完成的 read future，语义同 timeout
-                    // 的超时路径。
-                    let now = tokio::time::Instant::now();
-                    if now.saturating_duration_since(last_rearm)
-                        >= (request_timeout / 4).min(std::time::Duration::from_secs(1))
-                    {
-                        request_read_sleep.as_mut().reset(now + request_timeout);
-                        last_rearm = now;
-                    }
-                    tokio::select! {
-                        biased;
-                        result = &mut read => match result {
+                    // 读快路径（闭环热路径常态）：请求字节已随本次唤醒到达
+                    // （或 cursor 残留含完整请求）时一次 poll 即完成，免去
+                    // Instant::now + 懒重臂判断 + select 钟仲裁——钟分支只在
+                    // 真正挂起等待字节时才进入。poll_fn 借当前任务 waker 试
+                    // 一次；Pending 再走慢路径（语义与原先逐请求仲裁一致）。
+                    let fast = std::future::poll_fn(|cx| match read.as_mut().poll(cx) {
+                        std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
+                        std::task::Poll::Pending => std::task::Poll::Ready(None),
+                    })
+                    .await;
+                    match fast {
+                        Some(result) => match result {
                             Ok(n) => Ok(n),
                             Err(err) => Err(Some(err.to_string())),
                         },
-                        _ = &mut request_read_sleep => Err(None),
+                        None => {
+                            // 读阶段超时懒重臂（持续请求热路径）：每请求仍取一次
+                            // Instant::now 判断，但距上次重臂不足 SLACK 时沿用现有
+                            // armed deadline 跳过 reset——持续流量下空闲预算始终
+                            // ≥ timeout-SLACK，空闲语义从「timeout 整」放宽为
+                            // 「timeout-SLACK ~ timeout」（SLACK=min(timeout/4,1s)，
+                            // 默认 10s 级超时下窗口偏差 <0.25s）。安全性：Sleep 已
+                            // 触发 ⟹ now-last_rearm ≥ timeout ≥ SLACK，重臂条件必然
+                            // 成立，不会把已触发的 Sleep 留给下一次 select 误杀活跃
+                            // 连接。biased select 先读后钟，poll 顺序与 timeout()
+                            // 等价；超时分支丢弃未完成的 read future，语义同 timeout
+                            // 的超时路径。
+                            let now = tokio::time::Instant::now();
+                            if now.saturating_duration_since(last_rearm)
+                                >= (request_timeout / 4).min(std::time::Duration::from_secs(1))
+                            {
+                                request_read_sleep.as_mut().reset(now + request_timeout);
+                                last_rearm = now;
+                            }
+                            tokio::select! {
+                                biased;
+                                result = &mut read => match result {
+                                    Ok(n) => Ok(n),
+                                    Err(err) => Err(Some(err.to_string())),
+                                },
+                                _ = &mut request_read_sleep => Err(None),
+                            }
+                        }
                     }
                 };
                 let n = match outcome {
@@ -4496,28 +4570,24 @@ impl HttpServer {
         crate::grpc::startup_prepare();
         let pipe_ctx = Arc::clone(&self.pipe_ctx);
 
-        // 每核 current-thread 拓扑（plain h1 默认关闭，见
-        // per_core_enabled_with_default）：环境变量 POTATO_PER_CORE 显式
-        // 覆盖（=0 关闭，其余值含 =1 开启）。N 个工作线程各持独立
-        // current-thread runtime 与 SO_REUSEPORT 监听，连接终身单线程亲和
-        // （无工作窃取与跨线程唤醒）。平台不支持 SO_REUSEPORT 时静默回退
-        // 共享监听拓扑。
-        if Self::per_core_enabled_with_default(false) && Self::reuseport_supported() {
+        // 每核 current-thread 拓扑（plain h1 release 默认启用，2026-12-16：
+        // 闭环压测实证吞吐约束在「每请求唤醒延迟链」而非服务端 CPU 饱和——
+        // 本机 20 核 d1 三档并发 per-core 比共享监听 +8.4%/+13.4%/+13.7%
+        // （360k/450k/474k vs 332k/396k/416k QPS），debug 构建保持共享监听
+        // 便于调试）。环境变量 POTATO_PER_CORE 显式覆盖（=0 关闭，其余值
+        // 含 =1 开启）。默认形态为中央 accept 分发（serve_per_core_dispatched，
+        // 无 SO_REUSEPORT 依赖、连接按 round-robin 均衡分布）；POTATO_PER_CORE_
+        // BALANCED=0 显式退回 SO_REUSEPORT 形态（内核四元组哈希分配忙闲不均：
+        // 实测 64 连接 20 worker 有 6 个全空闲、最忙/中位 2.6 倍）。
+        if Self::per_core_enabled_with_default(!cfg!(debug_assertions)) {
             let handle_conn: PerCoreConnHandler = Arc::new(|pipe_ctx, client_addr, stream| {
                 Self::spawn_http1_connection(pipe_ctx, client_addr, HttpStream::from_tcp(stream));
             });
+            if Self::per_core_balanced_dispatch() || !Self::reuseport_supported() {
+                // 分发形态不依赖 SO_REUSEPORT，各平台统一可用
+                return Self::serve_per_core_dispatched(addr, pipe_ctx, handle_conn).await;
+            }
             return Self::serve_per_core(addr, pipe_ctx, handle_conn).await;
-        }
-
-        // Windows 无 SO_REUSEPORT：per-core 拓扑退化为专用 accept 线程 +
-        // 分发到各 worker current-thread runtime（连接终身单线程），拓扑
-        // 形态与 Linux per-core 等价；POTATO_PER_CORE=0 回退共享监听拓扑。
-        #[cfg(windows)]
-        if Self::per_core_enabled_with_default(false) {
-            let handle_conn: PerCoreConnHandler = Arc::new(|pipe_ctx, client_addr, stream| {
-                Self::spawn_http1_connection(pipe_ctx, client_addr, HttpStream::from_tcp(stream));
-            });
-            return Self::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
         }
 
         Self::start_session_cache_cleanup();
@@ -4541,10 +4611,13 @@ impl HttpServer {
 
     /// 每核拓扑开关：POTATO_PER_CORE 显式设置优先（=0 关闭，其余值含 =1
     /// 开启）；未设置时取调用方按协议入口给的默认值。默认值分化依据
-    /// （2026-12-09 同机同客户端 ABBA 对照）：plain h1 闭环负载（zrk 类）
-    /// 下共享监听拓扑 CPU 效率更优（d1 CPU/req 8.4 vs 9.9µs、d8 2.3 vs
-    /// 2.6µs）——SO_REUSEPORT 内核哈希连接分配忙闲不均（20 worker 最忙/
-    /// 最闲 3.8 倍，共享拓扑 1.9 倍），故 plain h1（serve_http）默认关闭；
+    /// （2026-12-16 修订，推翻 2026-12-09「plain h1 默认共享」的结论）：
+    /// 闭环压测的吞吐上限在「每请求唤醒延迟链」而非服务端 CPU 饱和——
+    /// per-core 连接终身单线程亲和（无 run-queue 原子操作与跨线程唤醒），
+    /// 本机 20 核 d1 三档并发吞吐 +8.4%/+13.4%/+13.7%，代价是 CPU/req 略高
+    /// （SO_REUSEPORT 哈希不均导致连接在 worker 间分布偏斜，CPU 侧重于忙
+    /// worker 缓存压力）；该偏斜由默认的分发形态（per_core_balanced_dispatch）
+    /// 消除。plain h1 release 默认启用，debug 保持共享监听便于调试；
     /// TLS/h2 入口维持 release 默认启用（握手与长连接 worker 亲和的既有
     /// ABBA 优势 TLS d1 +32~36%/d8 +13% 保持）。
     fn per_core_enabled_with_default(default_enabled: bool) -> bool {
@@ -4552,6 +4625,19 @@ impl HttpServer {
             return v != *std::ffi::OsStr::new("0");
         }
         default_enabled
+    }
+
+    /// 每核拓扑形态开关：POTATO_PER_CORE_BALANCED 显式设置优先（=0 退回
+    /// SO_REUSEPORT 形态，其余值含 =1 用中央 accept 分发形态）；未设置时
+    /// 默认分发形态。分发形态把连接分配从「内核四元组哈希」换成「中央
+    /// accept 线程 round-robin 均衡投递」，消除内核哈希忙闲不均（实测 64
+    /// 连接 20 worker 有 6 个 worker 全空闲），闭环压测吞吐以最忙 worker
+    /// 的队列延迟为上限，均衡分布直接抬升该上限。
+    fn per_core_balanced_dispatch() -> bool {
+        if let Some(v) = std::env::var_os("POTATO_PER_CORE_BALANCED") {
+            return v != *std::ffi::OsStr::new("0");
+        }
+        true
     }
 
     fn per_core_worker_count() -> usize {
@@ -4602,10 +4688,14 @@ impl HttpServer {
         }
     }
 
-    /// 每核 current-thread 拓扑（实验）：每工作线程一个独立
+    /// 每核 current-thread 拓扑（SO_REUSEPORT 形态）：每工作线程一个独立
     /// current-thread runtime 与 SO_REUSEPORT 监听，accept 与该连接全部
     /// 请求-响应处理终身留在同一线程（tokio 多线程调度器的 run-queue
     /// 原子操作与跨线程唤醒全部消失，线程本地池命中率 100%）。
+    ///
+    /// 默认形态已切换为中央 accept 分发（[`Self::serve_per_core_dispatched`]，
+    /// 消除内核四元组哈希分配忙闲不均）；仅 POTATO_PER_CORE_BALANCED=0 时
+    /// 才进入本函数的 SO_REUSEPORT 形态，供形态对照与回退使用。
     ///
     /// `handle_conn` 决定每连接的处理入口（同步调用，内部自行派发任务）：
     /// http1 直入 [`Self::spawn_http1_connection`]，TLS/h2 入口先握手再分派，
@@ -4613,13 +4703,16 @@ impl HttpServer {
     ///
     /// 停机语义：本 future 挂起在「全部 worker 退出」通知上，不阻塞调用方
     /// 执行器线程；被 [`Self::finish_serve`] 的 select 丢弃时 stop 发送端
-    /// 随之释放，各 worker 的 `changed()` 解除阻塞并退出 accept 循环。
+    /// 释放，各 worker 的 `changed()` 解除阻塞并退出 accept 循环。
     /// 全部 worker 绑定失败时报错返回，与共享拓扑的绑定失败语义对齐。
     pub(crate) async fn serve_per_core(
         addr: SocketAddr,
         pipe_ctx: Arc<PipeContext>,
         handle_conn: PerCoreConnHandler,
     ) -> anyhow::Result<()> {
+        if Self::per_core_balanced_dispatch() {
+            return Self::serve_per_core_dispatched(addr, pipe_ctx, handle_conn).await;
+        }
         let workers = Self::per_core_worker_count();
         // 保活到本 future 结束：被 select 丢弃时释放，触发各 worker 退出
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -4711,21 +4804,22 @@ impl HttpServer {
         Ok(())
     }
 
-    /// Windows per-core 拓扑（无 SO_REUSEPORT 的等价形态）：单个 listener +
-    /// 专用 accept 线程，收取的连接按 round-robin 分发到 N 个 per-core
-    /// current-thread runtime，连接终身钉死在单一 runtime——无工作窃取、
-    /// 无跨线程 IOCP 唤醒，与 Linux per-core 共享同一 `handle_conn` 入口。
+    /// 每核 current-thread 拓扑（中央 accept 分发形态，全平台统一默认）：
+    /// 单个监听 socket + 专用 accept 线程，收取的连接按 round-robin 分发到
+    /// N 个 per-core current-thread runtime，连接终身钉死在单一 runtime——
+    /// 无工作窃取、无跨线程唤醒。与 actix-server 的专用 accept 线程 +
+    /// worker 单线程 runtime 拓扑同构；相比 SO_REUSEPORT 形态去掉了对内核
+    /// 四元组哈希负载均衡的依赖（内核哈希忙闲不均：实测 64 连接 20 worker
+    /// 有 6 个全空闲、最忙/中位 2.6 倍）。
     ///
-    /// 与 actix-server 的专用 accept 线程 + worker 单线程 runtime 拓扑同构，
-    /// 但省掉了 Linux 方案依赖内核四元组负载均衡的 SO_REUSEPORT 前提。
     /// accept 采用非阻塞轮询 + 1ms 空闲小睡：新连接风暴期间连续 drain 不
-    /// 睡眠，空闲期以每毫秒一次的廉价轮询换取停机信号的可响应性。
+    /// 睡眠，空闲期以每毫秒一次的廉价轮询换取停机信号的可响应性（连接
+    /// 建立是一次性成本，闭环/长连接场景该延迟不进请求路径）。
     ///
     /// 停机语义与 [`Self::serve_per_core`] 对齐：serve future 被丢弃时
     /// stop 发送端释放，accept 线程退出、队列发送端随之清空，各 worker
     /// recv 结束退出；全部线程计入退出计数，最后一个退出者唤醒等待端。
-    #[cfg(windows)]
-    pub(crate) async fn serve_per_core_windows(
+    pub(crate) async fn serve_per_core_dispatched(
         addr: SocketAddr,
         pipe_ctx: Arc<PipeContext>,
         handle_conn: PerCoreConnHandler,
@@ -4933,7 +5027,7 @@ impl HttpServer {
                         );
                     });
                 });
-            return Self::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
+            return Self::serve_per_core_dispatched(addr, pipe_ctx, handle_conn).await;
         }
 
         let listener = bind_reuse_listener(addr, self.reuse_port).await?;

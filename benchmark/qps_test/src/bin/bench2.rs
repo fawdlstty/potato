@@ -1,5 +1,5 @@
-// bench2 [端口] [连接数] [秒数] [depth] [路径]
-//   默认: 18080 128 5 1 /hello
+// bench2 [端口] [连接数] [秒数] [depth] [路径] [方法]
+//   默认: 18080 128 5 1 /hello GET
 // keep-alive 长连接流水线压测客户端：每连接一次写 depth 个预构造 GET 请求，
 // 按 Content-Length 精确分帧解析 depth 个响应（状态行校验 200、CL 必须存在、
 // 按体长精确切帧，禁止裸按 \r\n\r\n 当响应结束）。
@@ -184,7 +184,10 @@ fn main() {
     // BENCH_METHOD=POST 切 POST 空体 + Content-Type: text/plain，与榜单仓
     // .load_scripts/user_post.lua 同形（common.configure 的 identity 头同补）；
     // 默认 GET，与 default.lua 形态一致。
-    let method = std::env::var("BENCH_METHOD").unwrap_or_else(|_| "GET".to_string());
+    let method = std::env::args()
+        .nth(6)
+        .or_else(|| std::env::var("BENCH_METHOD").ok())
+        .unwrap_or_else(|| "GET".to_string());
     let req = Arc::new(match method.as_str() {
         "POST" => format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\n\
@@ -202,8 +205,14 @@ fn main() {
 
     let deadline = Instant::now() + Duration::from_secs(secs);
 
+    // 客户端 worker 数：默认 8；WFB 同形实验用 BENCH_WORKERS 调到与 zrk -t 同档
+    let workers: usize = std::env::var("BENCH_WORKERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8);
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
+        .worker_threads(workers)
         .enable_all()
         .build()
         .expect("build tokio runtime");

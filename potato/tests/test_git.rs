@@ -10,7 +10,7 @@
 //! 部分克隆全规格（blob:none/limit、tree:0、object:type、combine、非法
 //! spec ERR）、receive-pack push 引擎（建/更/删 ref、CAS、连通性检查、
 //! atomic、pre/post-receive 钩子、push-options、side-band 报告分帧、浅
-//! 客户端 push 放行）与真 git e2e（#[ignore]）。
+//! 客户端 push 放行）与真 git e2e（无 git 可执行的环境自动跳过）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,16 @@ fn run_git(cwd: &Path, args: &[&str]) {
     );
 }
 
+/// 真 git e2e 的环境守卫：无 git 可执行的环境（部分 CI/Windows 裸机）
+/// 跳过而非挂掉（测试通过但打印跳过原因）。须在 `server_addr()`（构建
+/// fixture）之前调用。
+fn real_git_available() -> bool {
+    matches!(
+        std::process::Command::new("git").arg("--version").output(),
+        Ok(out) if out.status.success()
+    )
+}
+
 fn build_fixture() -> PathBuf {
     let base = std::env::temp_dir().join(format!("potato_git_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -72,7 +82,21 @@ fn build_fixture() -> PathBuf {
         &work,
         &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-m", "second"],
     );
-    run_git(&work, &["tag", "-a", "v1.0", "-m", "release"]);
+    // annotated tag 的 tagger 身份用 -c 自配，不依赖全局 git 配置
+    run_git(
+        &work,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.t",
+            "tag",
+            "-a",
+            "v1.0",
+            "-m",
+            "release",
+        ],
+    );
     run_git(
         &base,
         &[
@@ -154,11 +178,17 @@ async fn push_handler(req: &mut HttpRequest, user: String, repo: String) -> anyh
             }
             Ok(())
         })
-        .post_receive(|_repo, _cmds, opts| {
-            PUSH_LOG
-                .lock()
-                .unwrap()
-                .push(format!("post {}", opts.join(",")));
+        .post_receive(|_repo, cmds, opts| {
+            // post 只收实际落盘成功的命令子集；refs 另记一行，供「成功子集」
+            // 断言使用（与 options 行解耦，refname 各用例互不冲突）
+            let refs = cmds
+                .iter()
+                .map(|c| c.refname.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut log = PUSH_LOG.lock().unwrap();
+            log.push(format!("post {}", opts.join(",")));
+            log.push(format!("post-refs {refs}"));
             Ok(())
         }))
 }
@@ -372,6 +402,16 @@ async fn refs_advertisement_format() {
             "P2b caps must advertise {cap}: {caps}"
         );
     }
+    // agent 能力（协议惯例版本串）与 symref=HEAD（HEAD 为符号引用且目标
+    // 存在时挂首条 ref 行 caps，值为完整 refname）。
+    assert!(
+        caps.split(' ').any(|c| c.starts_with("agent=potato/")),
+        "agent capability must be advertised: {caps}"
+    );
+    assert!(
+        caps.contains("symref=HEAD:refs/heads/main"),
+        "symref=HEAD must ride the HEAD line caps: {caps}"
+    );
     assert!(!head_oid.is_empty());
     // tag 条目与 peel 条目相邻
     let tag_idx = refs.iter().position(|l| l.ends_with(" refs/tags/v1.0")).expect("tag advertised");
@@ -712,8 +752,9 @@ async fn deepen_depth_one() {
 /// shallow-update 段，段后多出任何 NAK/pack 字节都会漏进客户端下一回合流，
 /// 触发 "expected shallow list"）：
 /// - 无 done 无 have：仅 shallow-update 段（无 deepen 时为空体）；
-/// - 无 done 带 have：段 + 裸 NAK，无 pack；
-/// - 带 done：段 + NAK + pack（其余 deepen 测试覆盖）。
+/// - 无 done 带 have：段 + 单 ack 模式裸 ACK 行（have 为公共点时；
+///   无公共点则裸 NAK），无 pack；
+/// - 带 done：段 + ACK/NAK + pack（其余 deepen 测试覆盖）。
 #[tokio::test]
 async fn no_done_round_trips() {
     let addr = server_addr().await;
@@ -736,7 +777,8 @@ async fn no_done_round_trips() {
         "no-done deepen reply is the shallow section only"
     );
 
-    // 协商回合：want + deepen + flush + have + flush（无 done）→ 段 + NAK。
+    // 协商回合：want + deepen + flush + have + flush（无 done）→ 段 + 裸
+    // ACK（单 ack 模式：have 是服务端对象库已有的公共点，首个即回）。
     let mut body = Vec::new();
     body.extend(pkt_line(format!("want {head} side-band-64k\n").as_bytes()));
     body.extend(pkt_line(b"deepen 1"));
@@ -748,10 +790,10 @@ async fn no_done_round_trips() {
     let payload = decode_chunked(&res.body);
     let mut expected = pkt_line(format!("shallow {head}\n").as_bytes());
     expected.extend_from_slice(b"0000");
-    expected.extend_from_slice(b"0008NAK\n");
-    assert_eq!(payload, expected, "negotiation round: section + NAK, no pack");
+    expected.extend(pkt_line(format!("ACK {parent}\n").as_bytes()));
+    assert_eq!(payload, expected, "negotiation round: section + ACK, no pack");
 
-    // 非 deepen 协商回合：want + flush + have + flush（无 done）→ 仅 NAK。
+    // 非 deepen 协商回合：want + flush + have + flush（无 done）→ 仅裸 ACK。
     let mut body = Vec::new();
     body.extend(pkt_line(format!("want {head}\n").as_bytes()));
     body.extend_from_slice(b"0000");
@@ -760,7 +802,11 @@ async fn no_done_round_trips() {
     let res = post_upload(&addr, "nodone", &body).await;
     assert_eq!(res.status, 200);
     let payload = decode_chunked(&res.body);
-    assert_eq!(payload, b"0008NAK\n", "non-deepen negotiation round: NAK only");
+    let expected = pkt_line(format!("ACK {parent}\n").as_bytes());
+    assert_eq!(
+        payload, expected,
+        "non-deepen negotiation round: bare ACK only"
+    );
 
     // 无 deepen 无 have 无 done（真客户端不会发）：空体不炸。
     let mut body = Vec::new();
@@ -2147,13 +2193,16 @@ async fn receive_pack_sideband() {
     assert!(matches!(lines.last(), Some(None)), "outer flush terminates");
 }
 
-/// 真 git 客户端 push 端到端（#[ignore]：显式 `-- --ignored` 本地实测）——
-/// 空仓 clone → 提交 → push（create+全量包）→ 重 clone 内容一致 → 增量
-/// update → atomic 双分支 → push-options → force 覆盖 → 钩子拒绝 →
-/// 删分支；各阶段 `git fsck` 校验仓健康。
+/// 真 git 客户端 push 端到端——空仓 clone → 提交 → push（create+全量包）
+/// → 重 clone 内容一致 → 增量 update → atomic 双分支 → push-options →
+/// force 覆盖 → 钩子拒绝 → 删分支；各阶段 `git fsck` 校验仓健康。无 git
+/// 可执行的环境打印提示后跳过。
 #[tokio::test]
-#[ignore]
 async fn git_real_push_roundtrip() {
+    if !real_git_available() {
+        eprintln!("git not found, skipping real-git e2e");
+        return;
+    }
     let addr = server_addr().await;
     let base = FIXTURE.get().unwrap().parent().unwrap().to_path_buf();
     let bare = base.join("push_e2e.git");
@@ -2280,8 +2329,21 @@ async fn git_real_push_roundtrip() {
         );
     }
 
-    // 6) force push（服务端默认放行 non-ff）
-    run_git(&src, &["commit", "--amend", "-m", "c1-forced"]);
+    // 6) force push（服务端默认放行 non-ff）。amend 的 committer 身份用
+    //    -c 自配，不依赖全局 git 配置。
+    run_git(
+        &src,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.t",
+            "commit",
+            "--amend",
+            "-m",
+            "c1-forced",
+        ],
+    );
     let push = std::process::Command::new("git")
         .args(["-C", src.to_str().unwrap(), "push", "--force", "origin", "main"])
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -2372,30 +2434,21 @@ fn pkt_line(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// fixture worktree HEAD（构造 fetch 增量后断言对齐用）。
-fn work_head() -> String {
-    let base = FIXTURE.get().unwrap().parent().unwrap();
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            base.join("work").to_str().unwrap(),
-            "rev-parse",
-            "main",
-        ])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// 真实 git 客户端端到端（#[ignore]：显式 `-- --ignored` 本地实测用，
-/// 不进默认测试集）——clone（协议 v0 与 v2 各一遍，v2 验证服务端 v0
-/// 广告自动降级）→ fsck → fixture 推进新提交 → fetch 增量 → 对齐断言。
+/// 真实 git 客户端端到端——clone（协议 v0 与 v2 各一遍，v2 验证服务端
+/// v0 广告自动降级）→ fsck → 推进新提交 → fetch 增量 → 对齐断言。全程
+/// 用自有裸仓 + 自有 worktree（不写共享 demo.git / work fixture，并行
+/// 下与钉死 demo 内容的用例互不踩）。无 git 可执行的环境打印提示后跳过。
 #[tokio::test]
-#[ignore]
 async fn git_real_clone_and_fetch() {
+    if !real_git_available() {
+        eprintln!("git not found, skipping real-git e2e");
+        return;
+    }
     let addr = server_addr().await;
-    let base = FIXTURE.get().unwrap().parent().unwrap().to_path_buf();
-    let url = format!("http://alice:secret@{addr}/alice/demo.git");
+    let base = fixture_base();
+    let bare = make_bare_repo_from_demo("fetch_e2e");
+    let work = make_source_repo("fetch_e2e_work");
+    let url = format!("http://alice:secret@{addr}/alice/fetch_e2e.git");
 
     for (label, extra) in [
         ("v0", vec!["-c", "protocol.version=0"]),
@@ -2433,10 +2486,9 @@ async fn git_real_clone_and_fetch() {
             "annotated tag must arrive with clone ({label})"
         );
 
-        // fetch 增量：fixture worktree 加第三提交推回 bare（本地推送，
+        // fetch 增量：自有 worktree 加第三提交推回自有 bare（本地推送，
         // 不走 HTTP），客户端 fetch 后 origin/main 必须对齐
         if label == "v0" {
-            let work = base.join("work");
             std::fs::write(work.join("third.txt"), b"third commit\n").unwrap();
             run_git(&work, &["add", "."]);
             run_git(
@@ -2451,10 +2503,7 @@ async fn git_real_clone_and_fetch() {
                     "third",
                 ],
             );
-            run_git(
-                &work,
-                &["push", FIXTURE.get().unwrap().to_str().unwrap(), "main"],
-            );
+            run_git(&work, &["push", bare.to_str().unwrap(), "main"]);
         }
 
         let fetch = std::process::Command::new("git")
@@ -2473,10 +2522,11 @@ async fn git_real_clone_and_fetch() {
                 .args(["-C", dir.to_str().unwrap(), "rev-parse", "origin/main"])
                 .output()
                 .unwrap();
+            let expect = git_out(&work, &["rev-parse", "main"]);
             assert_eq!(
                 String::from_utf8_lossy(&got.stdout).trim(),
-                work_head(),
-                "fetch must advance origin/main to fixture HEAD"
+                expect,
+                "fetch must advance origin/main to the worktree HEAD"
             );
         }
         let fsck2 = std::process::Command::new("git")
@@ -2494,7 +2544,6 @@ async fn git_real_clone_and_fetch() {
     // tag v2.0。fetch 分支更新时客户端只 want 新 commit（fetch 默认带
     // include-tag 能力），tag 由服务端按 include-tag 语义随包补送、
     // 客户端 auto-follow 落 refs。
-    let work = base.join("work");
     std::fs::write(work.join("fourth.txt"), b"fourth commit\n").unwrap();
     run_git(&work, &["add", "."]);
     run_git(
@@ -2509,12 +2558,25 @@ async fn git_real_clone_and_fetch() {
             "fourth",
         ],
     );
-    run_git(&work, &["tag", "-a", "v2.0", "-m", "second tag"]);
+    run_git(
+        &work,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.t",
+            "tag",
+            "-a",
+            "v2.0",
+            "-m",
+            "second tag",
+        ],
+    );
     run_git(
         &work,
         &[
             "push",
-            FIXTURE.get().unwrap().to_str().unwrap(),
+            bare.to_str().unwrap(),
             "main",
             "v2.0",
         ],
@@ -2554,15 +2616,19 @@ async fn git_real_clone_and_fetch() {
     );
 }
 
-/// 真 git 客户端浅克隆 + 部分克隆端到端（#[ignore]）：自有裸仓 + HTTP
-/// push 全链路（不与 git_real_clone_and_fetch 共享 demo 推送，两 e2e 并行
-/// 互不踩）。clone --depth=1 → fetch --deepen=1 → 浅客户端 push 新提交 →
+/// 真 git 客户端浅克隆 + 部分克隆端到端：自有裸仓 + HTTP push 全链路
+/// （不与 git_real_clone_and_fetch 共享 demo 推送，两 e2e 并行互不踩）。
+/// clone --depth=1 → fetch --deepen=1 → 浅客户端 push 新提交 →
 /// 普通 fetch → fetch --unshallow；clone --filter=blob:none（checkout 触发
 /// lazy fetch 回路）→ --filter=blob:limit=1k → --filter=tree:0；各阶段断言
 /// shallow 文件、文件内容与仓健康（全程协议 v0 钉死服务端真实协议）。
+/// 无 git 可执行的环境打印提示后跳过。
 #[tokio::test]
-#[ignore]
 async fn git_real_shallow_and_partial_clone() {
+    if !real_git_available() {
+        eprintln!("git not found, skipping real-git e2e");
+        return;
+    }
     let addr = server_addr().await;
     let base = fixture_base();
 
@@ -3578,14 +3644,17 @@ async fn v2_fetch_engine_equivalence() {
     );
 }
 
-/// 真实 git 客户端端到端·协议 v2 面（#[ignore]：显式 `-- --ignored` 本地
-/// 实测用）——v2 clone（ls-refs + fetch 全链路）→ v0 对照 → v2 浅克隆
-/// （clone --depth=1 / fetch --deepen=1）→ v2 部分克隆（--filter=blob:none
-/// + checkout 触发 lazy fetch 补拉）→ push（push 面无 v2 形态，恒走 v0）
-/// → v0 克隆的 v2 增量 fetch 对齐。
+/// 真实 git 客户端端到端·协议 v2 面——v2 clone（ls-refs + fetch 全链路）
+/// → v0 对照 → v2 浅克隆（clone --depth=1 / fetch --deepen=1）→ v2 部分
+/// 克隆（--filter=blob:none + checkout 触发 lazy fetch 补拉）→ push
+/// （push 面无 v2 形态，恒走 v0）→ v0 克隆的 v2 增量 fetch 对齐。无 git
+/// 可执行的环境打印提示后跳过。
 #[tokio::test]
-#[ignore]
 async fn git_real_v2_clone_fetch_push() {
+    if !real_git_available() {
+        eprintln!("git not found, skipping real-git e2e");
+        return;
+    }
     let addr = server_addr().await;
     let base = fixture_base();
     let bare = make_bare_repo_from_demo("v2_e2e");
@@ -3807,4 +3876,1403 @@ async fn git_real_v2_clone_fetch_push() {
         "v2 fetch advances origin/main to the pushed tip"
     );
     git_fsck(&c0);
+}
+
+// ---------------------------------------------------------------------------
+// 路由/HTTP 面回归：参数穿越守卫、service 参数畸形输入、HTTP/1.0 降级、
+// pkt-line 边界、dumb 形态落点
+// ---------------------------------------------------------------------------
+
+/// H1 回归：git 路由参数解码后穿越守卫——先按原始路径匹配模板、handler
+/// 取参时才做 %XX 解码，解码后含分隔符/父目录/隐藏前缀/控制字符的参数
+/// 一律 400，不得 panic 也不得落进 handler；合法仓库名（含点、连字符）
+/// 不受影响。
+#[tokio::test]
+async fn route_param_traversal_rejected() {
+    let addr = server_addr().await;
+    // (请求路径, 说明)：GET info/refs 面与 POST upload-pack 面同守卫。
+    // 断言 400 = 守卫层拒绝；handler 层的仓缺失 404、鉴权 401 都不是 400，
+    // 不会误伤。
+    let get_paths = [
+        ("/alice/x%2f..%2fetc.git/info/refs", "decoded '/' escapes the segment"),
+        ("/alice/%2e%2e%2fetc.git/info/refs", "decoded '..' prefix"),
+        ("/x%2f..%2fetc.git/info/refs", "single-segment {solo}.git template, decoded '/'"),
+        ("/%2e%2e%2fetc.git/info/refs", "single-segment template, decoded '..'"),
+        ("/alice/a%5cb.git/info/refs", "decoded backslash"),
+        ("/alice/.hidden.git/info/refs", "hidden-dot prefix"),
+        ("/alice/de%2fmo.git/info/refs", "decoded '/' mid-name"),
+    ];
+    for (path, why) in get_paths {
+        let req = format!(
+            "GET {path}?service=git-upload-pack HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nConnection: close\r\n\r\n"
+        );
+        let res = http_request(&addr, req).await.unwrap();
+        assert_eq!(
+            res.status, 400,
+            "traversal form must 400 ({why}): {path} -> {}",
+            res.status
+        );
+    }
+    // POST 面同守卫（守卫在协议解析之前，空 body 即可触达）。
+    let req = format!(
+        "POST /alice/x%2f..%2fetc.git/git-upload-pack HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let res = http_request(&addr, req).await.unwrap();
+    assert_eq!(res.status, 400, "POST face must be guarded the same");
+
+    // 合法形态不受影响：user 参数含点/连字符照常进 handler（真实仓 → 200）；
+    // repo 参数含点进 handler（仓不存在 → 404，证明未在守卫层 400）。
+    let req = format!(
+        "GET /al-ice.1/demo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nConnection: close\r\n\r\n"
+    );
+    let res = http_request(&addr, req).await.unwrap();
+    assert_eq!(
+        res.status, 200,
+        "dots/hyphens in params must pass the guard"
+    );
+    let req = format!(
+        "GET /alice/de.mo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nConnection: close\r\n\r\n"
+    );
+    let res = http_request(&addr, req).await.unwrap();
+    assert_eq!(
+        res.status, 404,
+        "dotted repo name reaches the handler (missing repo 404), not the guard"
+    );
+}
+
+/// H2 回归：service 参数畸形输入钉死——多个 service 参数 400（语义歧义，
+/// 不得静默末值胜出）；大小写混淆按精确白名单 403；缺失/空值 403；
+/// 未知值 403。全部不 panic、不误入协议引擎。
+#[tokio::test]
+async fn service_param_malformed_pinned() {
+    let addr = server_addr().await;
+    let cases: &[(&str, u16)] = &[
+        (
+            "/alice/demo.git/info/refs?service=git-upload-pack&service=git-receive-pack",
+            400,
+        ),
+        (
+            "/alice/demo.git/info/refs?service=git-receive-pack&service=git-upload-pack",
+            400,
+        ),
+        ("/alice/demo.git/info/refs?service=Git-Upload-Pack", 403),
+        ("/alice/demo.git/info/refs?service=", 403),
+        ("/alice/demo.git/info/refs", 403),
+        ("/alice/demo.git/info/refs?service=git-impack", 403),
+    ];
+    for (target, expect) in cases {
+        let req = format!(
+            "GET {target} HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nConnection: close\r\n\r\n"
+        );
+        let res = http_request(&addr, req).await.unwrap();
+        assert_eq!(res.status, *expect, "malformed service form {target}");
+    }
+}
+
+/// H3 回归：HTTP/1.0 客户端的流式（chunked）响应降级——不发
+/// Transfer-Encoding（1.0 禁 TE），改整段缓冲 + Content-Length 完整可读
+/// （NAK + pack 头完好）；HTTP/1.1 对照仍走 chunked。
+#[tokio::test]
+async fn http10_stream_downgrade() {
+    let addr = server_addr().await;
+    let head = fixture_head_oid();
+    let mut body = Vec::new();
+    body.extend(pkt_line(format!("want {head} ofs-delta no-progress\n").as_bytes()));
+    body.extend_from_slice(b"0000");
+    body.extend(pkt_line(b"done"));
+
+    // HTTP/1.0：无 TE 头、有 CL 且与 body 等长、体首 NAK pkt + pack。
+    let req = format!(
+        "POST /alice/demo.git/git-upload-pack HTTP/1.0\r\nHost: t\r\n{AUTH_OK}\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(&body);
+    let res = http_request(&addr, raw).await.unwrap();
+    assert_eq!(res.status, 200, "http/1.0 upload-pack must succeed");
+    assert!(
+        !res.headers.contains_key("transfer-encoding"),
+        "http/1.0 response must not carry Transfer-Encoding: {:?}",
+        res.headers
+    );
+    assert_eq!(
+        res.headers.get("content-length").map(String::as_str),
+        Some(res.body.len().to_string()).as_deref(),
+        "buffered downgrade must declare the exact length"
+    );
+    assert!(
+        res.body.starts_with(b"0008NAK\n"),
+        "downgraded body must be the complete pkt stream"
+    );
+    assert_eq!(&res.body[8..12], b"PACK", "pack magic intact after downgrade");
+    assert_eq!(
+        res.headers.get("connection").map(String::as_str),
+        Some("close"),
+        "http/1.0 without keep-alive must close the connection"
+    );
+
+    // HTTP/1.1 对照：同一请求仍走 chunked（TE 头在，体为 chunk 帧）。
+    let req = format!(
+        "POST /alice/demo.git/git-upload-pack HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(&body);
+    let res = http_request(&addr, raw).await.unwrap();
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.headers.get("transfer-encoding").map(String::as_str),
+        Some("chunked"),
+        "http/1.1 must keep chunked streaming"
+    );
+    assert!(
+        decode_chunked(&res.body).starts_with(b"0008NAK\n"),
+        "chunked body decodes to the same NAK-first stream"
+    );
+}
+
+/// H5 回归：pkt-line 上限边界——want 行整条贴 git LARGE_PACKET_MAX
+/// （65520 含长度前缀）与 u16 表达上限（0xffff），超长尾部挂未知能力
+/// （v0 未知能力忽略，请求仍合法），两形态都正常处理不 panic。
+#[tokio::test]
+async fn pkt_line_near_max_boundary() {
+    let addr = server_addr().await;
+    let head = fixture_head_oid();
+    for total in [65520usize, 0xffff] {
+        let data_len = total - 4;
+        let fixed = format!("want {head} ");
+        let line = format!("{fixed}{}\n", "x".repeat(data_len - fixed.len() - 1));
+        assert_eq!(line.len() + 4, total, "pkt must span exactly {total}");
+        let mut body = Vec::with_capacity(total + 16);
+        body.extend_from_slice(format!("{:04x}", line.len() + 4).as_bytes());
+        body.extend_from_slice(line.as_bytes());
+        body.extend_from_slice(b"0000");
+        body.extend(pkt_line(b"done"));
+        let res = post_upload(&addr, "demo", &body).await;
+        assert_eq!(res.status, 200, "boundary pkt (total {total}) must be accepted");
+        let payload = decode_chunked(&res.body);
+        assert!(
+            payload.starts_with(b"0008NAK\n"),
+            "boundary want (total {total}) must be answered with NAK + pack"
+        );
+        assert_eq!(&payload[8..12], b"PACK", "pack magic at boundary (total {total})");
+    }
+}
+
+/// H5 回归：dumb 形态落点钉死——`GET /repo.git/HEAD` 不命中 git 端点
+/// 形态，回落通用管线 404；`GET /repo.git/info/refs` 无 service 参数按
+/// 「不支持 dumb 协议」403。
+#[tokio::test]
+async fn dumb_forms_pinned() {
+    let addr = server_addr().await;
+    let req = format!(
+        "GET /alice/demo.git/HEAD HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nConnection: close\r\n\r\n"
+    );
+    let res = http_request(&addr, req).await.unwrap();
+    assert_eq!(res.status, 404, "dumb HEAD fetch must fall through to 404");
+    let req = format!(
+        "GET /alice/demo.git/info/refs HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nConnection: close\r\n\r\n"
+    );
+    let res = http_request(&addr, req).await.unwrap();
+    assert_eq!(res.status, 403, "dumb info/refs (no service) must 403");
+}
+
+// ---------------------------------------------------------------------------
+// push/写入面审查修复配套测试（S1 并发串行化 / S2 post 成功子集 / S3
+// refname 规则 / S4 检出分支保护 / S5 重复 refname / S7 unpacker error
+// 全拒 / S8 per-ref ng / S9 删除顺序 / S10 浅仓 graft / S11 隔离区 /
+// S15 Content-Type）。放尾部独立 mod，与既有用例零交集。
+// ---------------------------------------------------------------------------
+
+mod push_face_fixes {
+    use super::*;
+
+    fn count_pack_files(repo: &Path) -> usize {
+        std::fs::read_dir(repo.join("objects").join("pack"))
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn quarantine_dirs(repo: &Path) -> Vec<String> {
+        std::fs::read_dir(repo.join("objects"))
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("tmp-potato-quarantine-"))
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// S1：并发 push 同一 ref（各自带正确 old）必须恰一胜一败——per-repo
+    /// 写锁消除「读现值 → 落盘」TOCTOU，最终 ref 值与胜者一致且 fsck 干净。
+    #[tokio::test]
+    async fn receive_pack_concurrent_update_serialized() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_concurrent");
+        let src = make_source_repo("push_concurrent_src");
+        let c2 = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        // 先正常推 c3 进 bare（种子对象），race ref 起点为 c3
+        std::fs::write(src.join("race.txt"), b"race\n").unwrap();
+        run_git(&src, &["add", "."]);
+        run_git(&src, &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-m", "c3"]);
+        let c3 = git_rev_parse(&src, "HEAD").unwrap();
+        let body = push_body(
+            &[(c2.as_str(), c3.as_str(), "refs/heads/main")],
+            &["report-status"],
+            &[],
+            &pack_delta(&src, &c3, &c2),
+        );
+        let res = do_push(&addr, "push_concurrent", &body).await;
+        assert_eq!(parse_report(&res.body).1, vec!["ok refs/heads/main".to_string()]);
+        let c1 = git_rev_parse(&bare, "refs/heads/main~2").unwrap();
+        run_git(&bare, &["update-ref", "refs/heads/race", &c3]);
+        let pack = pack_objects(&bare, &[]);
+        // 两个不同 new（均为 commit，fsck 安全）竞写同一 ref：后到者 old 失效
+        let body_a = push_body(
+            &[(c3.as_str(), c2.as_str(), "refs/heads/race")],
+            &["report-status"],
+            &[],
+            &pack,
+        );
+        let body_b = push_body(
+            &[(c3.as_str(), c1.as_str(), "refs/heads/race")],
+            &["report-status"],
+            &[],
+            &pack,
+        );
+        let (ra, rb) = tokio::join!(
+            do_push(&addr, "push_concurrent", &body_a),
+            do_push(&addr, "push_concurrent", &body_b)
+        );
+        assert_eq!(ra.status, 200);
+        assert_eq!(rb.status, 200);
+        let (unpack_a, res_a) = parse_report(&ra.body);
+        let (unpack_b, res_b) = parse_report(&rb.body);
+        assert_eq!(unpack_a.as_deref(), Some("ok"));
+        assert_eq!(unpack_b.as_deref(), Some("ok"));
+        assert_eq!(res_a.len(), 1);
+        assert_eq!(res_b.len(), 1);
+        // 恰一 ok 一 ng fetch first（胜者不定，串行化语义下必有一败）
+        let pair = [
+            (c2.clone(), res_a[0].clone()),
+            (c1.clone(), res_b[0].clone()),
+        ];
+        let wins = pair.iter().filter(|(_, r)| r == "ok refs/heads/race").count();
+        let fetch_first =
+            pair.iter().filter(|(_, r)| r == "ng refs/heads/race fetch first").count();
+        assert_eq!(wins, 1, "exactly one winner: {pair:?}");
+        assert_eq!(fetch_first, 1, "exactly one loser with fetch first: {pair:?}");
+        let winner = pair.iter().find(|(_, r)| r.starts_with("ok ")).unwrap().0.clone();
+        assert_eq!(git_rev_parse(&bare, "refs/heads/race").unwrap(), winner);
+        git_fsck(&bare);
+    }
+
+    /// S1：并发删除两条不同 packed-only ref——packed-refs 唯一临时名原子
+    /// 重写互不覆盖，两条删除都成功、无复活条目、其余条目保留。
+    #[tokio::test]
+    async fn receive_pack_concurrent_packed_delete() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_conc_del");
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        run_git(&bare, &["update-ref", "refs/heads/conc_a", &main]);
+        run_git(&bare, &["update-ref", "refs/heads/conc_b", &main]);
+        run_git(&bare, &["pack-refs", "--all"]);
+        assert!(!bare.join("refs/heads/conc_a").exists(), "conc_a packed-only");
+        let body_a = push_body(
+            &[(main.as_str(), ZERO, "refs/heads/conc_a")],
+            &["report-status"],
+            &[],
+            &[],
+        );
+        let body_b = push_body(
+            &[(main.as_str(), ZERO, "refs/heads/conc_b")],
+            &["report-status"],
+            &[],
+            &[],
+        );
+        let (ra, rb) = tokio::join!(
+            do_push(&addr, "push_conc_del", &body_a),
+            do_push(&addr, "push_conc_del", &body_b)
+        );
+        assert_eq!(ra.status, 200);
+        assert_eq!(rb.status, 200);
+        let (unpack_a, res_a) = parse_report(&ra.body);
+        let (unpack_b, res_b) = parse_report(&rb.body);
+        assert_eq!(unpack_a.as_deref(), Some("ok"));
+        assert_eq!(unpack_b.as_deref(), Some("ok"));
+        assert_eq!(res_a, vec!["ok refs/heads/conc_a".to_string()]);
+        assert_eq!(res_b, vec!["ok refs/heads/conc_b".to_string()]);
+        assert!(git_rev_parse(&bare, "refs/heads/conc_a").is_none());
+        assert!(git_rev_parse(&bare, "refs/heads/conc_b").is_none());
+        let packed = std::fs::read_to_string(bare.join("packed-refs")).unwrap();
+        assert!(
+            !packed.lines().any(|l| l.ends_with(" refs/heads/conc_a")
+                || l.ends_with(" refs/heads/conc_b")),
+            "deleted entries must not resurrect: {packed}"
+        );
+        assert!(
+            packed.lines().any(|l| l.ends_with(" refs/heads/main")),
+            "sibling entries must survive the concurrent rewrites"
+        );
+        git_fsck(&bare);
+    }
+
+    /// S2：post-receive 只对实际落盘成功的命令触发且只收成功子集；
+    /// pre-receive 整批拒绝时 post 不触发。
+    #[tokio::test]
+    async fn receive_pack_post_receive_success_subset() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_postsubset");
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        let tag = git_rev_parse(&bare, "refs/tags/v1.0").unwrap();
+        // 部分成功：post_ok 建立；post_stale old 不存在 → fetch first
+        let body = push_body(
+            &[
+                (ZERO, main.as_str(), "refs/heads/post_ok"),
+                (tag.as_str(), main.as_str(), "refs/heads/post_stale"),
+            ],
+            &["report-status", "push-options"],
+            &["s2subset"],
+            &pack_objects(&bare, &[]),
+        );
+        let res = do_push(&addr, "push_postsubset", &body).await;
+        assert_eq!(res.status, 200);
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(
+            results,
+            vec![
+                "ok refs/heads/post_ok".to_string(),
+                "ng refs/heads/post_stale fetch first".to_string()
+            ]
+        );
+        {
+            let log = PUSH_LOG.lock().unwrap();
+            assert!(
+                log.iter().any(|l| l == "post-refs refs/heads/post_ok"),
+                "post must receive exactly the applied subset: {:?}",
+                log
+            );
+            assert!(
+                !log.iter().any(|l| l.contains("refs/heads/post_stale")),
+                "rejected command must not reach post-receive: {:?}",
+                log
+            );
+        }
+        // 整批拒绝：post 不触发（「更新落盘后才调用」契约）
+        let body = push_body(
+            &[(ZERO, main.as_str(), "refs/heads/s2declined/blocked")],
+            &["report-status", "push-options"],
+            &["s2declined"],
+            &pack_objects(&bare, &[]),
+        );
+        let res = do_push(&addr, "push_postsubset", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(
+            results,
+            vec!["ng refs/heads/s2declined/blocked pre-receive hook declined".to_string()]
+        );
+        {
+            let log = PUSH_LOG.lock().unwrap();
+            assert!(
+                log.iter().any(|l| l == "pre s2declined"),
+                "pre-receive must have seen the push: {:?}",
+                log
+            );
+            assert!(
+                !log.iter().any(|l| l.contains("refs/heads/s2declined")),
+                "declined push must not trigger post-receive: {:?}",
+                log
+            );
+        }
+    }
+
+    /// S3：refname 组件规则——组件不得以 `.` 结尾、全名不得含 `@{`；
+    /// `foo.bar` 与 `@x` 等合法形态放行。
+    #[tokio::test]
+    async fn receive_pack_refname_component_rules() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_refname");
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        for bad in ["refs/heads/foo.", "refs/heads/@{x}"] {
+            let body = push_body(
+                &[(ZERO, main.as_str(), bad)],
+                &["report-status"],
+                &[],
+                &pack_objects(&bare, &[]),
+            );
+            let res = do_push(&addr, "push_refname", &body).await;
+            let (_, results) = parse_report(&res.body);
+            assert_eq!(results, vec![format!("ng {bad} funny refname")], "{bad}");
+            assert!(git_rev_parse(&bare, bad).is_none());
+        }
+        for good in ["refs/heads/foo.bar", "refs/heads/@x"] {
+            let body = push_body(
+                &[(ZERO, main.as_str(), good)],
+                &["report-status"],
+                &[],
+                &pack_objects(&bare, &[]),
+            );
+            let res = do_push(&addr, "push_refname", &body).await;
+            let (_, results) = parse_report(&res.body);
+            assert_eq!(results, vec![format!("ok {good}")], "{good}");
+            assert_eq!(git_rev_parse(&bare, good).unwrap(), main);
+        }
+    }
+
+    /// S4：non-bare 仓检出分支保护——更新/删 HEAD 指向的分支被拒
+    /// （denyCurrentBranch / denyDeleteCurrent 文案对齐 git），其他分支不受限。
+    #[tokio::test]
+    async fn receive_pack_deny_current_branch() {
+        let addr = server_addr().await;
+        let base = FIXTURE.get().unwrap().parent().unwrap().to_path_buf();
+        let wt = base.join("push_nonbare_wt");
+        let dir = base.join("push_nonbare.git");
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&dir);
+        // non-bare 工作树形态：先正常 init + 提交（core.bare=false，HEAD
+        // symref → refs/heads/main），再把 .git 上移为 push_nonbare.git
+        //（git-dir 形态，handler 经 <name>.git 寻址）
+        run_git(&base, &["init", "-b", "main", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("seed.txt"), b"seed\n").unwrap();
+        run_git(&wt, &["add", "."]);
+        run_git(
+            &wt,
+            &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-m", "seed"],
+        );
+        std::fs::rename(wt.join(".git"), &dir).unwrap();
+        let _ = std::fs::remove_dir_all(&wt);
+        let main = git_rev_parse(&dir, "refs/heads/main").unwrap();
+        // 更新检出分支 → 拒
+        let body = push_body(
+            &[(main.as_str(), main.as_str(), "refs/heads/main")],
+            &["report-status"],
+            &[],
+            &pack_objects(&dir, &[]),
+        );
+        let res = do_push(&addr, "push_nonbare", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(
+            results,
+            vec!["ng refs/heads/main branch is currently checked out".to_string()]
+        );
+        // 删检出分支 → 拒
+        let body = push_body(
+            &[(main.as_str(), ZERO, "refs/heads/main")],
+            &["report-status"],
+            &[],
+            &[],
+        );
+        let res = do_push(&addr, "push_nonbare", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(
+            results,
+            vec!["ng refs/heads/main deletion of the current branch prohibited".to_string()]
+        );
+        assert_eq!(git_rev_parse(&dir, "refs/heads/main").unwrap(), main);
+        // 其他分支不受限
+        let body = push_body(
+            &[(ZERO, main.as_str(), "refs/heads/side")],
+            &["report-status"],
+            &[],
+            &pack_objects(&dir, &[]),
+        );
+        let res = do_push(&addr, "push_nonbare", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(results, vec!["ok refs/heads/side".to_string()]);
+        let body = push_body(
+            &[(main.as_str(), ZERO, "refs/heads/side")],
+            &["report-status"],
+            &[],
+            &[],
+        );
+        let res = do_push(&addr, "push_nonbare", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(results, vec!["ok refs/heads/side".to_string()]);
+        assert!(git_rev_parse(&dir, "refs/heads/side").is_none());
+    }
+
+    /// S5：同一 push 内重复 refname → 重复者全部 `ng multiple updates for
+    /// ref`，其余命令正常。
+    #[tokio::test]
+    async fn receive_pack_duplicate_refname() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_dupref");
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        let body = push_body(
+            &[
+                (ZERO, main.as_str(), "refs/heads/dup"),
+                (main.as_str(), ZERO, "refs/heads/dup"),
+                (ZERO, main.as_str(), "refs/heads/dupmate"),
+            ],
+            &["report-status"],
+            &[],
+            &pack_objects(&bare, &[]),
+        );
+        let res = do_push(&addr, "push_dupref", &body).await;
+        assert_eq!(res.status, 200);
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(
+            results,
+            vec![
+                "ng refs/heads/dup multiple updates for ref".to_string(),
+                "ng refs/heads/dup multiple updates for ref".to_string(),
+                "ok refs/heads/dupmate".to_string()
+            ]
+        );
+        assert!(git_rev_parse(&bare, "refs/heads/dup").is_none());
+        assert_eq!(git_rev_parse(&bare, "refs/heads/dupmate").unwrap(), main);
+    }
+
+    /// S7：unpack 失败 → 全部命令（含 delete）`ng unpacker error`，
+    /// 不执行任何 apply。
+    #[tokio::test]
+    async fn receive_pack_unpack_error_rejects_delete() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_unpackerr");
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        run_git(&bare, &["update-ref", "refs/heads/todelete", &main]);
+        let mut garbage = b"PACK".to_vec();
+        garbage.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 9]);
+        garbage.extend(std::iter::repeat_n(0xAAu8, 120));
+        let body = push_body(
+            &[
+                (ZERO, main.as_str(), "refs/heads/unpackme"),
+                (main.as_str(), ZERO, "refs/heads/todelete"),
+            ],
+            &["report-status"],
+            &[],
+            &garbage,
+        );
+        let res = do_push(&addr, "push_unpackerr", &body).await;
+        assert_eq!(res.status, 200, "unpack failure rides a 200 protocol report");
+        let (unpack, results) = parse_report(&res.body);
+        assert_ne!(unpack.as_deref(), Some("ok"), "unpack line must carry the error");
+        assert_eq!(results.len(), 2);
+        assert!(
+            results.iter().all(|r| r.ends_with(" unpacker error")),
+            "every command (delete included) must be unpacker error: {results:?}"
+        );
+        // delete 未被执行
+        assert_eq!(git_rev_parse(&bare, "refs/heads/todelete").unwrap(), main);
+        assert!(git_rev_parse(&bare, "refs/heads/unpackme").is_none());
+    }
+
+    /// S8a：闭包检查对象内容畸形（可索引但不可解码）→ 该命令
+    /// `ng missing necessary objects`，不是整批 500。
+    #[tokio::test]
+    async fn receive_pack_corrupt_object_ng() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_corrupt_obj");
+        let src = make_source_repo("push_corrupt_src");
+        std::fs::write(src.join("garbage.txt"), b"this is not a valid commit body\n").unwrap();
+        let oid = git_out(&src, &["hash-object", "-t", "commit", "--literally", "-w", "garbage.txt"]);
+        let pack = pack_objects(&src, std::slice::from_ref(&oid));
+        let body = push_body(
+            &[(ZERO, oid.as_str(), "refs/heads/corrupt")],
+            &["report-status"],
+            &[],
+            &pack,
+        );
+        let res = do_push(&addr, "push_corrupt_obj", &body).await;
+        assert_eq!(res.status, 200, "decode failure must not become a 500");
+        let (unpack, results) = parse_report(&res.body);
+        assert_eq!(unpack.as_deref(), Some("ok"), "pack itself indexes fine");
+        assert_eq!(results, vec!["ng refs/heads/corrupt missing necessary objects".to_string()]);
+        assert!(git_rev_parse(&bare, "refs/heads/corrupt").is_none());
+    }
+
+    /// S8b：CAS 读 ref 遇损坏 loose 文件 → 该命令 `ng failed to read ref`，
+    /// 同批其余命令正常。
+    #[tokio::test]
+    async fn receive_pack_corrupt_ref_read_ng() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_corrupt_ref");
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        std::fs::create_dir_all(bare.join("refs/heads")).unwrap();
+        std::fs::write(bare.join("refs/heads/badref"), b"zzzz-not-hex\n").unwrap();
+        let body = push_body(
+            &[
+                (main.as_str(), main.as_str(), "refs/heads/badref"),
+                (ZERO, main.as_str(), "refs/heads/freshref"),
+            ],
+            &["report-status"],
+            &[],
+            &pack_objects(&bare, &[]),
+        );
+        let res = do_push(&addr, "push_corrupt_ref", &body).await;
+        assert_eq!(res.status, 200, "corrupt ref must not become a 500");
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(
+            results,
+            vec![
+                "ng refs/heads/badref failed to read ref".to_string(),
+                "ok refs/heads/freshref".to_string()
+            ]
+        );
+        assert_eq!(git_rev_parse(&bare, "refs/heads/freshref").unwrap(), main);
+    }
+
+    /// S9：删除顺序——packed-refs 重写失败时 loose ref 必须原样存活
+    ///（先 packed 后 loose，影子形态下 ref 值不被「失败」的删除改变）。
+    #[tokio::test]
+    async fn receive_pack_delete_order_packed_rewrite_first() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_del_order");
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        run_git(&bare, &["update-ref", "refs/heads/todel", &main]);
+        // 注入失败：packed-refs 换成目录（read_to_string EISDIR，root 也绕不过）
+        let packed_path = bare.join("packed-refs");
+        let saved = std::fs::read_to_string(&packed_path).ok();
+        std::fs::remove_file(&packed_path).ok();
+        std::fs::create_dir(&packed_path).unwrap();
+        let body = push_body(
+            &[(main.as_str(), ZERO, "refs/heads/todel")],
+            &["report-status"],
+            &[],
+            &[],
+        );
+        let res = do_push(&addr, "push_del_order", &body).await;
+        assert_eq!(res.status, 200);
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(results, vec!["ng refs/heads/todel failed to delete".to_string()]);
+        // 核心断言：loose ref 未被「失败」的删除移除（packed-refs 此时是
+        // 目录，git rev-parse 不可用，直读文件内容断言）
+        assert!(bare.join("refs/heads/todel").is_file(), "loose ref must survive");
+        assert_eq!(
+            std::fs::read_to_string(bare.join("refs/heads/todel")).unwrap().trim(),
+            main
+        );
+        // 还原盘面
+        std::fs::remove_dir(&packed_path).unwrap();
+        if let Some(text) = saved {
+            std::fs::write(&packed_path, text).unwrap();
+        }
+        git_fsck(&bare);
+    }
+
+    /// S11：隔离区——被拒 push（连通性缺对象）的孤儿包不入 objects/pack、
+    /// 隔离目录无残留；成功 push 的 pack 正常迁入（计数 +1）。
+    #[tokio::test]
+    async fn receive_pack_quarantine_no_orphan_pack() {
+        let addr = server_addr().await;
+        let bare = make_bare_repo_from_demo("push_quarantine");
+        let src = make_source_repo("push_quarantine_src");
+        std::fs::write(src.join("quarantine.txt"), b"quarantine me\n").unwrap();
+        run_git(&src, &["add", "."]);
+        run_git(
+            &src,
+            &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-m", "quarantine"],
+        );
+        let new = git_rev_parse(&src, "HEAD").unwrap();
+        // 只打包 commit 对象（缺 tree/blob）→ 连通性失败
+        let pack = pack_objects(&src, std::slice::from_ref(&new));
+        let before = count_pack_files(&bare);
+        let body = push_body(
+            &[(ZERO, new.as_str(), "refs/heads/quarantined")],
+            &["report-status"],
+            &[],
+            &pack,
+        );
+        let res = do_push(&addr, "push_quarantine", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(results, vec!["ng refs/heads/quarantined missing necessary objects".to_string()]);
+        assert_eq!(
+            count_pack_files(&bare),
+            before,
+            "rejected push must leave no orphan pack in objects/pack"
+        );
+        assert!(
+            quarantine_dirs(&bare).is_empty(),
+            "quarantine dir must be cleaned up: {:?}",
+            quarantine_dirs(&bare)
+        );
+        assert!(git_rev_parse(&bare, "refs/heads/quarantined").is_none());
+        // 成功路径：非空增量包索引后迁入主 pack 目录（空包 gix 不落文件，
+        // 计数不变，证明不了迁移）
+        let main = git_rev_parse(&bare, "refs/heads/main").unwrap();
+        let okpack = pack_delta(&src, &new, &main);
+        assert!(!okpack.is_empty());
+        let body = push_body(
+            &[(ZERO, new.as_str(), "refs/heads/migrated")],
+            &["report-status"],
+            &[],
+            &okpack,
+        );
+        let res = do_push(&addr, "push_quarantine", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(results, vec!["ok refs/heads/migrated".to_string()]);
+        assert_eq!(git_rev_parse(&bare, "refs/heads/migrated").unwrap(), new);
+        assert_eq!(
+            count_pack_files(&bare),
+            before + 1,
+            "accepted pack must migrate into objects/pack"
+        );
+        assert!(quarantine_dirs(&bare).is_empty());
+        git_fsck(&bare);
+    }
+
+    /// S10：服务端浅仓 graft——push 基于 shallow 边界的后续历史放行
+    ///（边界 commit 不再要求父对象）；非边界的缺失祖先仍被强制要求
+    ///（graft 只切声明的边界）。
+    #[tokio::test]
+    async fn receive_pack_shallow_graft_push_on_top() {
+        let addr = server_addr().await;
+        let base = FIXTURE.get().unwrap().parent().unwrap().to_path_buf();
+        let src = make_source_repo("push_shallow_src");
+        let c2 = git_rev_parse(&src, "HEAD").unwrap();
+        // 服务端裸仓只含 c2 一代（此刻 src 的 tip 就是 c2）：depth-1 fetch
+        // 写 shallow 边界
+        let bare = base.join("push_shallow.git");
+        let _ = std::fs::remove_dir_all(&bare);
+        run_git(&base, &["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        run_git(
+            &bare,
+            &["fetch", "--depth=1", src.to_str().unwrap(), "main"],
+        );
+        run_git(&bare, &["update-ref", "refs/heads/main", &c2]);
+        let shallow_text = std::fs::read_to_string(bare.join("shallow")).unwrap();
+        assert!(
+            shallow_text.lines().any(|l| l.trim() == c2),
+            "shallow boundary must be c2: {shallow_text}"
+        );
+        // c3（基于 c2，在 fetch 之后创建）
+        std::fs::write(src.join("third.txt"), b"third file\n").unwrap();
+        run_git(&src, &["add", "."]);
+        run_git(&src, &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-m", "c3"]);
+        let c3 = git_rev_parse(&src, "HEAD").unwrap();
+        // push c3：边界截断父链 → ok（修复点：旧行为会走 c2 的父对象 → 误拒）
+        let pack = pack_delta(&src, &c3, &c2);
+        assert!(!pack.is_empty());
+        let body = push_body(
+            &[(c2.as_str(), c3.as_str(), "refs/heads/main")],
+            &["report-status"],
+            &[],
+            &pack,
+        );
+        let res = do_push(&addr, "push_shallow", &body).await;
+        let (unpack, results) = parse_report(&res.body);
+        assert_eq!(unpack.as_deref(), Some("ok"));
+        assert_eq!(results, vec!["ok refs/heads/main".to_string()]);
+        assert_eq!(git_rev_parse(&bare, "refs/heads/main").unwrap(), c3);
+        git_fsck(&bare);
+        // 反向：基于缺失祖先（c1，未声明为边界）的新提交必须被拒——
+        // graft 只切 shallow 声明的边界，不豁免其他缺失对象
+        run_git(&src, &["checkout", "--detach", "HEAD~2"]);
+        std::fs::write(src.join("deep.txt"), b"deep history\n").unwrap();
+        run_git(&src, &["add", "."]);
+        run_git(&src, &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-m", "c5-on-c1"]);
+        let c5 = git_rev_parse(&src, "HEAD").unwrap();
+        let pack = pack_objects(&src, std::slice::from_ref(&c5));
+        let body = push_body(
+            &[(ZERO, c5.as_str(), "refs/heads/deep")],
+            &["report-status"],
+            &[],
+            &pack,
+        );
+        let res = do_push(&addr, "push_shallow", &body).await;
+        let (_, results) = parse_report(&res.body);
+        assert_eq!(
+            results,
+            vec!["ng refs/heads/deep missing necessary objects".to_string()],
+            "missing non-boundary ancestor must stay rejected"
+        );
+        assert!(git_rev_parse(&bare, "refs/heads/deep").is_none());
+        git_fsck(&bare);
+    }
+
+    /// S15：receive-pack POST 的 Content-Type 必须精确为
+    /// application/x-git-receive-pack-request，否则 403。
+    #[tokio::test]
+    async fn receive_pack_bad_content_type_403() {
+        let addr = server_addr().await;
+        let raw = format!(
+            "POST /alice/demo.git/git-receive-pack HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let res = http_request(&addr, raw).await.unwrap();
+        assert_eq!(res.status, 403, "non-protocol content-type must be rejected");
+        // 正确 Content-Type 不受影响（协议应答而非 403）
+        let body = push_body(
+            &[(ZERO, ZERO, "refs/heads/ct_probe")],
+            &[],
+            &[],
+            &[],
+        );
+        let res = do_push(&addr, "demo", &body).await;
+        assert_eq!(res.status, 200);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fetch 面修复配套测试（upload-pack 侧 F1-F15）
+// ---------------------------------------------------------------------------
+
+/// F2 fixture：真浅裸仓——init --bare + `fetch --depth=2 file://…`（file://
+/// 强制走 pack 协议，本地路径 clone 会忽略 --depth）→ 服务端 shallow 文件
+/// 真实存在、边界 commit 的父对象真缺位。返回（裸仓, main tip, 边界 mid,
+/// 缺位的根提交 oid）。
+fn build_real_shallow_repo(name: &str) -> (PathBuf, String, String, String) {
+    let base = fixture_base();
+    let src = make_source_repo(&format!("{name}_src"));
+    std::fs::write(src.join("third.txt"), b"third file\n").unwrap();
+    run_git(&src, &["add", "."]);
+    run_git(
+        &src,
+        &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-m", "third"],
+    );
+    let main = git_rev_parse(&src, "refs/heads/main").unwrap();
+    let mid = git_rev_parse(&src, "refs/heads/main~").unwrap();
+    let root = git_rev_parse(&src, "refs/heads/main~~").unwrap();
+    let bare = base.join(format!("{name}.git"));
+    let _ = std::fs::remove_dir_all(&bare);
+    run_git(&base, &["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    run_git(
+        &bare,
+        &[
+            "fetch",
+            "--depth=2",
+            "--quiet",
+            &format!("file://{}", src.display()),
+            "+refs/heads/main:refs/heads/main",
+        ],
+    );
+    assert!(
+        bare.join("shallow").is_file(),
+        "fetch --depth must materialize the server-side shallow graft"
+    );
+    (bare, main, mid, root)
+}
+
+/// F2：服务端浅仓 + deepen-since——wants 收敛 BFS 在浅边界（父对象缺位的
+/// graft commit）必须截断、不展开缺失父链（修复前 odb.find 父对象失败
+/// 500），出包成功且浅边界恰为 graft commit。
+#[tokio::test]
+async fn deepen_since_on_server_shallow() {
+    let addr = server_addr().await;
+    let (_bare, main, mid, root) = build_real_shallow_repo("realsh_since");
+    let body = upload_request(
+        &main,
+        " ofs-delta no-progress shallow deepen-since",
+        &["deepen-since 1"],
+    );
+    let res = post_upload(&addr, "realsh_since", &body).await;
+    assert_eq!(res.status, 200, "server shallow boundary must not 500");
+    let (shallow, unshallow, pack) = shallow_response_of(&res);
+    assert_eq!(shallow, vec![mid.clone()], "grafted boundary is the shallow line");
+    assert!(unshallow.is_empty());
+    let lines = pack_object_lines_lenient(&fixture_base(), &pack, "verify_realsh_since");
+    assert!(lines.iter().any(|l| l.starts_with(&main)));
+    assert!(lines.iter().any(|l| l.starts_with(&mid)));
+    assert!(
+        !lines.iter().any(|l| l.starts_with(&root)),
+        "graft cuts the pack below the boundary: {lines:?}"
+    );
+}
+
+/// F2：服务端浅仓 + deepen-not——排除闭包 BFS 在浅边界截断（修复前展开
+/// 缺失父链 500）；wants 侧边界 = main tip（其父是被排除的 graft）。
+#[tokio::test]
+async fn deepen_not_on_server_shallow() {
+    let addr = server_addr().await;
+    let (bare, main, mid, root) = build_real_shallow_repo("realsh_not");
+    // topic 指向浅边界：deepen-not 排除闭包在 graft 截断。
+    run_git(&bare, &["update-ref", "refs/heads/topic", mid.as_str()]);
+    let body = upload_request(
+        &main,
+        " ofs-delta no-progress shallow deepen-not",
+        &["deepen-not refs/heads/topic"],
+    );
+    let res = post_upload(&addr, "realsh_not", &body).await;
+    assert_eq!(res.status, 200, "server shallow boundary must not 500");
+    let (shallow, unshallow, pack) = shallow_response_of(&res);
+    assert_eq!(shallow, vec![main.clone()], "main tip becomes the boundary");
+    assert!(unshallow.is_empty());
+    let lines = pack_object_lines_lenient(&fixture_base(), &pack, "verify_realsh_not");
+    assert!(lines.iter().any(|l| l.starts_with(&main)));
+    assert!(
+        !lines.iter().any(|l| l.starts_with(&mid)),
+        "excluded graft commit not packed: {lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with(&root)));
+}
+
+/// F3：v0 单 ack 协商语义（stateless 多回合，每回合独立判定）：
+/// 无效 have 回合 → 裸 NAK；公共 have 回合 → 裸 ACK 行；done 回合 →
+/// ACK 前缀（本轮公共点）+ pack。
+#[tokio::test]
+async fn single_ack_negotiation_rounds() {
+    let addr = server_addr().await;
+    let bare = make_bare_repo_from_demo("single_ack");
+    let head = git_rev_parse(&bare, "HEAD").unwrap();
+    let parent = git_rev_parse(&bare, "HEAD~").unwrap();
+    let unknown = "2".repeat(40);
+
+    // 回合 1：have 是服务端没有的对象 → 裸 NAK。
+    let mut body = Vec::new();
+    body.extend(pkt_line(format!("want {head}\n").as_bytes()));
+    body.extend_from_slice(b"0000");
+    body.extend(pkt_line(format!("have {unknown}\n").as_bytes()));
+    body.extend_from_slice(b"0000");
+    let res = post_upload(&addr, "single_ack", &body).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        decode_chunked(&res.body),
+        b"0008NAK\n".to_vec(),
+        "no common point in the round: NAK"
+    );
+
+    // 回合 2：公共 have（服务端已有的历史提交）→ 裸 ACK 行。
+    let mut body = Vec::new();
+    body.extend(pkt_line(format!("want {head}\n").as_bytes()));
+    body.extend_from_slice(b"0000");
+    body.extend(pkt_line(format!("have {parent}\n").as_bytes()));
+    body.extend_from_slice(b"0000");
+    let res = post_upload(&addr, "single_ack", &body).await;
+    let expected = pkt_line(format!("ACK {parent}\n").as_bytes());
+    assert_eq!(
+        decode_chunked(&res.body),
+        expected,
+        "common have ACKs as a bare line"
+    );
+
+    // done 回合：单 ack 模式不发任何 ACK/NAK 前缀——plain-ACK 后客户端
+    // flushes=multi_ack=0，ack 循环整体跳过、应答直入 sideband demux，
+    // 应答首字节必须就是 pack（对齐真 git：done + 公共点 + 单 ack 档不回
+    // ACK 行；前缀行会被当 band 码炸成 "bad band"）。
+    let mut body = Vec::new();
+    body.extend(pkt_line(format!("want {head}\n").as_bytes()));
+    body.extend_from_slice(b"0000");
+    body.extend(pkt_line(format!("have {parent}\n").as_bytes()));
+    body.extend(pkt_line(b"done"));
+    let res = post_upload(&addr, "single_ack", &body).await;
+    let payload = decode_chunked(&res.body);
+    assert!(
+        payload.starts_with(b"PACK"),
+        "done round in single-ack mode streams the pack with no ack prefix"
+    );
+}
+
+/// F3：multi_ack_detailed 协商档——真 git 服务端恒广告 `multi_ack_detailed
+/// multi_ack`，客户端因此走详尽协商路径：回合内每个公共点回 `ACK <oid>
+/// common`、收尾恒 NAK；done 回合回裸 `ACK <oid>`（由客户端
+/// `while (flushes || multi_ack)` 循环消费），pack 随后直入 sideband
+/// demux。这条路径是真客户端增量 fetch 的实际通路。
+#[tokio::test]
+async fn multi_ack_detailed_negotiation_rounds() {
+    let addr = server_addr().await;
+    let bare = make_bare_repo_from_demo("multi_ack");
+    let head = git_rev_parse(&bare, "HEAD").unwrap();
+    let parent = git_rev_parse(&bare, "HEAD~").unwrap();
+
+    // 回合 1：两个公共 have → 两条 ACK common + 收尾 NAK（multi_ack 模式
+    // 收尾恒 NAK，对齐 `have_obj.nr == 0 || multi_ack` 口径）。
+    let mut body = Vec::new();
+    body.extend(pkt_line(
+        format!("want {head} multi_ack_detailed multi_ack\n").as_bytes(),
+    ));
+    body.extend_from_slice(b"0000");
+    body.extend(pkt_line(format!("have {head}\n").as_bytes()));
+    body.extend(pkt_line(format!("have {parent}\n").as_bytes()));
+    body.extend_from_slice(b"0000");
+    let res = post_upload(&addr, "multi_ack", &body).await;
+    assert_eq!(res.status, 200);
+    let mut expected = pkt_line(format!("ACK {head} common\n").as_bytes());
+    expected.extend(pkt_line(format!("ACK {parent} common\n").as_bytes()));
+    expected.extend_from_slice(b"0008NAK\n");
+    assert_eq!(
+        decode_chunked(&res.body),
+        expected,
+        "detailed round ACKs every common point then NAKs"
+    );
+
+    // done 回合：裸 ACK 前缀（协商循环消费）+ pack。
+    let mut body = Vec::new();
+    body.extend(pkt_line(
+        format!("want {head} multi_ack_detailed multi_ack\n").as_bytes(),
+    ));
+    body.extend_from_slice(b"0000");
+    body.extend(pkt_line(format!("have {parent}\n").as_bytes()));
+    body.extend(pkt_line(b"done"));
+    let res = post_upload(&addr, "multi_ack", &body).await;
+    let payload = decode_chunked(&res.body);
+    let expected = pkt_line(format!("ACK {parent}\n").as_bytes());
+    assert!(
+        payload.starts_with(&expected),
+        "done round ACKs the round's last common point"
+    );
+    assert_eq!(
+        &payload[expected.len()..expected.len() + 4],
+        b"PACK",
+        "pack follows the ACK"
+    );
+}
+
+/// F13：v2 超长参数行回显截断——ERR pkt 恒在单帧上限内，截断处以 ...
+/// 收尾（修复前 65531 字节参数行的回显产出 5 位 hex 畸形帧）。
+#[tokio::test]
+async fn v2_unexpected_line_echo_truncated() {
+    let addr = server_addr().await;
+    let head = fixture_head_oid();
+    let long_arg = format!("bogus-{}", "x".repeat(4096));
+    let res = post_v2_command(
+        &addr,
+        "demo",
+        &v2_command_body("fetch", &[], &[&format!("want {head}"), &long_arg]),
+    )
+    .await;
+    let err = err_line(&res);
+    assert!(
+        err.starts_with("ERR unexpected line: 'bogus-"),
+        "echo preserved at the head: {err}"
+    );
+    assert!(err.ends_with("..."), "truncation marked with ellipsis: {err}");
+    assert!(err.len() < 200, "echo truncated to a safe length: {}", err.len());
+}
+
+/// F5：want 直指 tree → 整棵子树 + blob 展开（对齐 git rev-list --objects
+/// 的 tree 语义）：子树内嵌套 tree 与 blob 全部入包，子树外对象与根树
+/// 不入包。
+#[tokio::test]
+async fn want_tree_expands_subtree() {
+    let addr = server_addr().await;
+    let base = fixture_base();
+    let src = make_source_repo("want_tree_src");
+    std::fs::create_dir_all(src.join("sub/deep")).unwrap();
+    std::fs::write(src.join("sub/a.txt"), b"sub a\n").unwrap();
+    std::fs::write(src.join("sub/deep/b.txt"), b"deep b\n").unwrap();
+    std::fs::write(src.join("top.txt"), b"top\n").unwrap();
+    run_git(&src, &["add", "."]);
+    run_git(
+        &src,
+        &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-q", "-m", "subtree"],
+    );
+    let subtree = git_rev_parse(&src, "HEAD:sub").unwrap();
+    let deep_tree = git_rev_parse(&src, "HEAD:sub/deep").unwrap();
+    let blob_a = git_rev_parse(&src, "HEAD:sub/a.txt").unwrap();
+    let blob_b = git_rev_parse(&src, "HEAD:sub/deep/b.txt").unwrap();
+    let top_blob = git_rev_parse(&src, "HEAD:top.txt").unwrap();
+    let root_tree = git_rev_parse(&src, "HEAD^{tree}").unwrap();
+    let bare = base.join("want_tree.git");
+    let _ = std::fs::remove_dir_all(&bare);
+    run_git(
+        &base,
+        &["clone", "--bare", "--quiet", src.to_str().unwrap(), bare.to_str().unwrap()],
+    );
+
+    let body = upload_request(&subtree, " ofs-delta no-progress", &[]);
+    let res = post_upload(&addr, "want_tree", &body).await;
+    assert_eq!(res.status, 200);
+    let pack = bare_pack_of(&res);
+    let lines = pack_object_lines(&fixture_base(), &pack, "verify_want_tree");
+    for oid in [&subtree, &deep_tree, &blob_a, &blob_b] {
+        assert!(
+            lines.iter().any(|l| l.starts_with(oid)),
+            "subtree member {oid} must be packed: {lines:?}"
+        );
+    }
+    assert!(
+        !lines.iter().any(|l| l.starts_with(&top_blob)),
+        "blob outside the wanted subtree excluded: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with(&root_tree)),
+        "root tree excluded: {lines:?}"
+    );
+    assert_eq!(
+        pack_num_objects(&pack),
+        4,
+        "exactly subtree + deep tree + 2 blobs: {lines:?}"
+    );
+}
+
+/// F6：客户端请求 side-band（1000 字节小帧档，服务端未广告但请求被尊重
+/// 而非静默丢弃裸流）：band 1 帧数据 ≤1000 字节，重组结果与裸路径逐字节
+/// 等价。
+#[tokio::test]
+async fn upload_pack_sideband_small_frames() {
+    let addr = server_addr().await;
+    let (bare, _big, _small) = build_big_blob_repo("sideband_small");
+    let head = git_rev_parse(&bare, "HEAD").unwrap();
+
+    // 对照组：裸流。
+    let plain = upload_pack(&addr, "sideband_small", &head, " ofs-delta no-progress").await;
+    let bare_pack = bare_pack_of(&plain);
+
+    // 小帧档组：4KB blob 迫使多帧，帧数据恒 ≤1000 字节。
+    let res = upload_pack(
+        &addr,
+        "sideband_small",
+        &head,
+        " ofs-delta no-progress side-band",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let payload = decode_chunked(&res.body);
+    let pkts = raw_pkts(&payload).unwrap();
+    let first = pkts.first().copied().flatten().expect("NAK first");
+    assert_eq!(first, b"NAK\n".as_slice());
+    let mut pack = Vec::new();
+    let mut frames = 0usize;
+    for frame in pkts[1..].iter().flatten() {
+        assert_eq!(frame[0], 1, "band 1 only");
+        assert!(
+            frame.len() <= 1001,
+            "side-band (1000B tier) frame data bound: {}",
+            frame.len() - 1
+        );
+        pack.extend_from_slice(&frame[1..]);
+        frames += 1;
+    }
+    assert!(matches!(pkts.last(), Some(None)), "must end with flush pkt");
+    assert!(frames > 1, "4KB blob must force multiple small frames: {frames}");
+    assert_eq!(pack, bare_pack, "reassembly equals the bare-path pack");
+}
+
+/// F7：deepen-not 候选集含非相邻重复 oid（refs/topic 与 refs/tags/topic
+/// 同指 mid、中间夹 refs/heads/topic=main）——全量去重后剩两个不同 oid，
+/// 仍按歧义拒绝。
+#[tokio::test]
+async fn deepen_not_non_adjacent_duplicates() {
+    let addr = server_addr().await;
+    let (bare, main, mid) = build_branchy_repo("deepen_not_dup");
+    run_git(&bare, &["update-ref", "refs/topic", mid.as_str()]);
+    run_git(&bare, &["update-ref", "refs/heads/topic", main.as_str()]);
+    run_git(&bare, &["update-ref", "refs/tags/topic", mid.as_str()]);
+    let body = upload_request(
+        &main,
+        " ofs-delta no-progress shallow deepen-not",
+        &["deepen-not topic"],
+    );
+    let res = post_upload(&addr, "deepen_not_dup", &body).await;
+    let err = err_line(&res);
+    assert!(err.contains("ambiguous deepen-not: topic"), "{err}");
+}
+
+/// F8：悬挂 annotated tag（目标 commit 不存在）→ peel 失败降级：广告
+/// 200、该 ref 照常通告且无 ^{} 条目、其余 ref 完整；v2 ls-refs peel 同
+/// 面降级（修复前任一 ref peel 失败整体 500）。
+#[tokio::test]
+async fn dangling_tag_peel_degrades() {
+    let addr = server_addr().await;
+    let bare = make_bare_repo_from_demo("dangling_tag");
+    let tag_file = bare.join("vbad.tag");
+    std::fs::write(
+        &tag_file,
+        "object 1111111111111111111111111111111111111111\ntype commit\ntag vbad\ntagger t <t@t.t> 1700000000 +0000\n\ndangling target\n",
+    )
+    .unwrap();
+    let tag_oid = git_out(&bare, &["hash-object", "-w", "-t", "tag", tag_file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&tag_file);
+    run_git(&bare, &["update-ref", "refs/tags/vbad", tag_oid.as_str()]);
+
+    let res = upload_refs(&addr, "dangling_tag").await;
+    assert_eq!(res.status, 200, "peel failure must not fail the advertisement");
+    let lines = pkt_lines(&res.body);
+    assert!(lines.iter().flatten().any(|l| l.ends_with(" refs/tags/vbad")));
+    assert!(
+        !lines.iter().flatten().any(|l| l.ends_with(" refs/tags/vbad^{}")),
+        "dangling tag must not produce a peel entry"
+    );
+    assert!(
+        lines.iter().flatten().any(|l| l.ends_with(" refs/tags/v1.0^{}")),
+        "healthy annotated tag keeps its peel entry"
+    );
+
+    let res = post_v2_command(
+        &addr,
+        "dangling_tag",
+        &v2_command_body("ls-refs", &[], &["peel"]),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(
+        pkt_lines(&res.body).iter().flatten().any(|l| l.ends_with(" refs/tags/vbad")),
+        "dangling tag still advertised via ls-refs"
+    );
+}
+
+/// F1+F14：upload-pack POST 入口——Content-Type 严格校验（缺失/不匹配
+/// 403，GET 广告不受影响）；gzip 请求体解码（压缩合法请求正常出包、
+/// identity 原样、压缩炸弹 400）。
+async fn post_upload_ct(
+    addr: &str,
+    repo: &str,
+    body: &[u8],
+    ct: Option<&str>,
+    enc: Option<&str>,
+) -> RawResponse {
+    let ct_line = ct.map(|c| format!("Content-Type: {c}\r\n")).unwrap_or_default();
+    let enc_line = enc.map(|c| format!("Content-Encoding: {c}\r\n")).unwrap_or_default();
+    let req = format!(
+        "POST /alice/{repo}.git/git-upload-pack HTTP/1.1\r\nHost: t\r\n{AUTH_OK}\r\n{ct_line}{enc_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(body);
+    http_request(addr, raw).await.unwrap()
+}
+
+fn gzip_compress(data: &[u8]) -> Vec<u8> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+#[tokio::test]
+async fn upload_pack_gzip_request_body() {
+    let addr = server_addr().await;
+    let head = fixture_head_oid();
+    let body = upload_request(&head, "", &[]);
+
+    // F14：Content-Type 缺失 / 不匹配 → 403。
+    let res = post_upload_ct(&addr, "demo", &body, None, None).await;
+    assert_eq!(res.status, 403, "missing Content-Type must 403");
+    let res = post_upload_ct(&addr, "demo", &body, Some("text/plain"), None).await;
+    assert_eq!(res.status, 403, "wrong Content-Type must 403");
+
+    // F1 happy：gzip 压缩合法请求体 → 正常 NAK + pack。
+    let gz = gzip_compress(&body);
+    let res = post_upload_ct(
+        &addr,
+        "demo",
+        &gz,
+        Some("application/x-git-upload-pack-request"),
+        Some("gzip"),
+    )
+    .await;
+    assert_eq!(res.status, 200, "gzip body must decode: {}", res.status);
+    let payload = decode_chunked(&res.body);
+    assert!(payload.starts_with(b"0008NAK\n"), "gzip round-trip opens with NAK");
+    assert_eq!(&payload[8..12], b"PACK", "gzip round-trip yields a pack");
+
+    // identity：不解码原样。
+    let res = post_upload_ct(
+        &addr,
+        "demo",
+        &body,
+        Some("application/x-git-upload-pack-request"),
+        Some("identity"),
+    )
+    .await;
+    assert_eq!(res.status, 200, "identity body passes through");
+    assert!(decode_chunked(&res.body).starts_with(b"0008NAK\n"));
+
+    // 压缩炸弹：解压产物超上限 → 400（不无限解压）。
+    let bomb = gzip_compress(&vec![0u8; 101 * 1024 * 1024]);
+    let res = post_upload_ct(
+        &addr,
+        "demo",
+        &bomb,
+        Some("application/x-git-upload-pack-request"),
+        Some("gzip"),
+    )
+    .await;
+    assert_eq!(res.status, 400, "decompression bomb must 400");
+}
+
+/// F15：真 git 增量 fetch 触发 gzip 请求路径（默认测试集）：24 分支多提
+/// 交仓使克隆与增量协商的 want/have 体超过 1024 字节（真 git 客户端对
+/// 超过 1024 字节的 body 恒发 Content-Encoding: gzip），v0 与 v2 各 fetch
+/// 一轮断言成功 + origin/main 对齐 + fsck 干净。git 不可用时跳过。
+#[tokio::test]
+async fn git_real_incremental_fetch_gzip() {
+    if std::process::Command::new("git").arg("--version").output().is_err() {
+        eprintln!("git binary unavailable; skipping incremental gzip fetch e2e");
+        return;
+    }
+    let addr = server_addr().await;
+    let base = fixture_base();
+    let src = make_source_repo("gzip_fetch_src");
+    for b in 0..24 {
+        let branch = format!("b{b}");
+        run_git(&src, &["checkout", "-q", "-b", &branch, "main"]);
+        std::fs::write(src.join(format!("f_{branch}.txt")), format!("{branch}\n")).unwrap();
+        run_git(&src, &["add", "."]);
+        run_git(
+            &src,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.t",
+                "commit",
+                "-q",
+                "-m",
+                &branch,
+            ],
+        );
+        run_git(&src, &["checkout", "-q", "main"]);
+    }
+    let bare = base.join("gzip_fetch.git");
+    let _ = std::fs::remove_dir_all(&bare);
+    run_git(
+        &base,
+        &["clone", "--bare", "--quiet", src.to_str().unwrap(), bare.to_str().unwrap()],
+    );
+
+    let url = format!("http://alice:secret@{addr}/alice/gzip_fetch.git");
+    let client = base.join("gzip_fetch_client");
+    let _ = std::fs::remove_dir_all(&client);
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "protocol.version=0",
+            "clone",
+            "--quiet",
+            &url,
+            client.to_str().unwrap(),
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "multi-branch clone (gzip request path) must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 服务端推进 main（本地推送）→ 客户端增量 fetch：v0 与 v2 各一轮。
+    std::fs::write(src.join("advance.txt"), b"advance\n").unwrap();
+    run_git(&src, &["add", "."]);
+    run_git(
+        &src,
+        &["-c", "user.name=t", "-c", "user.email=t@t.t", "commit", "-q", "-m", "advance"],
+    );
+    run_git(&src, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+    let expected_main = git_rev_parse(&src, "refs/heads/main").unwrap();
+
+    for proto in ["0", "2"] {
+        let version = format!("protocol.version={proto}");
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                &version,
+                "-C",
+                client.to_str().unwrap(),
+                "fetch",
+                "--quiet",
+                "origin",
+            ])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "incremental fetch (v{proto}, gzip negotiation) must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        git_rev_parse(&client, "origin/main").unwrap(),
+        expected_main,
+        "fetch must advance origin/main to the pushed tip"
+    );
+    git_fsck(&client);
 }

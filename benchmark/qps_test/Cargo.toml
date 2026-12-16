@@ -13,6 +13,11 @@ socket2 = "0.6"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+may_minihttp = { version = "0.1", default-features = false }
+# ohkami-tokio：榜单 rust/ohkami-tokio 同形复刻（第 3 名，tokio 系最快框架）
+ohkami = { version = "0.24", default-features = false, features = ["rt_tokio"] }
+# SIGPROF 进程内 PC 采样器（serve2 实验台用）
+libc = "0.2"
 
 [features]
 # 转发 potato 的分阶段计时（READ_PARSE/DISPATCH/WRITE µs/req，2s 周期 stderr 转储）
@@ -21,3 +26,19 @@ bench-phases = ["potato/bench-phases"]
 jemalloc = ["potato/jemalloc"]
 
 [profile.release]
+
+# web-frameworks-benchmark（the-benchmarker/web-frameworks）rust/config.yaml
+# build_flags 的逐项同形复刻：所有框架统一 fat LTO + codegen-units=1 构建，
+# 本地 ABBA 用 `cargo build --profile wfb` 复现榜单构建条件（产物 target/wfb/）。
+[profile.wfb]
+inherits = "release"
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+lto = true
+panic = "abort"
+incremental = false
+codegen-units = 1
+rpath = false
+strip = false

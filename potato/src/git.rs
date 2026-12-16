@@ -24,11 +24,12 @@
 //! v2 广告与分节形态对齐 remote-curl.c check_smart_http 的分流要求
 //! （首 pkt 必须是 `version 2`，无 `# service` 行）。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gix_hash::ObjectId;
 use gix_pack::{Find as _, FindExt as _};
@@ -42,17 +43,32 @@ use crate::{HttpRequest, HttpResponse, HttpResponseBody, HttpMethod};
 /// （浅克隆，见 P2b 遍历与 shallow-update 段）、`filter`（部分克隆，见
 /// [`FilterExec`]）、`allow-reachable-sha1-in-want`（非 tip want 校验放宽
 /// 到「存在且从广告 refs 可达」——部分克隆 checkout 的 lazy fetch 依赖它：
-/// v0 客户端默认拒绝非 tip want，见到此能力才放行请求）；不广告
-/// `multi_ack`（应答恒为单 NAK）、不广告 `side-band`（1000 字节小帧档）。
+/// v0 客户端默认拒绝非 tip want，见到此能力才放行请求）、`agent`
+/// （协议惯例的服务端版本串）、`multi_ack_detailed`/`multi_ack`（详尽/
+/// 遗留协商档：真 git 服务端恒广告二者，客户端由此走 multi_ack 路径——
+/// done 回合的 ACK 由客户端 `while (flushes || multi_ack)` 循环消费；若
+/// 不广告，客户端被迫单 ack 模式，plain-ACK 后其 ack 循环整体跳过、应答
+/// 直入 sideband demux，done 回合的 NAK 前缀会被当 band 码炸成
+/// "bad band"——分档应答语义见 [`serve_upload_pack`]）；不广告
+/// `side-band`（1000 字节小帧档，违约客户端请求仍按其请求档分帧应答，
+/// 见 [`PackSink`]）。
 /// v0 形态（receive-pack 广告与 v2 头之外的 upload-pack 请求）沿用：v2 头
 /// 的 push 客户端见 v0 广告自动回退。
-const SERVER_CAPS: &str = "ofs-delta no-progress include-tag side-band-64k allow-reachable-sha1-in-want shallow filter deepen-since deepen-not deepen-relative";
+const SERVER_CAPS: &str = concat!(
+    "multi_ack_detailed multi_ack ofs-delta no-progress include-tag side-band-64k allow-reachable-sha1-in-want shallow filter deepen-since deepen-not deepen-relative agent=potato/",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// side-band-64k 单帧数据上限。git 的 `LARGE_PACKET_MAX = 65520` 是整条
 /// pkt-line 含 4 字节长度前缀的上限，扣掉前缀与 1 字节 band 码即 65515
 /// （对齐 git `send_sideband` 的 `packet_max - 5` 切片；能力文档"65519
 /// 字节数据"的表述未计前缀，按前者执行才不超真 git 客户端的读包上限）。
 const SIDEBAND_CHUNK: usize = 65515;
+
+/// side-band（1000 字节小帧档）单帧数据上限（git 小帧档协议口径：每帧
+/// 数据 ≤ 1000 字节）。未广告但客户端请求时按此档分帧应答（见
+/// [`PackSink`]），不主动广告。
+const SIDEBAND_CHUNK_SMALL: usize = 1000;
 
 /// 广告 / 应答通用头：git 客户端强制 `Cache-Control: no-cache`，
 /// `Expires`/`Pragma` 与官方 http-backend 同款（防中间缓存）。
@@ -158,6 +174,38 @@ impl GitRepo {
 }
 
 // ---------------------------------------------------------------------------
+// 写面互斥与临时文件命名（receive-pack ref 写入的并发安全基建）
+// ---------------------------------------------------------------------------
+
+/// per-repo 写锁表：key 为 git_dir 的 canonical 形态（失败回落原路径），
+/// value 为该仓的互斥锁。push 的「pre-receive → CAS → apply → 回滚」整段
+/// 持锁，消除「读 ref 现值 → 落盘」窗口的 TOCTOU（并发 push 同 ref 由
+/// 串行化保证恰一胜一败）；读路径（广告 refs）不加锁，靠原子写保证读者
+/// 只见新旧之一。
+static REPO_WRITE_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn repo_write_lock(git_dir: &Path) -> Arc<Mutex<()>> {
+    let key = git_dir.canonicalize().unwrap_or_else(|_| git_dir.to_path_buf());
+    let mut map = REPO_WRITE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(key).or_default().clone()
+}
+
+/// 临时文件唯一后缀：进程内原子计数 + pid，防同进程并发互相踩名与
+/// 崩溃残留同名文件（write_loose_ref / rewrite_packed_refs / 隔离区共用）。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_suffix() -> String {
+    format!(
+        "potato-tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+// ---------------------------------------------------------------------------
 // refs 读取（loose + packed-refs + HEAD，手写——避免再拉 gix-ref）
 // ---------------------------------------------------------------------------
 
@@ -236,10 +284,20 @@ fn read_refs(git_dir: &Path) -> anyhow::Result<RefsSnapshot> {
     };
     let mut buf = Vec::new();
     for advert in refs.iter_mut() {
-        let peeled = peel_to_non_tag(&odb, advert.oid, &mut buf)?;
-        if peeled != advert.oid {
-            advert.peeled = Some(peeled);
+        // git 语义：peel 失败（悬挂 tag 目标、>16 层 tag 链等）只丢
+        // `^{}`/`peeled:` 属性，ref 本身照常通告——降级为 peeled: None
+        // 并告警，不炸整个广告（v0/v2/ls-refs 三面共用本读取面）。
+        match peel_to_non_tag(&odb, advert.oid, &mut buf) {
+            Ok(peeled) if peeled != advert.oid => advert.peeled = Some(peeled),
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "[potato git] peel {} ({}) failed, advertising without peel: {e:#}",
+                    advert.name, advert.oid
+                );
+            }
         }
+        buf.clear();
     }
 
     // HEAD：`ref: <refname>` 形态 resolve 到该 ref 当前 oid；40 hex 为
@@ -274,6 +332,10 @@ fn collect_loose_refs(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
+        // 原子写残留的临时文件（崩溃窗口）不是 ref，跳过
+        if entry.file_name().to_string_lossy().contains(".potato-tmp-") {
+            continue;
+        }
         let child_rel = format!("{rel}/{}", entry.file_name().to_string_lossy());
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -349,29 +411,48 @@ const PKT_FLUSH: &[u8] = b"0000";
 /// v2 分节分隔 pkt（delim-pkt，gitprotocol-v2：分节头之间的分隔符）。
 const PKT_DELIM: &[u8] = b"0001";
 
-/// 从字节流按 pkt-line 逐条切分；返回每条数据切片（不含长度前缀）。
-/// flush（`0000`）记为 None。长度前缀非法或截断返回 Err。
-fn iter_pkt_lines(body: &[u8]) -> anyhow::Result<Vec<Option<&[u8]>>> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < body.len() {
-        if pos + 4 > body.len() {
-            anyhow::bail!("truncated pkt-line length prefix");
-        }
-        let len = parse_hex4(&body[pos..pos + 4])?;
-        if len == 0 {
-            out.push(None);
-            pos += 4;
-            continue;
-        }
-        let len = len as usize;
-        if len < 4 || pos + len > body.len() {
-            anyhow::bail!("invalid pkt-line length {len}");
-        }
-        out.push(Some(&body[pos + 4..pos + len]));
-        pos += len;
+/// 从 `pos` 起切一条 pkt-line：返回 Ok(None) = flush（`0000`）；数据切片
+/// 不含长度前缀；非法长度/截断 bail；命中即推进 `pos`。
+fn next_pkt_line<'a>(body: &'a [u8], pos: &mut usize) -> anyhow::Result<Option<&'a [u8]>> {
+    if *pos + 4 > body.len() {
+        anyhow::bail!("truncated pkt-line length prefix");
     }
-    Ok(out)
+    let len = parse_hex4(&body[*pos..*pos + 4])?;
+    if len == 0 {
+        *pos += 4;
+        return Ok(None);
+    }
+    let len = len as usize;
+    if len < 4 || *pos + len > body.len() {
+        anyhow::bail!("invalid pkt-line length {len}");
+    }
+    let out = &body[*pos + 4..*pos + len];
+    *pos += len;
+    Ok(Some(out))
+}
+
+/// pkt-line 流式切分迭代器：逐条产出数据切片（不含长度前缀），flush 记
+/// None，长度前缀非法或截断产出 Err 后终止。流式逐条消费避免把整份请求
+/// 体物化为条目表（64MB flush 填充体曾放大到 ~256MB 的 Option<&[u8]> 向量）。
+struct PktLineIter<'a> {
+    body: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for PktLineIter<'a> {
+    type Item = anyhow::Result<Option<&'a [u8]>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.body.len() {
+            return None;
+        }
+        Some(next_pkt_line(self.body, &mut self.pos))
+    }
+}
+
+/// 按 pkt-line 流式逐条迭代请求体（消费方见 [`parse_fetch_arg_lines`]）。
+fn iter_pkt_lines(body: &[u8]) -> PktLineIter<'_> {
+    PktLineIter { body, pos: 0 }
 }
 
 fn parse_hex4(bytes: &[u8]) -> anyhow::Result<u16> {
@@ -391,6 +472,16 @@ fn build_advertisement(repo: &GitRepo, service: &str) -> anyhow::Result<Vec<u8>>
     out.extend_from_slice(PKT_FLUSH);
 
     let snap = read_refs(&repo.git_dir)?;
+    // symref=HEAD 能力：HEAD 为符号引用且目标存在时挂在首条（HEAD）ref
+    // 行的 NUL 后 caps 里（git 同款，值为完整 refname）；detached / unborn
+    // HEAD 不加。
+    let symref_cap = match resolve_head(&repo.git_dir)? {
+        Some(HeadInfo::Symref {
+            target,
+            oid: Some(_),
+        }) => format!(" symref=HEAD:{target}"),
+        _ => String::new(),
+    };
     // 广告条目：HEAD 首条（能力声明挂第一条 ref 的 NUL 之后），其余按
     // refname 排序，annotated tag 的 peel 条目 `^{}` 紧跟其后。
     let mut entries: Vec<(String, ObjectId)> = Vec::with_capacity(snap.refs.len() + 1);
@@ -404,7 +495,7 @@ fn build_advertisement(repo: &GitRepo, service: &str) -> anyhow::Result<Vec<u8>>
         }
     }
     if entries.is_empty() {
-        // 空仓：zero-id + `capabilities^{}` 单行。
+        // 空仓：zero-id + `capabilities^{}` 单行（HEAD unborn，无 symref）。
         let line = format!(
             "{} capabilities^{{}}\x00{}\n",
             "0".repeat(40),
@@ -414,7 +505,9 @@ fn build_advertisement(repo: &GitRepo, service: &str) -> anyhow::Result<Vec<u8>>
             } else {
                 for (i, (name, oid)) in entries.iter().enumerate() {
                     if i == 0 {
-                        out.extend(pkt_line(format!("{oid} {name}\x00{SERVER_CAPS}\n").as_bytes()));
+                        out.extend(pkt_line(
+                            format!("{oid} {name}\x00{SERVER_CAPS}{symref_cap}\n").as_bytes(),
+                        ));
                     } else {
                         out.extend(pkt_line(format!("{oid} {name}\n").as_bytes()));
                     }
@@ -497,6 +590,10 @@ struct UploadPackRequest {
     side_band_64k: bool,
     /// 客户端请求未广告的 `side-band`（1000 字节档）：仅用于 MUST 诊断。
     side_band: bool,
+    /// 客户端请求 `multi_ack_detailed`（详尽协商档，want 行能力集）。
+    multi_ack_detailed: bool,
+    /// 客户端请求 `multi_ack`（遗留协商档；详尽档通常同时请求二者）。
+    multi_ack: bool,
     /// 客户端请求 `include-tag`（v0 want 行能力集 / v2 独立参数行）。
     include_tag: bool,
     /// 客户端请求 `filter` 能力（v0：`filter` 行出现的前提；v2 恒真）。
@@ -646,11 +743,7 @@ fn parse_filter_spec(arg: &str) -> Result<FilterSpec, String> {
 }
 
 fn parse_upload_pack_request(body: &[u8]) -> Result<UploadPackRequest, ParseReject> {
-    let lines =
-        iter_pkt_lines(body).map_err(|_| ParseReject::Malformed)?;
-    // flush：区段分隔（want 列表尾 / have 批尾），继续扫描兼容 stateless
-    // 客户端把 have 批也接在同一 body 里的形态。
-    parse_fetch_arg_lines(lines.into_iter().flatten(), false)
+    parse_fetch_arg_lines(iter_pkt_lines(body), false)
 }
 
 /// fetch 参数行共享解析器：v0 请求体行与 v2 fetch 命令参数行同语法
@@ -658,8 +751,11 @@ fn parse_upload_pack_request(body: &[u8]) -> Result<UploadPackRequest, ParseReje
 /// 区分——v0 首条 want 行可挂能力集、未知行忽略；v2 want 行必须裸 oid、
 /// 独立参数行（thin-pack/ofs-delta/no-progress/include-tag/wait-for-done/
 /// packfile-uris）按 git process_args 接受、其余未知行报协议错误。
+/// 输入为 pkt-line 流（flush 记 None 当区段分隔跳过：want 列表尾 / have
+/// 批尾，继续扫描兼容 stateless 客户端把 have 批也接在同一 body 里的形态）；
+/// pkt 结构错误按 Malformed 拒绝。
 fn parse_fetch_arg_lines<'a>(
-    lines: impl Iterator<Item = &'a [u8]>,
+    lines: impl Iterator<Item = anyhow::Result<Option<&'a [u8]>>>,
     v2: bool,
 ) -> Result<UploadPackRequest, ParseReject> {
     let mut req = UploadPackRequest {
@@ -669,6 +765,8 @@ fn parse_fetch_arg_lines<'a>(
         v2,
         side_band_64k: false,
         side_band: false,
+        multi_ack_detailed: false,
+        multi_ack: false,
         include_tag: false,
         filter_requested: v2,
         deepen_relative: false,
@@ -679,6 +777,11 @@ fn parse_fetch_arg_lines<'a>(
         filter: None,
     };
     for line in lines {
+        let line = match line {
+            Ok(Some(line)) => line,
+            Ok(None) => continue, // flush：区段分隔
+            Err(_) => return Err(ParseReject::Malformed),
+        };
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let text = std::str::from_utf8(line).map_err(|_| ParseReject::Malformed)?;
         if let Some(rest) = text.strip_prefix("want ") {
@@ -701,6 +804,8 @@ fn parse_fetch_arg_lines<'a>(
                     match cap {
                         "side-band-64k" => req.side_band_64k = true,
                         "side-band" => req.side_band = true,
+                        "multi_ack_detailed" => req.multi_ack_detailed = true,
+                        "multi_ack" => req.multi_ack = true,
                         "include-tag" => req.include_tag = true,
                         "filter" => req.filter_requested = true,
                         "deepen-relative" => req.deepen_relative = true,
@@ -934,8 +1039,10 @@ fn expand_deepen_not(
             hits.push(("HEAD".to_string(), oid));
         }
     }
-    // 去掉指向同一对象的重复条目后按 refname 唯一性判定。
-    hits.dedup_by(|a, b| a.1 == b.1);
+    // 去掉指向同一对象的重复条目（HashSet 全量去重——dedup_by 只合并
+    // 相邻等值，非相邻重复 oid 会漏并）后按 refname 唯一性判定。
+    let mut seen_oids = HashSet::new();
+    hits.retain(|(_, oid)| seen_oids.insert(*oid));
     match hits.len() {
         1 => Ok(hits.remove(0).1),
         _ => Err(FetchError::Protocol(format!(
@@ -1002,10 +1109,15 @@ fn revlist_boundaries(
     server_shallow: &HashSet<ObjectId>,
     buf: &mut Vec<u8>,
 ) -> Result<BoundaryResult, FetchError> {
-    // deepen-not 排除闭包（祖先全量传导）。
+    // deepen-not 排除闭包（祖先全量传导）：服务端浅边界当 graft 终止
+    // 节点——边界 commit 自身入排除集，但父链视为空不再展开（父对象在
+    // 浅仓缺位，展开即 odb.find 失败 500）。
     let mut excluded: HashSet<ObjectId> = not_oids.iter().copied().collect();
     let mut queue: VecDeque<ObjectId> = not_oids.iter().copied().collect();
     while let Some(id) = queue.pop_front() {
+        if server_shallow.contains(&id) {
+            continue;
+        }
         let (parents, _) = commit_info(repo, id, buf)?;
         for parent in parents {
             if excluded.insert(parent) {
@@ -1014,7 +1126,8 @@ fn revlist_boundaries(
         }
         buf.clear();
     }
-    // wants 闭包按条件收敛。
+    // wants 闭包按条件收敛：服务端浅边界同样成边界——收进 kept（第三轮
+    // 判边界）但父链不展开。
     let mut enqueued: HashSet<ObjectId> = HashSet::new();
     let mut kept: Vec<ObjectId> = Vec::new();
     for &root in roots {
@@ -1024,6 +1137,10 @@ fn revlist_boundaries(
     }
     while let Some(id) = queue.pop_front() {
         if excluded.contains(&id) {
+            continue;
+        }
+        if server_shallow.contains(&id) {
+            kept.push(id);
             continue;
         }
         let (parents, timestamp) = commit_info(repo, id, buf)?;
@@ -1268,18 +1385,20 @@ impl FilterExec {
         repo: &GitRepo,
         oid: ObjectId,
         depth: usize,
-        buf: &mut Vec<u8>,
     ) -> anyhow::Result<bool> {
         match self {
             Self::BlobNone => Ok(false),
             Self::BlobLimit { max_bytes } => {
                 // git filter_blobs_limit：object_length < max_bytes 才收
-                //（体积 ≥ 上限剔除；odb 读对象头拿内容大小）。
-                let (data, _) = repo
+                //（体积 ≥ 上限剔除）。odb 对象头查询只取 (kind, size)，
+                // 不读全量数据（大 blob 免整份解压）。
+                use gix_odb::Header as _;
+                let header = repo
                     .odb
-                    .find(&oid, buf)
-                    .map_err(|e| anyhow::anyhow!("blob {oid}: {e}"))?;
-                Ok((data.data.len() as u64) < *max_bytes)
+                    .try_header(&oid)
+                    .map_err(|e| anyhow::anyhow!("blob {oid}: {e}"))?
+                    .ok_or_else(|| anyhow::anyhow!("blob {oid} not found"))?;
+                Ok(header.size() < *max_bytes)
             }
             Self::TreeDepth { exclude, .. } => Ok((depth as u64) < *exclude),
             Self::ObjectType(kind) => Ok(*kind == gix_object::Kind::Blob),
@@ -1290,7 +1409,7 @@ impl FilterExec {
                         include = false;
                         continue;
                     }
-                    if sub.blob_includes(repo, oid, depth, buf)? {
+                    if sub.blob_includes(repo, oid, depth)? {
                         seen[i].insert(oid);
                     } else {
                         include = false;
@@ -1315,7 +1434,9 @@ impl FilterExec {
 
 /// 过滤树遍历：以 tree 为根递归下钻，产出（过滤后）tree/blob 对象列表。
 /// tree 以「最小已走深度」去重：同 tree 在更浅深度重现时重走（深路径上
-/// 被跳过的对象在浅路径补收），更深或同级重现跳过。
+/// 被跳过的对象在浅路径补收），更深或同级重现跳过。递归深度上限
+/// [`WALK_TREE_MAX_DEPTH`]：对抗性深树（树内树内树…）无界递归会栈溢出，
+/// 超限按内部错误拒绝。
 #[allow(clippy::too_many_arguments)]
 fn walk_filtered_tree(
     repo: &GitRepo,
@@ -1327,6 +1448,13 @@ fn walk_filtered_tree(
     input: &mut Vec<ObjectId>,
     buf: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
+    const WALK_TREE_MAX_DEPTH: usize = 2048;
+    if depth > WALK_TREE_MAX_DEPTH {
+        anyhow::bail!(
+            "tree traversal exceeded maximum depth {WALK_TREE_MAX_DEPTH} at {tree_oid} \
+             (possible adversarially nested tree)"
+        );
+    }
     if let Some(&d) = tree_walked.get(&tree_oid) {
         if depth >= d {
             return Ok(());
@@ -1374,7 +1502,7 @@ fn walk_filtered_tree(
             )?;
         } else if is_blob {
             let include = match filter.as_deref_mut() {
-                Some(f) => f.blob_includes(repo, oid, depth + 1, buf)?,
+                Some(f) => f.blob_includes(repo, oid, depth + 1)?,
                 None => true,
             };
             if include && queued.insert(oid) {
@@ -1454,8 +1582,10 @@ fn build_fetch_plan(repo: &GitRepo, req: &UploadPackRequest) -> Result<FetchPlan
     }
 
     // wants peel 链预扫：tag 对象与直指 tree/blob 记入打包集（绕过
-    // filter），commit 收敛为 deepen/闭包种子。
+    // filter），commit 收敛为 deepen/闭包种子。tree_walked 与后续 commit
+    // 树展开共用（同 tree 深度去重）。
     let mut queued: HashSet<ObjectId> = HashSet::new();
+    let mut tree_walked: HashMap<ObjectId, usize> = HashMap::new();
     let mut direct_input: Vec<ObjectId> = Vec::new();
     let mut want_commits: Vec<ObjectId> = Vec::new();
     for &want in &req.wants {
@@ -1481,7 +1611,26 @@ fn build_fetch_plan(repo: &GitRepo, req: &UploadPackRequest) -> Result<FetchPlan
                     want_commits.push(id);
                     break;
                 }
-                gix_object::Kind::Tree | gix_object::Kind::Blob => {
+                gix_object::Kind::Tree => {
+                    // want 直指 tree：整棵子树 + blob 全展开（对齐 git
+                    // rev-list --objects 的 tree 语义）；user-given want
+                    // 绕过 filter（NOT_USER_GIVEN，同 blob want）；gitlink
+                    // 子模块不展开（walk_filtered_tree 内置豁免）。
+                    direct_input.push(id);
+                    walk_filtered_tree(
+                        repo,
+                        id,
+                        0,
+                        None,
+                        &mut tree_walked,
+                        &mut queued,
+                        &mut direct_input,
+                        &mut buf,
+                    )
+                    .map_err(FetchError::Internal)?;
+                    break;
+                }
+                gix_object::Kind::Blob => {
                     direct_input.push(id);
                     break;
                 }
@@ -1645,8 +1794,8 @@ fn build_fetch_plan(repo: &GitRepo, req: &UploadPackRequest) -> Result<FetchPlan
             }
         }
     }
-    // 各 commit 的 tree 递归展开（filter 在此落点）。
-    let mut tree_walked: HashMap<ObjectId, usize> = HashMap::new();
+    // 各 commit 的 tree 递归展开（filter 在此落点；tree_walked 复用
+    // wants 预扫的同名去重表）。
     let mut filter_exec = req.filter.as_ref().map(FilterExec::new);
     for &commit in &commits {
         let (data, _) = repo
@@ -1686,6 +1835,9 @@ struct PackSink {
     tx: mpsc::Sender<Vec<u8>>,
     buf: Vec<u8>,
     side_band: bool,
+    /// band 1 帧数据上限：`side-band-64k` = [`SIDEBAND_CHUNK`]、`side-band`
+    /// = [`SIDEBAND_CHUNK_SMALL`]（客户端请求哪档按哪档切帧）。
+    chunk: usize,
 }
 
 impl PackSink {
@@ -1705,10 +1857,10 @@ impl PackSink {
 impl Write for PackSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.side_band {
-            for chunk in buf.chunks(SIDEBAND_CHUNK) {
-                let mut frame = Vec::with_capacity(chunk.len() + 1);
+            for data in buf.chunks(self.chunk) {
+                let mut frame = Vec::with_capacity(data.len() + 1);
                 frame.push(1); // band 1 = pack data
-                frame.extend_from_slice(chunk);
+                frame.extend_from_slice(data);
                 self.buf.extend(pkt_line(&frame));
             }
         } else {
@@ -1773,17 +1925,19 @@ fn augment_counts_with_reachable_tags(
     Ok(counts)
 }
 
-/// spawn_blocking 内执行：前置 pkt 字节（v0 = shallow-update 段 + NAK 裸行 /
-/// v2 = shallow-info 节 + `packfile` 节头）+ pack 全量流写进 channel。
-/// 前缀恒为裸 pkt-line（不进 band），协商 side-band-64k 时 pack 按 band 1
-/// 分帧并以 flush pkt 收尾（对齐 git upload-pack：ACK/NAK 与节头均为裸行，
-/// band 只覆盖 packfile 数据流）；失败走 band 3 发错误行后终止，让客户端
-/// 拿到明确错误而非静默断流。未协商保持裸字节流。
+/// spawn_blocking 内执行：前置 pkt 字节（v0 = shallow-update 段 + ACK/NAK
+/// 裸行 / v2 = shallow-info 节 + `packfile` 节头）+ pack 全量流写进
+/// channel。前缀恒为裸 pkt-line（不进 band），协商 side-band-64k 时 pack
+/// 按 band 1 分帧（帧数据上限 [`SIDEBAND_CHUNK`]）并以 flush pkt 收尾
+///（对齐 git upload-pack：ACK/NAK 与节头均为裸行，band 只覆盖 packfile
+/// 数据流）；失败走 band 3 发错误行后终止，让客户端拿到明确错误而非静默
+/// 断流。未协商保持裸字节流。
 fn pump_pack(
     repo: GitRepo,
     input: Vec<ObjectId>,
     tx: mpsc::Sender<Vec<u8>>,
     side_band: bool,
+    side_band_chunk: usize,
     include_tag: bool,
     prefix: Vec<u8>,
 ) {
@@ -1795,6 +1949,7 @@ fn pump_pack(
             tx: tx.clone(),
             buf: Vec::with_capacity(PackSink::FLUSH_THRESHOLD + 1024),
             side_band,
+            chunk: side_band_chunk,
         };
         sink.buf.extend_from_slice(&prefix);
         sink.flush_buf()?;
@@ -1877,8 +2032,21 @@ fn pump_pack(
 
 /// pkt-line ERR 行形态响应（未知 want / 浅克隆不支持等协议层拒绝）。
 fn pkt_error_response(message: &str) -> HttpResponse {
+    // pkt-line 长度前缀恒 4 hex（单帧数据上限 65515）：客户端参数行原文
+    // 进错误串（如 v2 `unexpected line: '<原文>'`）可达 65531+ 字节，
+    // `{:04x}` 溢出产出 5 位 hex 畸形帧——回显截断到安全长度并加省略号。
+    const MAX_ECHO_BYTES: usize = 128;
+    let (message, ellipsis) = if message.len() <= MAX_ECHO_BYTES {
+        (message, "")
+    } else {
+        let mut end = MAX_ECHO_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&message[..end], "...")
+    };
     let mut body = Vec::with_capacity(message.len() + 16);
-    body.extend(pkt_line(format!("ERR {message}\n").as_bytes()));
+    body.extend(pkt_line(format!("ERR {message}{ellipsis}\n").as_bytes()));
     body.extend_from_slice(PKT_FLUSH);
     let mut res = HttpResponse::text("");
     res.body = HttpResponseBody::Data(body);
@@ -1902,6 +2070,55 @@ pub fn auth_reject_response(req: &HttpRequest, err: anyhow::Error) -> HttpRespon
     }
 }
 
+/// upload-pack POST 请求体 gzip 解压上限（解压产物字节数）：防解压炸弹
+///（小体积 gzip 撑出超大明文）。
+const GZIP_BODY_MAX: usize = 100 * 1024 * 1024;
+
+/// upload-pack POST 请求体按 `Content-Encoding` 解码：真 git 客户端对
+/// 超过 1024 字节的 body 恒发 gzip（remote-curl.c gzip_request，chunked
+/// 大请求路径除外），不解压则 git fetch 的日常增量协商必 400。gzip 走
+/// MultiGzDecoder 流式解压（超过 [`GZIP_BODY_MAX`] / 解压失败即 Err，入口
+/// 回 400）；identity 或无头原样；未知编码无法解读按 Err。
+fn decode_upload_body(req: &HttpRequest) -> Result<std::borrow::Cow<'_, [u8]>, ()> {
+    let raw: &[u8] = &req.body;
+    let Some(enc) = req.get_header("Content-Encoding") else {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    };
+    let enc = enc.trim();
+    if enc.eq_ignore_ascii_case("identity") {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    }
+    if !enc.eq_ignore_ascii_case("gzip") {
+        return Err(());
+    }
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    let mut decoder = MultiGzDecoder::new(raw);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = decoder.read(&mut chunk).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > GZIP_BODY_MAX {
+            return Err(());
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// v0 单 ack 模式的公共点判定（git upload-pack got_oid 的 has_object 口径
+/// ——客户端 have 只会发它从本服务端取得过的历史，服务端对象库存在该
+/// 对象即双方共有；对齐本文件 v2 acknowledgments 分支的 odb.contains 判
+/// 定）。注意不做 refs 可达性收窄：协商锚点的方向是「have 在服务端历史
+/// 之内」，增量 fetch 的 have（旧 tip）是当前 refs 的祖先，按 refs 锚点
+/// 沿父链上溯判不到——odb 命中才是 git 语义。
+fn is_common(repo: &GitRepo, oid: ObjectId) -> anyhow::Result<bool> {
+    Ok(repo.odb.contains(&oid))
+}
+
 /// upload-pack 协议引擎（`#[git_clone]` handler 放行后接管）：
 /// GET info/refs → pkt-line 广告（v2 头 = 能力广告，否则 v0 refs 广告）；
 /// POST git-upload-pack → v2 头走命令分发（ls-refs/fetch），否则 v0
@@ -1909,6 +2126,15 @@ pub fn auth_reject_response(req: &HttpRequest, err: anyhow::Error) -> HttpRespon
 pub async fn serve_upload_pack(req: &mut HttpRequest, repo: GitRepo) -> HttpResponse {
     if req.method != HttpMethod::GET && req.method != HttpMethod::POST {
         return HttpResponse::error("Not Found").with_status(404);
+    }
+    if req.method == HttpMethod::POST
+        && !req
+            .get_header("Content-Type")
+            .is_some_and(|t| t.trim() == "application/x-git-upload-pack-request")
+    {
+        // git http-backend 的严格 Content-Type 校验（v0/v2 POST 同检；
+        // GET 广告分支不校验）。
+        return HttpResponse::error("not a git-upload-pack request").with_status(403);
     }
     if client_protocol_version(req) >= 2 {
         return serve_upload_pack_v2(req, repo).await;
@@ -1927,7 +2153,14 @@ pub async fn serve_upload_pack(req: &mut HttpRequest, repo: GitRepo) -> HttpResp
         };
     }
     // POST git-upload-pack。
-    let parsed = match parse_upload_pack_request(&req.body) {
+    let body = match decode_upload_body(req) {
+        Ok(body) => body,
+        Err(()) => {
+            eprintln!("[potato git] request body decode failed (bad/oversized gzip)");
+            return HttpResponse::error("bad upload-pack request").with_status(400);
+        }
+    };
+    let parsed = match parse_upload_pack_request(&body) {
         Ok(parsed) => parsed,
         Err(ParseReject::Protocol(msg)) => return pkt_error_response(&msg),
         Err(ParseReject::Malformed) => {
@@ -1942,42 +2175,108 @@ pub async fn serve_upload_pack(req: &mut HttpRequest, repo: GitRepo) -> HttpResp
         // 诊断同求两个 side-band 档为错误。
         return pkt_error_response("multiple side-band capabilities requested");
     }
-    let plan = match build_fetch_plan(&repo, &parsed) {
-        Ok(plan) => plan,
-        // git v0 对「对象不存在」与「存在但不可达」同文案（receive_needs 的
-        // parse_object 失败与 check_non_tip 均报 not our ref）。
-        Err(FetchError::UnknownObject(id) | FetchError::NotOurRef(id)) => {
-            return pkt_error_response(&format!("upload-pack: not our ref {id}"));
+    // 客户端请求的 side-band 帧档（二者只居其一，上方已互斥诊断）。
+    let side_band = parsed.side_band_64k || parsed.side_band;
+    let side_band_chunk = if parsed.side_band {
+        SIDEBAND_CHUNK_SMALL
+    } else {
+        SIDEBAND_CHUNK
+    };
+    // deepen/rev-list 回合即便无 done 也要回 shallow-update 段（git deepen
+    // 首回合的 peek-EOF 出口），计划必须先算；纯协商回合（无 deepen）不构
+    // 打包闭包——单 ack 应答只依赖公共点判定，全量闭包在此是纯浪费。
+    let deepen_round = parsed.depth.is_some() || parsed.rev_list.is_some();
+    let plan = if parsed.done || deepen_round {
+        match build_fetch_plan(&repo, &parsed) {
+            Ok(plan) => Some(plan),
+            // git v0 对「对象不存在」与「存在但不可达」同文案（receive_needs 的
+            // parse_object 失败与 check_non_tip 均报 not our ref）。
+            Err(FetchError::UnknownObject(id) | FetchError::NotOurRef(id)) => {
+                return pkt_error_response(&format!("upload-pack: not our ref {id}"));
+            }
+            Err(FetchError::Protocol(msg)) => return pkt_error_response(&msg),
+            Err(FetchError::Internal(e)) => {
+                eprintln!("[potato git] closure failed: {e:#}");
+                return HttpResponse::error("internal error").with_status(500);
+            }
         }
-        Err(FetchError::Protocol(msg)) => return pkt_error_response(&msg),
-        Err(FetchError::Internal(e)) => {
-            eprintln!("[potato git] closure failed: {e:#}");
-            return HttpResponse::error("internal error").with_status(500);
-        }
+    } else {
+        None
     };
     let (tx, rx) = mpsc::channel(4);
-    let (side_band, include_tag) = (parsed.side_band_64k, parsed.include_tag);
-    let shallow_update = plan.shallow_update;
-    let has_haves = !parsed.haves.is_empty();
+    let include_tag = parsed.include_tag;
     if parsed.done {
-        // git upload-pack 在 spawn pack-objects 之前写 shallow-update 段与
-        // ACK/NAK（裸行）：本引擎无 multi_ack 恒为单 NAK，段后接 NAK 再启
-        // pack 管线。
-        let mut prefix = shallow_update;
-        prefix.extend_from_slice(b"0008NAK\n");
+        let plan = plan.expect("done round always builds a fetch plan");
+        // done 回合前缀语义（git get_common_commits done 分支逐行对齐）：
+        // 本轮 haves 有公共点时——multi_ack 模式回裸 ACK 行（客户端
+        // fetch-pack `while (flushes || multi_ack)` 循环消费），单 ack 模式
+        // 不发任何前缀行（plain-ACK 后客户端 flushes=multi_ack=0，ack 循环
+        // 整体跳过、应答直入 sideband demux，任何前缀行都会被当 band 码
+        // 炸成 "bad band"——真 git 因恒广告 multi_ack 该路径不可达，本服务
+        // 端两种模式都保真）；无公共点无条件回裸 NAK（客户端 give-up/空仓
+        // 路径 flushes=1 恰好消费一条）。公共点取本轮 haves 按序最后命中者
+        // （对齐 last_hex），前缀先于 pack 管线。
+        let mut last_common = None;
+        for h in &parsed.haves {
+            if is_common(&repo, *h).unwrap_or(false) {
+                last_common = Some(*h);
+            }
+        }
+        let mut prefix = plan.shallow_update;
+        match last_common {
+            Some(oid) if parsed.multi_ack_detailed || parsed.multi_ack => {
+                prefix.extend(pkt_line(format!("ACK {oid}\n").as_bytes()));
+            }
+            Some(_) => {}
+            None => prefix.extend_from_slice(b"0008NAK\n"),
+        }
         tokio::task::spawn_blocking(move || {
-            pump_pack(repo, plan.pack_input, tx, side_band, include_tag, prefix)
+            pump_pack(
+                repo,
+                plan.pack_input,
+                tx,
+                side_band,
+                side_band_chunk,
+                include_tag,
+                prefix,
+            )
         });
     } else {
         // git upload-pack 的 peek-EOF 出口（want_obj 非空且 peek != EOF 才进
         // get_common_commits + create_pack_file）：stateless 无 done 的回合
         // 不启 pack 管线——deepen 首回合只回 shallow-update 段（客户端浅环
-        // 读段至 flush 即止，段后任何 NAK/pack 字节都会漏进下一回合流）；带
-        // have 的协商回合在段后补裸 NAK（本引擎无 multi_ack，恒以 NAK 收束
-        // 回合，客户端随后发 done 取包）。
+        // 读段至 flush 即止，段后任何 NAK/pack 字节都会漏进下一回合流）；
+        // 带 have 的协商回合按请求档回 ACK：详尽档每公共点 `ACK <oid>
+        // common`、遗留档 `ACK <oid> continue`、单 ack 档仅首个公共点裸 ACK
+        // 行；收尾无公共点或 multi_ack 模式恒回裸 NAK（对齐
+        // `have_obj.nr == 0 || multi_ack` 口径）。真服务端的 ready 早停
+        // （ok_to_give_up）未实现——缺它只多协商几回合，客户端按
+        // MAX_IN_VAIN 上限自收束，不影响正确性。
+        let mut head = match plan {
+            Some(plan) => plan.shallow_update,
+            None => Vec::new(),
+        };
+        let haves = parsed.haves;
+        let multi_ack = parsed.multi_ack_detailed || parsed.multi_ack;
+        let multi_ack_detailed = parsed.multi_ack_detailed;
         tokio::task::spawn_blocking(move || {
-            let mut head = shallow_update;
-            if has_haves {
+            let mut commons = 0usize;
+            for h in &haves {
+                if !is_common(&repo, *h).unwrap_or(false) {
+                    continue;
+                }
+                commons += 1;
+                if multi_ack_detailed {
+                    head.extend(pkt_line(format!("ACK {h} common\n").as_bytes()));
+                } else if multi_ack {
+                    head.extend(pkt_line(format!("ACK {h} continue\n").as_bytes()));
+                } else if commons == 1 {
+                    head.extend(pkt_line(format!("ACK {h}\n").as_bytes()));
+                }
+            }
+            // deepen 首回合（无 have）不进 get_common_commits：不发 NAK，
+            // 仅 shallow 段收束（客户端按「读到 flush 即段尽」消费）。
+            if !haves.is_empty() && (commons == 0 || multi_ack) {
                 head.extend_from_slice(b"0008NAK\n");
             }
             if !head.is_empty() {
@@ -2073,13 +2372,13 @@ enum V2Command {
 /// 未广告键报协议错误）+ delim + 参数段 + flush 收尾。仅 flush 的空请求
 /// 按「客户端终止连接」返回 None（git 同款：无应答）。
 fn parse_v2_command_request(body: &[u8]) -> Result<Option<V2CommandRequest>, V2Reject> {
-    let pkts = iter_v2_pkts(body).map_err(|_| V2Reject::Malformed)?;
     let mut command: Option<V2Command> = None;
     let mut seen_keys = false;
     let mut args: Vec<String> = Vec::new();
     let mut in_args = false;
     let mut saw_flush = false;
-    for pkt in pkts {
+    for pkt in iter_v2_pkts(body) {
+        let pkt = pkt.map_err(|_| V2Reject::Malformed)?;
         match pkt {
             V2Pkt::Flush => {
                 saw_flush = true;
@@ -2174,34 +2473,54 @@ enum V2Pkt<'a> {
     Delim,
 }
 
-fn iter_v2_pkts(body: &[u8]) -> anyhow::Result<Vec<V2Pkt<'_>>> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < body.len() {
-        if pos + 4 > body.len() {
-            anyhow::bail!("truncated pkt-line length prefix");
+/// 从 `pos` 起切一条 v2 pkt（0000 flush / 0001 delim / 其余数据行）；
+/// 非法长度/截断 bail；命中即推进 `pos`。
+fn next_v2_pkt<'a>(body: &'a [u8], pos: &mut usize) -> anyhow::Result<V2Pkt<'a>> {
+    if *pos + 4 > body.len() {
+        anyhow::bail!("truncated pkt-line length prefix");
+    }
+    let len = parse_hex4(&body[*pos..*pos + 4])?;
+    match len {
+        0 => {
+            *pos += 4;
+            Ok(V2Pkt::Flush)
         }
-        let len = parse_hex4(&body[pos..pos + 4])?;
-        match len {
-            0 => {
-                out.push(V2Pkt::Flush);
-                pos += 4;
+        1 => {
+            *pos += 4;
+            Ok(V2Pkt::Delim)
+        }
+        _ => {
+            let len = len as usize;
+            if len < 4 || *pos + len > body.len() {
+                anyhow::bail!("invalid pkt-line length {len}");
             }
-            1 => {
-                out.push(V2Pkt::Delim);
-                pos += 4;
-            }
-            _ => {
-                let len = len as usize;
-                if len < 4 || pos + len > body.len() {
-                    anyhow::bail!("invalid pkt-line length {len}");
-                }
-                out.push(V2Pkt::Line(&body[pos + 4..pos + len]));
-                pos += len;
-            }
+            let out = &body[*pos + 4..*pos + len];
+            *pos += len;
+            Ok(V2Pkt::Line(out))
         }
     }
-    Ok(out)
+}
+
+/// v2 pkt 流式切分迭代器（同 [`PktLineIter`] 的内存口径：逐条产出，不
+/// 物化整份请求体的条目表）。
+struct V2PktIter<'a> {
+    body: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for V2PktIter<'a> {
+    type Item = anyhow::Result<V2Pkt<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.body.len() {
+            return None;
+        }
+        Some(next_v2_pkt(self.body, &mut self.pos))
+    }
+}
+
+fn iter_v2_pkts(body: &[u8]) -> V2PktIter<'_> {
+    V2PktIter { body, pos: 0 }
 }
 
 /// v2 协议层拒绝形态（ERR pkt-line / HTTP 400 / 内部 500）。
@@ -2230,7 +2549,17 @@ async fn serve_upload_pack_v2(req: &mut HttpRequest, repo: GitRepo) -> HttpRespo
             build_v2_advertisement(),
         );
     }
-    let parsed = match parse_v2_command_request(&req.body) {
+    // POST 命令请求体同样按 Content-Encoding 解码（真 git 客户端 v2 fetch
+    // 的协商体 >1024 字节同样 gzip）；Content-Type 校验已由 v0 入口先行
+    //（本函数仅从 serve_upload_pack 分流进入）。
+    let body = match decode_upload_body(req) {
+        Ok(body) => body,
+        Err(()) => {
+            eprintln!("[potato git] request body decode failed (bad/oversized gzip)");
+            return HttpResponse::error("bad upload-pack request").with_status(400);
+        }
+    };
+    let parsed = match parse_v2_command_request(&body) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => {
             // 空请求（仅 flush）：客户端终止连接，无应答体（git 同款）。
@@ -2437,7 +2766,11 @@ fn peel_attr(
 /// include-tag / ofs-delta / filter / deepen 各参数语义与 v0 引擎等价
 ///（build_fetch_plan 复用），stateless 每回合自包含。
 async fn v2_fetch_response(repo: GitRepo, args: &[String]) -> HttpResponse {
-    let arg_lines = args.iter().map(|s| s.as_bytes());
+    // v2 参数行无 flush 形态（delim/flush 已在命令分发层消费），包装成
+    // 全 Some 行喂共享解析器。
+    let arg_lines = args
+        .iter()
+        .map(|s| Ok::<_, anyhow::Error>(Some(s.as_bytes())));
     let fargs = match parse_fetch_arg_lines(arg_lines, true) {
         Ok(req) => req,
         Err(ParseReject::Protocol(msg)) => return pkt_error_response(&msg),
@@ -2492,7 +2825,15 @@ async fn v2_fetch_response(repo: GitRepo, args: &[String]) -> HttpResponse {
     let mut prefix = plan.shallow_update;
     prefix.extend(pkt_line(b"packfile\n"));
     tokio::task::spawn_blocking(move || {
-        pump_pack(repo, plan.pack_input, tx, true, fargs.include_tag, prefix)
+        pump_pack(
+            repo,
+            plan.pack_input,
+            tx,
+            true,
+            SIDEBAND_CHUNK,
+            fargs.include_tag,
+            prefix,
+        )
     });
     let mut res = HttpResponse::chunked(rx);
     res.add_header(
@@ -2512,8 +2853,8 @@ async fn v2_fetch_response(repo: GitRepo, args: &[String]) -> HttpResponse {
 /// （报告按 band 1 分帧）、no-thin（协议要求：receive-pack 默认被假定
 /// 支持 thin 包，不接收必须广告此能力令客户端禁发，见
 /// gitprotocol-capabilities）、atomic、push-options、quiet（本引擎恒无
-/// 进度输出，广告即天然满足）。agent 串与 upload-pack 侧同源（P1 upload
-/// 广告未带 agent，此处按协议惯例附版本串）。
+/// 进度输出，广告即天然满足）。agent 串与 upload-pack 侧同源（两面广告
+/// 均按协议惯例附版本串）。
 const RECEIVE_CAPS: &str = concat!(
     "report-status delete-refs ofs-delta side-band-64k no-thin atomic push-options quiet agent=potato/",
     env!("CARGO_PKG_VERSION")
@@ -2635,114 +2976,289 @@ fn parse_receive_request(body: &[u8]) -> anyhow::Result<ReceiveRequest> {
 
 /// refname 合法性（git check_refname_format 子集）：须 `refs/` 前缀——
 /// 推送 HEAD 同样落此拒绝，对齐 git 的 "funny refname"；组件非空、不以
-/// `.` 开头、不以 `.lock` 结尾，全名不含 `..`，无 ASCII 控制字符/空格/
-/// DEL/`~^:?*[\`，UTF-8 多字节允许（对齐 git 的非 ASCII 分支名）。
+/// `.` 开头、不以 `.` 或 `.lock` 结尾，全名不含 `..` 与 `@{`，无 ASCII
+/// 控制字符/空格/DEL/`~^:?*[\`，UTF-8 多字节允许（对齐 git 的非 ASCII
+/// 分支名）。
 fn valid_refname(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("refs/") else {
         return false;
     };
-    if rest.is_empty() || name.contains("..") {
+    if rest.is_empty() || name.contains("..") || name.contains("@{") {
         return false;
     }
     name.split('/').all(|component| {
         !component.is_empty()
             && !component.starts_with('.')
             && !component.ends_with(".lock")
+            && !component.ends_with('.')
             && component.bytes().all(|b| {
                 b >= 0x80 || ((0x21..=0x7e).contains(&b) && !matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\'))
             })
     })
 }
 
+/// 单对象子引用展开（闭包遍历共用）：commit → tree + 父链（浅边界 commit
+/// 按 git graft 语义视为无父）、tree → 条目（gitlink/子模块 commit 对象
+/// 不入闭包——git 同样不要求子模块对象在服务端存在）、tag → 目标链、
+/// blob → 空。解码失败报 Err（调用侧决定按拒绝处理还是种子遍历静默跳过）。
+fn object_child_ids(
+    kind: gix_object::Kind,
+    data: &[u8],
+    object_hash: gix_hash::Kind,
+    id: ObjectId,
+    shallow: &[ObjectId],
+) -> anyhow::Result<Vec<ObjectId>> {
+    let mut out = Vec::new();
+    match kind {
+        gix_object::Kind::Commit => {
+            let mut commit = gix_object::CommitRefIter::from_bytes(data, object_hash);
+            let tree = commit
+                .tree_id()
+                .map_err(|e| anyhow::anyhow!("commit {id} decode failed: {e}"))?;
+            out.push(tree);
+            if !shallow.contains(&id) {
+                out.extend(commit.parent_ids());
+            }
+        }
+        gix_object::Kind::Tree => {
+            for entry in gix_object::TreeRefIter::from_bytes(data, object_hash) {
+                let entry =
+                    entry.map_err(|e| anyhow::anyhow!("tree {id} decode failed: {e}"))?;
+                if entry.mode.is_commit() {
+                    continue; // gitlink
+                }
+                out.push(entry.oid.to_owned());
+            }
+        }
+        gix_object::Kind::Tag => {
+            let target = gix_object::TagRefIter::from_bytes(data, object_hash)
+                .target_id()
+                .map_err(|e| anyhow::anyhow!("tag {id} decode failed: {e}"))?;
+            out.push(target);
+        }
+        gix_object::Kind::Blob => {}
+    }
+    Ok(out)
+}
+
+/// 现有 refs 可达对象集（连通性检查的 seen 种子）：从全部 ref tip 出发
+/// 沿父链/tree 展开，浅仓按服务端 shallow 边界截断父链。新 push 的闭包
+/// 遍历遇种子即截断——对齐 git check_connected 的「已有历史不重走」，
+/// 深仓 push 的遍历复杂度从 O(全仓历史) 降到 O(推送新增闭包)。
+/// 不引入缓存（每次 push 现算，语义与 git 的临时批内标记一致）。
+fn collect_existing_objects(
+    odb: &gix_odb::Handle,
+    git_dir: &Path,
+) -> anyhow::Result<HashSet<ObjectId>> {
+    let shallow = read_shallow_file(git_dir)?;
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    // 种子是性能与浅仓截断层面的优化：读不出（如 packed-refs 损坏）时退化
+    // 为全量闭包校验（更严格），不因此上抛 500——CAS 面以 per-ref ng 兜底。
+    let seed_tips: Vec<ObjectId> = match read_ref_map(git_dir) {
+        Ok(map) => map.into_values().collect(),
+        Err(e) => {
+            eprintln!("[potato git] seed refs unavailable, full closure check: {e:#}");
+            Vec::new()
+        }
+    };
+    for id in seed_tips {
+        if visited.insert(id) {
+            queue.push_back(id);
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        // ref tip 缺失/损坏属仓的既有状态：该子树本就不可用，跳过不阻断
+        // push（不作为本次推送连通性的失败依据）。
+        let children = match odb.find(&id, &mut buf) {
+            Ok((data, _)) => object_child_ids(data.kind, data.data, data.object_hash, id, &shallow)
+                .inspect_err(|e| eprintln!("[potato git] existing-ref walk {id} skipped: {e:#}"))
+                .unwrap_or_default(),
+            Err(_) => {
+                buf.clear();
+                continue;
+            }
+        };
+        buf.clear();
+        for child in children {
+            if visited.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+    Ok(visited)
+}
+
 /// 全对象连通性检查：从 new-oid 出发遍历可达闭包（commit 父链与 tree、
-/// tree 的 tree/blob 条目、tag 目标链），任一对象缺失即 false。gitlink
-/// （子模块 commit，mode 160000）不入闭包——git 同样不要求子模块对象在
-/// 服务端存在。
-fn object_closure_present(odb: &gix_odb::Handle, root: ObjectId) -> anyhow::Result<bool> {
+/// tree 的 tree/blob 条目、tag 目标链），任一对象缺失即 false。`existing`
+/// 为现有 refs 可达对象集（种子），遍历遇之即截断（不重走已有历史）；
+/// 浅仓按服务端 shallow 边界做 graft（边界 commit 无父，向浅仓 push 基于
+/// 边界的后续历史不再被误拒）。对象内容畸形（解码失败）报 Err。
+fn object_closure_present(
+    odb: &gix_odb::Handle,
+    root: ObjectId,
+    existing: &HashSet<ObjectId>,
+    shallow: &[ObjectId],
+) -> anyhow::Result<bool> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     let mut buf = Vec::new();
     visited.insert(root);
     queue.push_back(root);
     while let Some(id) = queue.pop_front() {
+        // seen 截断：现有历史视为完整（git check_connected 的批内可达标记）
+        if existing.contains(&id) {
+            continue;
+        }
         let Ok((data, _)) = odb.find(&id, &mut buf) else {
             return Ok(false);
         };
-        match data.kind {
-            gix_object::Kind::Commit => {
-                let mut commit = gix_object::CommitRefIter::from_bytes(data.data, data.object_hash);
-                let tree = commit
-                    .tree_id()
-                    .map_err(|e| anyhow::anyhow!("commit {id} decode failed: {e}"))?;
-                if visited.insert(tree) {
-                    queue.push_back(tree);
-                }
-                for parent in commit.parent_ids() {
-                    if visited.insert(parent) {
-                        queue.push_back(parent);
-                    }
-                }
-            }
-            gix_object::Kind::Tree => {
-                for entry in gix_object::TreeRefIter::from_bytes(data.data, data.object_hash) {
-                    let entry =
-                        entry.map_err(|e| anyhow::anyhow!("tree {id} decode failed: {e}"))?;
-                    if entry.mode.is_commit() {
-                        continue; // gitlink
-                    }
-                    let id = entry.oid.to_owned();
-                    if visited.insert(id) {
-                        queue.push_back(id);
-                    }
-                }
-            }
-            gix_object::Kind::Tag => {
-                let target = gix_object::TagRefIter::from_bytes(data.data, data.object_hash)
-                    .target_id()
-                    .map_err(|e| anyhow::anyhow!("tag {id} decode failed: {e}"))?;
-                if visited.insert(target) {
-                    queue.push_back(target);
-                }
-            }
-            gix_object::Kind::Blob => {}
-        }
+        let children = object_child_ids(data.kind, data.data, data.object_hash, id, shallow)?;
         buf.clear();
+        for child in children {
+            if visited.insert(child) {
+                queue.push_back(child);
+            }
+        }
     }
     Ok(true)
 }
 
-/// 收包落盘：gix-pack `Bundle::write_to_directory` 写入 `<git_dir>/objects/
-/// pack` 并建索引（Verify 模式自带 CRC32 校验）。虽已广告 no-thin，仍把
-/// 本仓对象库作为 thin 基查找源兜底（违约客户端发 thin 流也能正确加厚）。
-fn unpack_pack(repo: &GitRepo, pack: &[u8]) -> anyhow::Result<()> {
-    let mut reader = std::io::Cursor::new(pack);
-    let interrupt = AtomicBool::new(false);
-    let mut progress = gix_utils::progress::Discard;
-    let outcome = gix_pack::Bundle::write_to_directory(
-        &mut reader,
-        Some(&repo.git_dir.join("objects").join("pack")),
-        &mut progress,
-        &interrupt,
-        Some(repo.odb.clone()),
-        gix_hash::Kind::Sha1,
-        gix_pack::bundle::write::Options::default(),
-    )
-    .map_err(|e| anyhow::anyhow!("index-pack failed: {e}"))?;
-    // .keep 防即时 gc；refs 更新与否都不悬空引用，移除放行 gc 收编孤儿包。
-    if let Some(keep) = outcome.keep_path {
-        let _ = std::fs::remove_file(keep);
-    }
-    Ok(())
+/// 收包隔离区（对齐 git quarantine 的核心收益）：pack 先索引进
+/// `<git_dir>/objects/tmp-potato-quarantine-<唯一后缀>/`，该目录自带
+/// `info/alternates` 指回主对象库——以隔离目录为根打开的 odb 句柄既见
+/// 新包对象也见主库已有对象（连通性检查用）；检查全过才把 pack/idx
+/// rename 进 `objects/pack`（migrate），被拒 push 的孤儿对象随目录删除，
+/// 不在主 odb 堆积。
+struct PackQuarantine {
+    /// 隔离目录（objects 的临时子目录，与主 objects 同文件系统，rename 迁移）。
+    dir: PathBuf,
+    data_path: Option<PathBuf>,
+    index_path: Option<PathBuf>,
 }
 
-/// 写 loose ref（建/更新）。loose 文件对同名 packed-refs 条目天然覆盖
-/// （读取面 loose 优先）。
+impl PackQuarantine {
+    fn setup(git_dir: &Path) -> anyhow::Result<Self> {
+        let objects = git_dir.join("objects");
+        let dir = objects.join(format!("tmp-potato-quarantine-{}", tmp_suffix()));
+        std::fs::create_dir_all(dir.join("pack"))?;
+        std::fs::create_dir_all(dir.join("info"))?;
+        // alternates 指回主对象库（绝对形态，规避隔离目录生命周期内的
+        // 相对路径歧义）；alternates 侧只读，写路径仍只落主库。
+        let main = objects.canonicalize().unwrap_or(objects);
+        std::fs::write(dir.join("info").join("alternates"), format!("{}\n", main.display()))?;
+        Ok(Self {
+            dir,
+            data_path: None,
+            index_path: None,
+        })
+    }
+
+    /// combined odb：隔离目录为根（新 pack 在此）+ alternates 指主库
+    /// （已有对象），连通性检查专用。
+    fn combined_odb(&self) -> anyhow::Result<gix_odb::Handle> {
+        let mut odb = gix_odb::at(self.dir.clone(), gix_hash::Kind::Sha1)?;
+        odb.prevent_pack_unload();
+        Ok(odb)
+    }
+
+    /// 迁移：pack/idx rename 进主 `objects/pack`，隔离目录整体清除
+    /// （.keep 不随迁 = 放行 gc 收编孤儿包，对象是否被引用由 ref 写入定）。
+    fn migrate(self) -> anyhow::Result<()> {
+        let dest = self.dir.parent().unwrap().join("pack");
+        let files: Vec<&PathBuf> = [self.index_path.as_ref(), self.data_path.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        for src in files {
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let target = dest.join(name);
+            // pack-<sha> 名字取自内容：目标已存在即同内容已在库（重复
+            // push 同一 pack），源留隔离目录随清理消失即可（Windows rename
+            // 不覆盖已存在目标，必须显式让路）。
+            if target.exists() {
+                continue;
+            }
+            std::fs::rename(src, &target)
+                .map_err(|e| anyhow::anyhow!("migrate {} failed: {e}", src.display()))?;
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+        Ok(())
+    }
+
+    /// 丢弃隔离区（连通性检查未过/迁移失败）：孤儿对象随目录一起消失，
+    /// 主 odb 不留痕。
+    fn discard(self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 收包落盘：pack 索引进隔离区（见 [`PackQuarantine`]，Verify 模式自带
+/// CRC32 校验）。thin 基查找源在解包现场重开主库句柄——请求开始时的
+/// 句柄对并发新落盘的 pack 不可见，现场重开即见最新盘面。解包失败时
+/// 隔离区已随 discard 清理。
+fn index_pack_into_quarantine(repo: &GitRepo, pack: &[u8]) -> anyhow::Result<PackQuarantine> {
+    let mut q = PackQuarantine::setup(&repo.git_dir)?;
+    let res = (|| -> anyhow::Result<()> {
+        let mut reader = std::io::Cursor::new(pack);
+        let interrupt = AtomicBool::new(false);
+        let mut progress = gix_utils::progress::Discard;
+        let mut thin_base = gix_odb::at(repo.git_dir.join("objects"), gix_hash::Kind::Sha1)?;
+        thin_base.prevent_pack_unload();
+        let outcome = gix_pack::Bundle::write_to_directory(
+            &mut reader,
+            Some(&q.dir.join("pack")),
+            &mut progress,
+            &interrupt,
+            Some(thin_base),
+            gix_hash::Kind::Sha1,
+            gix_pack::bundle::write::Options::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("index-pack failed: {e}"))?;
+        q.index_path = outcome.index_path;
+        q.data_path = outcome.data_path;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => Ok(q),
+        Err(e) => {
+            q.discard();
+            Err(e)
+        }
+    }
+}
+
+/// 临时文件原子落盘：写 `<目标>.<唯一后缀>` → fsync 文件 → rename 到目标
+/// （对齐 git 的关键 ref 数据落盘纪律：rename 前内容必须已在盘上，崩溃
+/// 不留半截值，读者只见旧值或新值之一）；失败清理临时文件。唯一后缀
+/// （原子计数 + pid）保证同进程并发互不踩名。
+fn atomic_write(target: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut tmp_os = target.as_os_str().to_owned();
+    tmp_os.push(format!(".{}", tmp_suffix()));
+    let tmp = PathBuf::from(tmp_os);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// 写 loose ref（建/更新）：经 [`atomic_write`] 原子落盘。loose 文件对
+/// 同名 packed-refs 条目天然覆盖（读取面 loose 优先）。
 fn write_loose_ref(git_dir: &Path, refname: &str, oid: &ObjectId) -> std::io::Result<()> {
     let path = git_dir.join(refname);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, format!("{oid}\n"))
+    atomic_write(&path, format!("{oid}\n").as_bytes())
 }
 
 /// 重写 packed-refs：剔除谓词命中的 ref 组（ref 行 + 其 `^`peel 续行，
@@ -2779,16 +3295,19 @@ fn rewrite_packed_refs(git_dir: &Path, drop: &dyn Fn(&str) -> bool) -> anyhow::R
         out.push_str(line);
     }
     if changed {
-        let tmp = git_dir.join("packed-refs.potato-tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, &path)?;
+        // 唯一临时名 + fsync + rename（atomic_write）：并发删除互不覆盖，
+        // 读者不见撕裂文件。
+        atomic_write(&path, out.as_bytes())?;
     }
     Ok(changed)
 }
 
-/// 删 ref：loose 文件移除（含空目录修剪）+ packed-refs 同名条目剔除。
-/// 两者都清——只删 loose 会让 packed 旧值复活。
+/// 删 ref：先重写 packed-refs（失败即整体未动、无损——loose 影子形态下
+/// ref 值不会被「失败」的删除改变），成功后再删 loose（含空目录修剪；
+/// 此步失败则 ref 仍以 loose 值存活，ng 与实际一致）。两者都清——只删
+/// loose 会让 packed 旧值复活。
 fn delete_ref(git_dir: &Path, refname: &str) -> anyhow::Result<()> {
+    rewrite_packed_refs(git_dir, &|name| name == refname)?;
     let path = git_dir.join(refname);
     match std::fs::remove_file(&path) {
         Ok(()) => {
@@ -2805,7 +3324,6 @@ fn delete_ref(git_dir: &Path, refname: &str) -> anyhow::Result<()> {
         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => anyhow::bail!("delete loose ref {refname} failed: {e}"),
     }
-    rewrite_packed_refs(git_dir, &|name| name == refname)?;
     Ok(())
 }
 
@@ -2833,28 +3351,50 @@ fn capture_rollback(git_dir: &Path, refnames: &[String]) -> anyhow::Result<Apply
     Ok(ApplyRollback { packed_refs, loose })
 }
 
+/// 回滚快照还原：逐项失败均记日志（refname + 错误，静默吞错会让「声称
+/// 已回滚」与盘面脱节），失败项数汇总一行。
 fn restore_rollback(git_dir: &Path, snap: &ApplyRollback) {
+    let mut failed = 0usize;
     for (name, content) in &snap.loose {
         let path = git_dir.join(name);
-        match content {
+        let res = match content {
             Some(bytes) => {
                 if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        eprintln!("[potato git] rollback {name}: mkdir parent failed: {e}");
+                        failed += 1;
+                        continue;
+                    }
                 }
-                let _ = std::fs::write(&path, bytes);
+                std::fs::write(&path, bytes)
             }
-            None => {
-                let _ = std::fs::remove_file(&path);
-            }
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = res {
+            eprintln!("[potato git] rollback ref {name} restore failed: {e}");
+            failed += 1;
         }
     }
-    match &snap.packed_refs {
-        Some(text) => {
-            let _ = std::fs::write(git_dir.join("packed-refs"), text);
-        }
-        None => {
-            let _ = std::fs::remove_file(git_dir.join("packed-refs"));
-        }
+    let res = match &snap.packed_refs {
+        Some(text) => std::fs::write(git_dir.join("packed-refs"), text),
+        None => match std::fs::remove_file(git_dir.join("packed-refs")) {
+            Ok(()) => Ok(()),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    };
+    if let Err(e) = res {
+        eprintln!("[potato git] rollback packed-refs restore failed: {e}");
+        failed += 1;
+    }
+    if failed > 0 {
+        eprintln!(
+            "[potato git] atomic rollback finished with {failed} restore error(s); refs may deviate from the pre-push snapshot"
+        );
     }
 }
 
@@ -2866,10 +3406,74 @@ struct PushOutcome {
     results: Vec<Option<String>>,
 }
 
+/// `<git_dir>/config` 的 `[core] bare` 极简读取（git bool 字面量全集）；
+/// 文件缺失/未设/不可解析 → None。
+fn read_core_bare(git_dir: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let mut in_core = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_core = line
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim()
+                .eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("bare") {
+                return match value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "on" | "1" => Some(true),
+                    "false" | "no" | "off" | "0" | "" => Some(false),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+/// 是否裸仓：config `[core] bare` 优先（git init/clone 都显式写入），
+/// 未设时按 git_dir 目录名推断——工作树 `.git` 形态为 non-bare，其余按
+/// 裸仓处理。
+fn is_bare_repo(git_dir: &Path) -> bool {
+    match read_core_bare(git_dir) {
+        Some(bare) => bare,
+        None => git_dir.file_name().map(|n| n != ".git").unwrap_or(true),
+    }
+}
+
+/// 检出分支保护（receive.denyCurrentBranch 默认 refuse 语义）：non-bare
+/// 仓且 HEAD symref 指向 refs/heads/X 时，更新 X → "branch is currently
+/// checked out"、删 X → "deletion of the current branch prohibited"
+/// （文案对齐 git）。HEAD 为 detached（40 hex）或指向别处 → 不限制。
+fn deny_current_branch_reason(git_dir: &Path, cmd: &PushCommand) -> Option<String> {
+    if is_bare_repo(git_dir) {
+        return None;
+    }
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let target = head.trim().strip_prefix("ref: ")?.trim();
+    if target != cmd.refname {
+        return None;
+    }
+    Some(if cmd.is_delete() {
+        "deletion of the current branch prohibited".into()
+    } else {
+        "branch is currently checked out".into()
+    })
+}
+
 /// push 引擎主流程（spawn_blocking 内执行），检查链对齐 git receive-pack
-/// 顺序：refname → unpack → 连通性 → pre-receive → CAS → apply
-/// （atomic 全有全无）→ post-receive。错误串对齐 git 语义（浅客户端的
-/// shallow 行不拒绝，闭包完整性由连通性检查把关）。
+/// 顺序：重复 refname → refname → unpack（隔离区）→ 连通性 → migrate →
+/// pre-receive → CAS → 检出分支保护 → apply（atomic 全有全无）→
+/// post-receive。错误串对齐 git 语义（浅客户端的 shallow 行不拒绝，
+/// 闭包完整性由连通性检查把关）。pre-receive 起全程持 per-repo 写锁
+/// （std Mutex 短临界区，本函数整体跑在 spawn_blocking 不跨 await），
+/// CAS 读值与 apply 落盘之间的 TOCTOU 由锁消除。
 fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOutcome> {
     let mut outcome = PushOutcome {
         unpack_status: None,
@@ -2879,6 +3483,22 @@ fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOu
     let cmds = &outcome.commands;
     outcome.results = vec![None; cmds.len()];
 
+    // 0) 同一 push 内重复 refname：对齐 git receive 阶段的
+    //    "multiple updates for ref"（重复者标 ng，其余命令不受影响）。
+    {
+        let mut seen = HashSet::new();
+        let mut duplicated: HashSet<&str> = HashSet::new();
+        for cmd in cmds {
+            if !seen.insert(cmd.refname.as_str()) {
+                duplicated.insert(cmd.refname.as_str());
+            }
+        }
+        for (cmd, status) in cmds.iter().zip(outcome.results.iter_mut()) {
+            if duplicated.contains(cmd.refname.as_str()) {
+                *status = Some("multiple updates for ref".into());
+            }
+        }
+    }
     // 1) refname 合法性（含 HEAD → funny refname）。
     for (cmd, status) in cmds.iter().zip(outcome.results.iter_mut()) {
         if !valid_refname(&cmd.refname) {
@@ -2886,29 +3506,40 @@ fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOu
         }
     }
     // 2) unpack：协议规定含 create/update 命令必须随包（服务端已有全部
-    //    对象时空包合法），delete-only 不发包。
+    //    对象时空包合法），delete-only 不发包。pack 先索引进隔离区——
+    //    连通性检查过才迁入主对象库，被拒 push 不在主 odb 留孤儿对象。
     let need_pack = cmds.iter().any(|c| !c.is_delete());
     let mut odb_opt = None;
-    let unpacked = match parsed.pack {
-        Some(pack) if need_pack || !pack.is_empty() => match unpack_pack(repo, &pack) {
-            Ok(()) => {
-                // 重开对象库：新落盘的 pack 对打开于收包前的 handle 不可见。
-                let mut odb = gix_odb::at(repo.git_dir.join("objects"), gix_hash::Kind::Sha1)?;
-                odb.prevent_pack_unload();
-                odb_opt = Some(odb);
-                true
+    let mut quarantine: Option<PackQuarantine> = None;
+    let mut unpacked = match parsed.pack {
+        Some(pack) if need_pack || !pack.is_empty() => {
+            match index_pack_into_quarantine(repo, &pack) {
+                Ok(q) => match q.combined_odb() {
+                    // combined odb：隔离区新 pack 对象 + 主库已有对象均可见
+                    Ok(odb) => {
+                        odb_opt = Some(odb);
+                        quarantine = Some(q);
+                        true
+                    }
+                    Err(e) => {
+                        q.discard();
+                        eprintln!("[potato git] quarantine odb open failed: {e:#}");
+                        outcome.unpack_status = Some("failed to open quarantine objects".into());
+                        false
+                    }
+                },
+                Err(e) => {
+                    outcome.unpack_status = Some(
+                        format!("{e:#}")
+                            .lines()
+                            .next()
+                            .unwrap_or("unpack failed")
+                            .to_string(),
+                    );
+                    false
+                }
             }
-            Err(e) => {
-                outcome.unpack_status = Some(
-                    format!("{e:#}")
-                        .lines()
-                        .next()
-                        .unwrap_or("unpack failed")
-                        .to_string(),
-                );
-                false
-            }
-        },
+        }
         None if need_pack => {
             outcome.unpack_status = Some("pack missing".into());
             false
@@ -2916,23 +3547,71 @@ fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOu
         _ => true,
     };
     if !unpacked {
-        for (cmd, status) in cmds.iter().zip(outcome.results.iter_mut()) {
-            if !cmd.is_delete() && status.is_none() {
+        // unpack 失败对齐 git：全部命令（含 delete）置 unpacker error，
+        // 不执行任何 apply。
+        for status in outcome.results.iter_mut() {
+            if status.is_none() {
                 *status = Some("unpacker error".into());
             }
         }
     }
-    // 3) 连通性检查（仅 unpack 成功时有对象库可查）。
+    // 3) 连通性检查（仅 unpack 成功时有 combined odb 可查）：seen 种子
+    //    （现有 refs 可达对象，遇之截断）+ 服务端 shallow graft。对齐 git
+    //    check_connected 的批级语义：任一命令闭包不完整（含对象内容畸形的
+    //    内部错误，记日志不上抛 500）→ 全部命令（含 delete）
+    //    "missing necessary objects"，隔离区整体丢弃，短路到报告。
     if let Some(odb) = &odb_opt {
+        let existing = collect_existing_objects(odb, &repo.git_dir)?;
+        let shallow = read_shallow_file(&repo.git_dir)?;
+        let mut closure_ok = true;
         for (i, cmd) in cmds.iter().enumerate() {
-            if cmd.is_delete() || outcome.results[i].is_some() {
+            if outcome.results[i].is_some() {
                 continue;
             }
-            if !object_closure_present(odb, cmd.new_oid)? {
-                outcome.results[i] = Some("missing necessary objects".into());
+            if cmd.is_delete() {
+                continue;
+            }
+            match object_closure_present(odb, cmd.new_oid, &existing, &shallow) {
+                Ok(true) => {}
+                Ok(false) => closure_ok = false,
+                Err(e) => {
+                    eprintln!("[potato git] connectivity check of {} failed: {e:#}", cmd.new_oid);
+                    closure_ok = false;
+                }
             }
         }
+        if !closure_ok {
+            for status in outcome.results.iter_mut() {
+                if status.is_none() {
+                    *status = Some("missing necessary objects".into());
+                }
+            }
+            if let Some(q) = quarantine.take() {
+                q.discard();
+            }
+            unpacked = false;
+        }
     }
+    // 3.5) migrate：连通性全过 → pack/idx rename 进主 objects/pack（此后
+    //      钩子与主库均可见新对象；CAS 失败/apply 失败时对象留库——与 git
+    //      quarantine 行为一致）。迁移失败极罕见（同 fs rename），按
+    //      unpacker error 全拒处理。
+    if let Some(q) = quarantine.take() {
+        if let Err(e) = q.migrate() {
+            eprintln!("[potato git] quarantine migrate failed: {e:#}");
+            outcome.unpack_status = Some("failed to store pack".into());
+            for status in outcome.results.iter_mut() {
+                if status.is_none() {
+                    *status = Some("unpacker error".into());
+                }
+            }
+            unpacked = false;
+        }
+    }
+    // per-repo 写锁：保护「pre-receive → CAS → apply → 回滚」整段，写路径
+    // 串行化（读路径广告面不加锁）。
+    let write_lock = repo_write_lock(&repo.git_dir);
+    let _write_guard = write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // 4) pre-receive 钩子（unpack 失败时对齐 git 短路整链，不进钩子）：
     //    Err 即整批拒绝。
     if unpacked {
@@ -2949,12 +3628,20 @@ fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOu
     }
     // 5) CAS：old 必须与当前 ref 实际值一致——建 ref 要求不存在（对齐
     //    git "already exists"），更新/删 ref 要求存在且一致（对齐 git
-    //    "fetch first"）。
+    //    "fetch first"）。读 ref 失败（corrupt/IO，外部损坏仍可能）→ 该
+    //    命令 ng，不上抛 500。
     for (i, cmd) in cmds.iter().enumerate() {
         if outcome.results[i].is_some() {
             continue;
         }
-        let current = read_single_ref(&repo.git_dir, &cmd.refname)?;
+        let current = match read_single_ref(&repo.git_dir, &cmd.refname) {
+            Ok(current) => current,
+            Err(e) => {
+                eprintln!("[potato git] read ref {} failed: {e:#}", cmd.refname);
+                outcome.results[i] = Some("failed to read ref".into());
+                continue;
+            }
+        };
         let ok = if cmd.is_create() {
             current.is_none()
         } else {
@@ -2966,6 +3653,17 @@ fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOu
             } else {
                 "fetch first".into()
             });
+        }
+    }
+    // 5.5) 检出分支保护（receive.denyCurrentBranch 默认 refuse 语义）：
+    //      non-bare 仓 HEAD symref 指向 refs/heads/X 时更新/删 X 拒绝；
+    //      bare 仓不受限（git 同款）。
+    for (cmd, status) in cmds.iter().zip(outcome.results.iter_mut()) {
+        if status.is_some() {
+            continue;
+        }
+        if let Some(reason) = deny_current_branch_reason(&repo.git_dir, cmd) {
+            *status = Some(reason);
         }
     }
     // 6) apply。atomic：任一命令预检失败 → 其余命令一并 "atomic push
@@ -3012,10 +3710,19 @@ fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOu
             }
         }
     }
-    // 7) post-receive 钩子：Err 只记日志不拒绝（更新已落盘）。
-    if unpacked {
+    // 7) post-receive 钩子：仅对实际落盘成功（report ok）的命令触发且只
+    //    收成功子集（「更新落盘后才调用」契约——pre-receive 整批拒绝、
+    //    CAS 全败、unpack 失败时成功集为空，钩子不触发）。Err 只记日志
+    //    不影响已生效更新（对齐 git post-receive 退出码被忽略）。
+    let applied: Vec<PushCommand> = cmds
+        .iter()
+        .zip(&outcome.results)
+        .filter(|(_, status)| status.is_none())
+        .map(|(cmd, _)| cmd.clone())
+        .collect();
+    if !applied.is_empty() {
         if let Some(hook) = &repo.post_receive {
-            if let Err(e) = hook(repo, cmds, &parsed.push_options) {
+            if let Err(e) = hook(repo, &applied, &parsed.push_options) {
                 eprintln!("[potato git] post-receive hook error: {e:#}");
             }
         }
@@ -3023,9 +3730,24 @@ fn process_push(repo: &GitRepo, parsed: ReceiveRequest) -> anyhow::Result<PushOu
     Ok(outcome)
 }
 
+/// 错误串安全截断（256 字节 + "..."）：pkt-line 无超长防护，ng 原因与
+/// unpack 错误（index-pack 错误透传，长度不受控）在入口截断防畸形 pkt
+/// （超长数据的分帧由 wrap_sideband 的 65515 切片管，这里只管单串长度）。
+fn truncate_reason(err: &str) -> String {
+    const MAX: usize = 256;
+    if err.len() <= MAX {
+        return err.to_string();
+    }
+    let mut end = MAX;
+    while !err.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &err[..end])
+}
+
 /// 状态报告 pkt-line 串：`unpack ok|<原因>` 一行 + 每条命令
 /// `ok|ng <ref> <原因>` 一行 + 内嵌 flush（对齐 git report() 的
-/// packet_buf_flush 先于 send_sideband）。
+/// packet_buf_flush 先于 send_sideband）。错误串入口截断到安全长度。
 fn build_report_lines(
     unpack_status: Option<&str>,
     commands: &[PushCommand],
@@ -3034,15 +3756,15 @@ fn build_report_lines(
     let mut buf = Vec::new();
     let unpack_line = match unpack_status {
         None => b"unpack ok\n".to_vec(),
-        Some(e) => format!("unpack {e}\n").into_bytes(),
+        Some(e) => format!("unpack {}\n", truncate_reason(e)).into_bytes(),
     };
     buf.extend(pkt_line(&unpack_line));
     for (cmd, status) in commands.iter().zip(results) {
         match status {
             None => buf.extend(pkt_line(format!("ok {}\n", cmd.refname).as_bytes())),
-            Some(err) => {
-                buf.extend(pkt_line(format!("ng {} {err}\n", cmd.refname).as_bytes()))
-            }
+            Some(err) => buf.extend(pkt_line(
+                format!("ng {} {}\n", cmd.refname, truncate_reason(err)).as_bytes(),
+            )),
         }
     }
     buf.extend_from_slice(PKT_FLUSH);
@@ -3081,7 +3803,13 @@ pub async fn serve_receive_pack(req: &mut HttpRequest, repo: GitRepo) -> HttpRes
             }
         };
     }
-    // POST git-receive-pack。
+    // POST git-receive-pack：Content-Type 必须精确为
+    // application/x-git-receive-pack-request（gitprotocol-http 硬性要求，
+    // 防非协议请求体误入收包引擎；GET 广告面不受此限）。
+    if req.get_header("Content-Type") != Some("application/x-git-receive-pack-request") {
+        eprintln!("[potato git] receive-pack rejected non-protocol content-type");
+        return HttpResponse::error("Forbidden").with_status(403);
+    }
     let parsed = match parse_receive_request(&req.body) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -3261,6 +3989,14 @@ pub(crate) async fn dispatch_git(req: &mut HttpRequest) -> Option<HttpResponse> 
     // handler 不感知；未知/缺失 service 按协议 403，不做 dumb 回退）。
     let op = match form {
         RequestForm::Refs => {
+            // 多个 service 参数：值语义歧义（query map 对重复键末值静默
+            // 胜出），一律 400 拒绝，杜绝「声明面与实际面不一致」的误入；
+            // 大小写混淆等未知值由下方精确白名单 403 兜底。
+            if service_param_count(req) > 1 {
+                return Some(
+                    HttpResponse::error("multiple service parameters").with_status(400),
+                );
+            }
             let service = req
                 .url_query
                 .get(&crate::hipstr::HipStr::from("service"))
@@ -3330,6 +4066,94 @@ pub(crate) async fn dispatch_git(req: &mut HttpRequest) -> Option<HttpResponse> 
             return None;
         }
     };
+    // 参数穿越守卫：模板按原始路径匹配，参数值可携带 %XX 转义（`%2f`
+    // → `/`、`%2e` → `.`）直通 handler；解码后出现分隔符 / 父目录 / 隐藏
+    // 前缀 / 控制字符即路径穿越形态，400 拒绝（对齐 git http-backend 的
+    // 仓库名校验防线），eprintln 留审计痕迹。合法仓库名（含点、连字符、
+    // 非 ASCII）不受影响。
+    for (name, start, end) in &params {
+        let decoded = decode_git_param(&path[*start as usize..*end as usize]);
+        if !git_param_is_safe(&decoded) {
+            eprintln!("[potato git] rejected unsafe path param `{name}` for `{path}`");
+            return Some(HttpResponse::error("invalid path parameter").with_status(400));
+        }
+    }
     req.url_path_params = params;
-    Some((entry.handler)(req).await)
+    let mut res = (entry.handler)(req).await;
+    // HTTP/1.0 客户端禁 chunked（RFC 9112：Transfer-Encoding 仅 1.1+ 可
+    // 用）：流式响应整段缓冲转 Data 体，写路径自动补 Content-Length；
+    // 连接收束由连接循环按请求版本接管（1.0 缺省 close）。
+    if req.version < 11 {
+        downgrade_stream_for_http10(&mut res).await;
+    }
+    Some(res)
+}
+
+/// git 路由参数解码：仅 %XX 转义，语义与 full.rs 的
+/// `HttpRequest::decode_path_segment` 逐字一致（非法转义原样保留、非法
+/// UTF-8 有损替换）——保证守卫校验的值与 handler 经 path_param 实际取到
+/// 的值同源。
+fn decode_git_param(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi << 4 | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// git 路由参数安全形态：单段安全名。git 家族模板参数按构造都是单段
+/// （`{name}` / `{name}+字面后缀`，无多段/catch-all 语法），解码后出现
+/// 分隔符属框架未定义形态；仓库/用户名类值再禁父目录、隐藏前缀与控制
+/// 字符（含 NUL），空值拒绝。
+fn git_param_is_safe(decoded: &str) -> bool {
+    !decoded.is_empty()
+        && !decoded.starts_with('.')
+        && !decoded.contains("..")
+        && !decoded.contains(['/', '\\'])
+        && !decoded.bytes().any(|b| b < 0x20)
+}
+
+/// raw query 中 `service` 键的出现次数：url_query 的 map 对重复键末值
+/// 胜出，重复检测必须走原始串（key 按原文精确比较）。
+fn service_param_count(req: &HttpRequest) -> usize {
+    req.raw_query().map_or(0, |q| {
+        q.split('&')
+            .filter(|kv| kv.split_once('=').unwrap_or((kv, "")).0 == "service")
+            .count()
+    })
+}
+
+/// HTTP/1.0 的流式响应降级：抽干 Stream 通道转 Data 体并摘除预置的
+/// `Transfer-Encoding` / `Connection` 头（来自 `HttpResponse::chunked`；
+/// Data 写路径自动补 Content-Length），响应版本降为 1.0。缓冲上限即
+/// pack 体积——生产者是本仓 git 引擎、受仓库内容约束，非客户端可控
+/// 增长；HTTP/1.0 是兼容边路，整段缓冲可接受。
+async fn downgrade_stream_for_http10(res: &mut HttpResponse) {
+    let HttpResponseBody::Stream(rx) = &mut res.body else {
+        return;
+    };
+    let mut buf = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        if chunk.is_empty() {
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    res.headers.retain(|k, _| {
+        !k.eq_ignore_ascii_case("transfer-encoding") && !k.eq_ignore_ascii_case("connection")
+    });
+    res.version = Cow::Borrowed("HTTP/1.0");
+    res.body = HttpResponseBody::Data(buf);
 }
