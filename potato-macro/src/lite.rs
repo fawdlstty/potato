@@ -25,14 +25,42 @@ pub fn lite_http_handler(attr: TokenStream, input: TokenStream, method: &str) ->
     let route_path = {
         let tokens: Vec<_> = attr.into_iter().collect();
         let mut path = String::new();
-        for token in &tokens {
-            if let proc_macro2::TokenTree::Literal(lit) = token {
-                let lit_str = lit.to_string();
-                if lit_str.starts_with('"') && lit_str.ends_with('"') {
-                    path = lit_str[1..lit_str.len() - 1].to_string();
-                    break;
+        let mut path_found = false;
+        let mut i = 0;
+        while i < tokens.len() {
+            // lite（no_std）无域名能力：`domain = "..."` 命名参数显式识别
+            // 并吞掉（std 形态的域名路由在 lite 下不生效，这里只是不吃进
+            // path；其余未知参数维持静默忽略的既有事实）
+            if let proc_macro2::TokenTree::Ident(id) = &tokens[i] {
+                if id == "domain" {
+                    match tokens.get(i + 1) {
+                        // 形态核对：Ident '=' 字面量（缺 '=' 报错不静默）
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '=' => {}
+                        _ => panic!("lite route parameter `domain` expects `= value`"),
+                    }
+                    match tokens.get(i + 2) {
+                        Some(proc_macro2::TokenTree::Literal(lit)) => {
+                            let s = lit.to_string();
+                            if !(s.starts_with('"') && s.ends_with('"')) {
+                                panic!("lite route parameter `domain` must be a string literal");
+                            }
+                        }
+                        _ => panic!("lite route parameter `domain` must be a string literal"),
+                    }
+                    i += 3;
+                    continue;
                 }
             }
+            if !path_found {
+                if let proc_macro2::TokenTree::Literal(lit) = &tokens[i] {
+                    let lit_str = lit.to_string();
+                    if lit_str.starts_with('"') && lit_str.ends_with('"') {
+                        path = lit_str[1..lit_str.len() - 1].to_string();
+                        path_found = true;
+                    }
+                }
+            }
+            i += 1;
         }
         path
     };

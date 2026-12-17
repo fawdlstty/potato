@@ -762,10 +762,39 @@ pub enum CustomHandler {
     Async(Arc<AsyncCustomHandler>),
 }
 
+/// 路由是否有域名归属（显式 domain 参数或模块归属命中）：全局三表只收
+/// 共享路由，域名归属路由进 [`DOMAIN_ROUTES`] 域表——否则域路由会经
+/// 全局表泄漏进共享兜底层。
+fn route_is_domain_attributed(
+    flag: &RequestHandlerFlag,
+    sites: &[&'static crate::full::DomainSiteFlag],
+) -> bool {
+    if !flag.domain.is_empty() {
+        return true;
+    }
+    if flag.module.is_empty() {
+        return false;
+    }
+    sites.iter().any(|site| {
+        !site.module.is_empty()
+            && (flag.module == site.module
+                || flag
+                    .module
+                    .strip_prefix(site.module)
+                    .is_some_and(|rest| rest.starts_with("::")))
+    })
+}
+
+/// 全局共享路由表（仅无域名归属的路由；域名归属路由进 DOMAIN_ROUTES）。
 static HANDLERS: LazyLock<HashMap<&'static str, HashMap<HttpMethod, &'static RequestHandlerFlag>>> =
     LazyLock::new(|| {
+        let sites: Vec<&'static crate::full::DomainSiteFlag> =
+            inventory::iter::<crate::full::DomainSiteFlag>().collect();
         let mut handlers = HashMap::with_capacity(16);
         for flag in inventory::iter::<RequestHandlerFlag> {
+            if route_is_domain_attributed(flag, &sites) {
+                continue;
+            }
             let by_method = handlers
                 .entry(flag.path)
                 .or_insert_with(|| HashMap::with_capacity(16));
@@ -780,10 +809,16 @@ static HANDLERS: LazyLock<HashMap<&'static str, HashMap<HttpMethod, &'static Req
         handlers
     });
 
+/// 全局共享路由平铺表（口径同 [`HANDLERS`]）。
 static HANDLERS_FLAT: LazyLock<FxHashMap<(&'static str, HttpMethod), &'static RequestHandlerFlag>> =
     LazyLock::new(|| {
+        let sites: Vec<&'static crate::full::DomainSiteFlag> =
+            inventory::iter::<crate::full::DomainSiteFlag>().collect();
         let mut handlers = FxHashMap::with_capacity_and_hasher(64, Default::default());
         for flag in inventory::iter::<RequestHandlerFlag> {
+            if route_is_domain_attributed(flag, &sites) {
+                continue;
+            }
             if handlers
                 .insert((flag.path, flag.method), flag)
                 .is_some()
@@ -817,11 +852,17 @@ struct DynamicRoute {
     segments: Vec<RouteSegment>,
 }
 
-/// 含 `{name}` 段的路由模式表，按段数分组。
+/// 含 `{name}` 段的路由模式表，按段数分组（口径同 [`HANDLERS`]：仅共享
+/// 路由；域名归属动态路由在各域表的 dynamic 分表内）。
 /// init 时一次性解析 pattern，请求期只做固定段精确比较，无正则无运行时解析
 static DYNAMIC_HANDLERS: LazyLock<HashMap<usize, Vec<DynamicRoute>>> = LazyLock::new(|| {
+    let sites: Vec<&'static crate::full::DomainSiteFlag> =
+        inventory::iter::<crate::full::DomainSiteFlag>().collect();
     let mut map: HashMap<usize, Vec<DynamicRoute>> = HashMap::with_capacity(8);
     for flag in inventory::iter::<RequestHandlerFlag> {
+        if route_is_domain_attributed(flag, &sites) {
+            continue;
+        }
         let Some(segments) = parse_dynamic_pattern(flag.path) else {
             continue;
         };
@@ -1071,13 +1112,17 @@ fn static_template_pieces(
     Some(pieces)
 }
 
-fn match_dynamic_handlers(
+/// 表作用域的动态路由匹配（全局表与域表共用）：按段数查表，固定段
+/// 精确比较、参数段捕获非空段。命中时把 (参数名, 起始偏移, 结束偏移)
+/// 追加进 params（url_path 字节区间）
+fn match_dynamic_handlers_in(
+    dynamic: &HashMap<usize, Vec<DynamicRoute>>,
     url_path: &str,
     method: HttpMethod,
     params: &mut Vec<(&'static str, u32, u32)>,
 ) -> Option<&'static RequestHandlerFlag> {
     let seg_count = url_path.split('/').count();
-    let bucket = DYNAMIC_HANDLERS.get(&seg_count)?;
+    let bucket = dynamic.get(&seg_count)?;
     for route in bucket {
         if route.method != method {
             continue;
@@ -1117,10 +1162,13 @@ fn match_route_segments(
     true
 }
 
-/// 收集与路径匹配的全部动态路由方法（OPTIONS Allow 列表用）
-fn match_dynamic_methods(url_path: &str) -> Vec<HttpMethod> {
+/// 收集表内与路径匹配的全部动态路由方法（OPTIONS Allow 列表用）
+fn match_dynamic_methods_in(
+    dynamic: &HashMap<usize, Vec<DynamicRoute>>,
+    url_path: &str,
+) -> Vec<HttpMethod> {
     let seg_count = url_path.split('/').count();
-    let Some(bucket) = DYNAMIC_HANDLERS.get(&seg_count) else {
+    let Some(bucket) = dynamic.get(&seg_count) else {
         return vec![];
     };
     let mut params = Vec::with_capacity(4);
@@ -1132,6 +1180,462 @@ fn match_dynamic_methods(url_path: &str) -> Vec<HttpMethod> {
         }
     }
     methods
+}
+
+// ===================== 域名路由（宏路由域名化分层查找） =====================
+//
+// 域名站点（#[potato::domain] 标注原生 mod 声明）与显式 domain = "..."
+// 路由参数汇入进程级域表；请求按 Host（剥端口、大小写不敏感）分层查找：
+// 域精确表 → 域通配表（*.x 单层，与 vhost_matches 同款语义）→ IP 站点表
+// （#[domain(ip)]，Host 剥端口后为合法 IP 字面量即命中）→ 全局无域名表。
+// 每层内完成完整方法语义（精确命中 → 动态段匹配 → HEAD→GET 回退 →
+// OPTIONS Allow 聚合）未命中才落下一层；域表为空时短路直达全局表——
+// 无域名路由的项目零额外开销、行为与特性加入前一致。
+
+/// 单域路由表：精确表 + 平铺表 + 动态表三件套与全局表同构，域内查找
+/// 语义与全局表完全一致
+struct DomainRouteTable {
+    exact: HashMap<&'static str, HashMap<HttpMethod, &'static RequestHandlerFlag>>,
+    flat: FxHashMap<(&'static str, HttpMethod), &'static RequestHandlerFlag>,
+    dynamic: HashMap<usize, Vec<DynamicRoute>>,
+}
+
+/// 路由表视图：全局三表（HANDLERS / HANDLERS_FLAT / DYNAMIC_HANDLERS）
+/// 与域表共用一套分发逻辑的借用形态
+struct RouteTableView<'a> {
+    exact: &'a HashMap<&'static str, HashMap<HttpMethod, &'static RequestHandlerFlag>>,
+    flat: &'a FxHashMap<(&'static str, HttpMethod), &'static RequestHandlerFlag>,
+    dynamic: &'a HashMap<usize, Vec<DynamicRoute>>,
+}
+
+impl DomainRouteTable {
+    fn view(&self) -> RouteTableView<'_> {
+        RouteTableView {
+            exact: &self.exact,
+            flat: &self.flat,
+            dynamic: &self.dynamic,
+        }
+    }
+}
+
+/// 从路由旗标集构建单域路由表（构建语义与全局三表一致：精确/平铺
+/// later-wins、动态 later-ignored，同域重复告警口径同全局表）。
+fn build_domain_route_table(flags: &[&'static RequestHandlerFlag]) -> DomainRouteTable {
+    let mut exact = HashMap::with_capacity(16);
+    let mut flat = FxHashMap::with_capacity_and_hasher(64, Default::default());
+    let mut dynamic: HashMap<usize, Vec<DynamicRoute>> = HashMap::with_capacity(8);
+    for &flag in flags {
+        let by_method = exact
+            .entry(flag.path)
+            .or_insert_with(|| HashMap::with_capacity(4));
+        if by_method.insert(flag.method, flag).is_some() {
+            eprintln!(
+                "[potato] warning: duplicate route registration for {} {:?}; the later one overwrites the earlier one",
+                flag.path, flag.method
+            );
+        }
+        flat.insert((flag.path, flag.method), flag);
+        if let Some(segments) = parse_dynamic_pattern(flag.path) {
+            let count = segments.len();
+            let bucket = dynamic.entry(count).or_default();
+            if bucket
+                .iter()
+                .any(|route| route.flag.path == flag.path && route.method == flag.method)
+            {
+                eprintln!(
+                    "[potato] warning: duplicate dynamic route registration for {} {:?}; the later one is ignored",
+                    flag.path, flag.method
+                );
+                continue;
+            }
+            bucket.push(DynamicRoute {
+                method: flag.method,
+                flag,
+                segments,
+            });
+        }
+    }
+    DomainRouteTable {
+        exact,
+        flat,
+        dynamic,
+    }
+}
+
+/// 域通配匹配：`*.x` 单层标签通配（与 [`PipeContext::vhost_matches`] 同款
+/// 语义；pattern 存储形态为剥掉 `*.` 后的小写后缀）
+fn domain_wildcard_matches(suffix: &str, host_key: &str) -> bool {
+    host_key
+        .strip_suffix(suffix)
+        .and_then(|head| head.strip_suffix('.'))
+        .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+}
+
+/// 域名路由总表。
+struct DomainRoutingTables {
+    /// 域精确表（键小写归一）
+    exact: HashMap<String, DomainRouteTable>,
+    /// 域通配表（`*.x` 单层；键为剥掉 `*.` 后的小写后缀）
+    wild: Vec<(String, DomainRouteTable)>,
+    /// IP 站点表（#[domain(ip)]，至多一个，多个收集期 panic）
+    ip: Option<DomainRouteTable>,
+    /// 是否存在任何域名路由（显式 domain 参数或模块归属命中）：false 时
+    /// 请求分发短路直达全局表（性能红线）
+    has_domain_routes: bool,
+}
+
+/// IP 站点分组哨兵键（仅域表构建期使用，不与合法域名冲突）
+const DOMAIN_IP_BUCKET: &str = "\u{0}__potato_ip_site__";
+
+static DOMAIN_ROUTES: LazyLock<DomainRoutingTables> = LazyLock::new(|| {
+    let sites: Vec<&'static crate::full::DomainSiteFlag> =
+        inventory::iter::<crate::full::DomainSiteFlag>().collect();
+
+    // domain(ip) 至多一个：IP 站点是「任意合法 IP 字面量」的归类桶，
+    // 两个模块都声明 ip 时归属歧义，收集期直接 panic
+    let ip_site_count = sites.iter().filter(|site| site.is_ip).count();
+    if ip_site_count > 1 {
+        panic!(
+            "[potato] multiple #[domain(ip)] declarations found ({ip_site_count}); only one IP site module is allowed"
+        );
+    }
+
+    // 路由归属推导：显式 domain 参数 > 模块归属（DomainSiteFlag.module 为
+    // 路由 module 的 `::` 段前缀）；两者冲突收集期 warn 以显式为准；
+    // 都无 → 共享路由（不进域表，语义与今日一致）
+    let mut groups: HashMap<String, Vec<&'static RequestHandlerFlag>> = HashMap::new();
+    let mut has_domain_routes = false;
+    for flag in inventory::iter::<RequestHandlerFlag> {
+        let explicit = if flag.domain.is_empty() {
+            None
+        } else {
+            Some(flag.domain)
+        };
+        // 模块归属取最长前缀匹配（嵌套域名站点时内层站点更具体，须压过
+        // 仅作前缀的外层站点）
+        let by_module = sites
+            .iter()
+            .filter(|site| {
+                !site.module.is_empty()
+                    && (flag.module == site.module
+                        || flag
+                            .module
+                            .strip_prefix(site.module)
+                            .is_some_and(|rest| rest.starts_with("::")))
+            })
+            .max_by_key(|site| site.module.len())
+            .copied();
+        let module_key = match by_module {
+            Some(site) if site.is_ip => Some(DOMAIN_IP_BUCKET),
+            Some(site) => Some(site.domain),
+            None => None,
+        };
+        if let (Some(explicit), Some(module_key)) = (explicit, module_key) {
+            if !module_key.eq_ignore_ascii_case(explicit) {
+                eprintln!(
+                    "[potato] warning: route {} {:?} declares domain = \"{}\" but its module belongs to domain \"{}\"; the explicit domain wins",
+                    flag.path, flag.method, explicit, module_key
+                );
+            }
+        }
+        let key = match explicit {
+            Some(domain) => domain.to_ascii_lowercase(),
+            None => match module_key {
+                Some(key) if key != DOMAIN_IP_BUCKET => key.to_ascii_lowercase(),
+                Some(_) => DOMAIN_IP_BUCKET.to_string(),
+                None => continue,
+            },
+        };
+        has_domain_routes = true;
+        groups.entry(key).or_default().push(flag);
+    }
+
+    let mut exact = HashMap::with_capacity(groups.len());
+    let mut wild = Vec::new();
+    let mut ip = None;
+    for (key, flags) in groups {
+        let table = build_domain_route_table(&flags);
+        if key == DOMAIN_IP_BUCKET {
+            ip = Some(table);
+        } else if let Some(suffix) = key.strip_prefix("*.") {
+            wild.push((suffix.to_string(), table));
+        } else {
+            exact.insert(key, table);
+        }
+    }
+    wild.shrink_to_fit();
+    DomainRoutingTables {
+        exact,
+        wild,
+        ip,
+        has_domain_routes,
+    }
+});
+
+/// 全局共享路由表视图（HANDLERS / HANDLERS_FLAT / DYNAMIC_HANDLERS 三表）
+fn global_route_table_view() -> RouteTableView<'static> {
+    RouteTableView {
+        exact: &HANDLERS,
+        flat: &HANDLERS_FLAT,
+        dynamic: &DYNAMIC_HANDLERS,
+    }
+}
+
+/// 全局后处理执行（管线内全部 Postprocess 项顺序执行；原 handle_request_inner
+/// 嵌套 fn，域名分层分发抽出后提升到模块级共用）。
+async fn execute_postprocess(
+    handlers: &[PipeContextItem],
+    req: &mut HttpRequest,
+    res: &mut HttpResponse,
+) {
+    for handler in handlers {
+        if let PipeContextItem::Postprocess(handler) = handler {
+            if let Err(e) = handler(req, res).await {
+                eprintln!("[Postprocess] Error: {}", e);
+            }
+        }
+    }
+}
+
+/// HEAD→GET 回退公共执行体：以 GET 语义调用 handler、还原方法并清空
+/// body（HEAD 只保留头），再走 postprocess 返回。精确表与动态路由两
+/// 处回退共用。用 fn 而非闭包：&mut 参数需高阶生命周期，
+/// 闭包 + async块 推断不出 HRTB。（原 handle_request_inner 嵌套 fn，
+/// 域名分层分发抽出后提升到模块级共用。）
+async fn run_get_fallback(
+    handler_ref: HttpHandler,
+    req: &mut HttpRequest,
+    has_postprocess: bool,
+    postprocess_handlers: &[PipeContextItem],
+) -> HttpResponse {
+    req.method = HttpMethod::GET;
+    let mut res = match handler_ref {
+        HttpHandler::Async(handler) => handler(req).await,
+        HttpHandler::Sync(handler) => handler(req),
+    };
+    req.method = HttpMethod::HEAD;
+    res.body = crate::HttpResponseBody::Data(vec![]);
+    if has_postprocess {
+        execute_postprocess(postprocess_handlers, req, &mut res).await;
+    }
+    res
+}
+
+/// 单张路由表的完整方法语义分发（精确命中 → 动态段匹配 → HEAD→GET 回退
+/// → OPTIONS Allow 聚合 → git 分发）。返回 None = 本表未命中（调用方落
+/// 下一层域表或继续管线）。`is_global` = 全局共享表：OPTIONS 对未知路径
+/// 照常应答 Allow（域层对一无所知的路径落下一层不截住）；git 分发只在
+/// 全局层执行（git 路由无域名隔离，进程级注册表）。
+async fn dispatch_route_table(
+    view: &RouteTableView<'_>,
+    req: &mut HttpRequest,
+    has_postprocess: bool,
+    postprocess_handlers: &[PipeContextItem],
+    is_global: bool,
+) -> Option<HttpResponse> {
+    // 先查精确匹配表（静态路由热路径），未命中再按段匹配动态路由
+    let mut handler_ref = view
+        .flat
+        .get(&(&req.url_path[..], req.method))
+        .map(|p| p.handler);
+    if handler_ref.is_none() {
+        req.url_path_params.clear();
+        handler_ref = match_dynamic_handlers_in(
+            view.dynamic,
+            &req.url_path[..],
+            req.method,
+            &mut req.url_path_params,
+        )
+        .map(|p| p.handler);
+    }
+    if let Some(handler_ref) = handler_ref {
+        let mut res = match handler_ref {
+            HttpHandler::Async(handler) => handler(req).await,
+            HttpHandler::Sync(handler) => handler(req),
+        };
+        if has_postprocess {
+            execute_postprocess(postprocess_handlers, req, &mut res).await;
+        }
+        return Some(res);
+    }
+    if req.method == HttpMethod::HEAD {
+        // 精确表 GET 回退（HEAD /x -> GET /x）
+        if let Some(get_handler_ref) = view
+            .flat
+            .get(&(&req.url_path[..], HttpMethod::GET))
+            .map(|p| p.handler)
+        {
+            return Some(
+                run_get_fallback(get_handler_ref, req, has_postprocess, postprocess_handlers)
+                    .await,
+            );
+        }
+        // 动态路由 GET 回退（HEAD /user/1 -> GET /user/{id}）
+        req.url_path_params.clear();
+        if let Some(get_handler_ref) = match_dynamic_handlers_in(
+            view.dynamic,
+            &req.url_path[..],
+            HttpMethod::GET,
+            &mut req.url_path_params,
+        )
+        .map(|p| p.handler)
+        {
+            return Some(
+                run_get_fallback(get_handler_ref, req, has_postprocess, postprocess_handlers)
+                    .await,
+            );
+        }
+        // 本表无 GET 回退：全局层继续管线（静态/自定义处理器可应答 HEAD），
+        // 域层落下一层
+        return None;
+    }
+    if req.method == HttpMethod::OPTIONS {
+        let mut options: HashSet<_> = [HttpMethod::OPTIONS].into_iter().collect();
+        let mut knows_path = false;
+        if req.target_form == HttpRequestTargetForm::Asterisk {
+            // OPTIONS * 的全域聚合只在全局层做（域层聚合无意义）
+            if !is_global {
+                return None;
+            }
+            options.extend(view.flat.keys().map(|(_, method)| *method));
+            if view.flat.keys().any(|(_, method)| *method == HttpMethod::GET) {
+                options.insert(HttpMethod::HEAD);
+            }
+            knows_path = true;
+        } else {
+            if let Some(handlers) = view.exact.get(&req.url_path[..]) {
+                options.extend(handlers.keys().copied());
+                knows_path = true;
+            }
+            // 动态路由按段匹配聚合 Allow 方法
+            for method in match_dynamic_methods_in(view.dynamic, &req.url_path[..]) {
+                options.insert(method);
+                knows_path = true;
+            }
+            if options.contains(&HttpMethod::GET) {
+                options.insert(HttpMethod::HEAD);
+            }
+        }
+        // 域层对该路径一无所知：落下一层（共享表聚合），不把未知路径的
+        // OPTIONS 截在域层
+        if !is_global && !knows_path {
+            return None;
+        }
+        let methods_str: Cow<'static, str> = options
+            .into_iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+            .into();
+        let mut res2 = HttpResponse::html("");
+        res2.add_header("Allow".into(), methods_str);
+        if has_postprocess {
+            execute_postprocess(postprocess_handlers, req, &mut res2).await;
+        }
+        return Some(res2);
+    }
+    // #[git_clone]/#[git_push] 宏路由（feature `git`）：通用精确/动态表
+    // 未命中后按 git smart HTTP 请求形态（模板前缀 + 末段 + service）分发；
+    // 未命中返回 None 继续管线。经 Handlers 管线项随 use_handlers() 统一
+    // 收编，无 git 专属接线。
+    #[cfg(feature = "git")]
+    if is_global {
+        req.url_path_params.clear();
+        if let Some(mut res) = crate::git::dispatch_git(req).await {
+            if has_postprocess {
+                execute_postprocess(postprocess_handlers, req, &mut res).await;
+            }
+            return Some(res);
+        }
+    }
+    None
+}
+
+/// Handlers 管线项分发入口：域名分层查找——域精确表 → 域通配表 → IP 站点
+/// 表 → 全局共享表，每层内完成完整方法语义（HEAD→GET 回退、OPTIONS Allow
+/// 等）未命中才落下一层；全部未命中返回 None 继续管线（管线尾 404）。
+/// 域表为空时短路直达全局表——无域名路由的项目零额外开销（性能红线），
+/// 字节级行为与特性加入前一致；vhost 内层与外层查同一套域表，组内外一致。
+async fn handlers_dispatch(
+    req: &mut HttpRequest,
+    has_postprocess: bool,
+    postprocess_handlers: &[PipeContextItem],
+) -> Option<HttpResponse> {
+    let tables = &*DOMAIN_ROUTES;
+    if !tables.has_domain_routes {
+        // 短路：无任何域名路由，直接走全局共享表（与无此特性的行为一致）
+        return dispatch_route_table(
+            &global_route_table_view(),
+            req,
+            has_postprocess,
+            postprocess_handlers,
+            true,
+        )
+        .await;
+    }
+    if let Some(host) = req.get_header_host() {
+        let host_key = crate::full::domain_host_key(host);
+        if !host_key.is_empty() {
+            // Host 大小写不敏感：匹配统一在小写键上做
+            let host_key = host_key.to_ascii_lowercase();
+            // 域精确表
+            if let Some(table) = tables.exact.get(&host_key) {
+                if let Some(res) = dispatch_route_table(
+                    &table.view(),
+                    req,
+                    has_postprocess,
+                    postprocess_handlers,
+                    false,
+                )
+                .await
+                {
+                    return Some(res);
+                }
+            }
+            // 域通配表（*.x 单层标签）
+            for (suffix, table) in tables.wild.iter() {
+                if domain_wildcard_matches(suffix, &host_key) {
+                    if let Some(res) = dispatch_route_table(
+                        &table.view(),
+                        req,
+                        has_postprocess,
+                        postprocess_handlers,
+                        false,
+                    )
+                    .await
+                    {
+                        return Some(res);
+                    }
+                    break;
+                }
+            }
+            // IP 站点：域名精确/通配未命中且键为合法 IP 字面量（去方括号后
+            // parse 成功，IPv4/IPv6 自动覆盖）即命中归类桶；未声明 ip 模块
+            // 直接落共享路由兜底
+            if let Some(ip_table) = tables.ip.as_ref().filter(|_| host_key.parse::<std::net::IpAddr>().is_ok()) {
+                if let Some(res) = dispatch_route_table(
+                    &ip_table.view(),
+                    req,
+                    has_postprocess,
+                    postprocess_handlers,
+                    false,
+                )
+                .await
+                {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    // 域未命中 / 无 Host 请求：全局共享表兜底（共享路由照常应答否则 404）
+    dispatch_route_table(
+        &global_route_table_view(),
+        req,
+        has_postprocess,
+        postprocess_handlers,
+        true,
+    )
+    .await
 }
 
 pub enum PipeContextItem {
@@ -1279,11 +1783,15 @@ impl PipeContext {
     /// 是否为默认管线形态（仅 Handlers，无 CORS/预处理/后处理/静态文件
     /// 路由等附加管线项）。静态响应模板快路径跳过全部管线项，仅此形态
     /// 允许命中——带附加管线项的实例命中模板会静默改变响应语义，连接
-    /// 建立时按本判定门控（每连接判定一次，请求路径零开销）。
+    /// 建立时按本判定门控（每连接判定一次，请求路径零开销）。挂载
+    /// vhost 的实例一律不得命中：模板按 url_path 全局命中，会绕过
+    /// vhost 分流直接应答。
     pub(crate) fn allows_static_templates(&self) -> bool {
-        self.items
-            .iter()
-            .all(|i| matches!(i, PipeContextItem::Handlers))
+        self.vhosts.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|i| matches!(i, PipeContextItem::Handlers))
     }
 
     #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
@@ -2047,8 +2555,9 @@ impl PipeContext {
 
     /// 注册虚拟主机路由：请求 `Host` 头（去端口后）匹配 `pattern` 时整条
     /// 改由 `configure` 构建的内层管线处理（可注册 use_custom/
-    /// use_location_route 等全部管线项；`use_handlers` 收编的宏路由是
-    /// 进程级全局表，宏路由不做 vhost 隔离）。
+    /// use_location_route 等全部管线项）。宏路由按请求 Host 走域名分层
+    /// 查找（域内路由 + 共享路由可见，其他域路由不可见），vhost 内层与
+    /// 外层查同一套域表，内外口径自然一致。
     ///
     /// pattern 形态：精确 host（`api.example.com`）或单层通配前缀
     /// （`*.example.com`，匹配 `a.example.com` 不匹配 `a.b.example.com`）。
@@ -2812,43 +3321,6 @@ impl PipeContext {
             };
         }
 
-        async fn execute_postprocess(
-            handlers: &[PipeContextItem],
-            req: &mut HttpRequest,
-            res: &mut HttpResponse,
-        ) {
-            for handler in handlers {
-                if let PipeContextItem::Postprocess(handler) = handler {
-                    if let Err(e) = handler(req, res).await {
-                        eprintln!("[Postprocess] Error: {}", e);
-                    }
-                }
-            }
-        }
-
-        // HEAD→GET 回退公共执行体：以 GET 语义调用 handler、还原方法并清空
-        // body（HEAD 只保留头），再走 postprocess 返回。精确表与动态路由两
-        // 处回退共用。用嵌套 fn 而非闭包：&mut 参数需高阶生命周期，
-        // 闭包 + async块 推断不出 HRTB。
-        async fn run_get_fallback(
-            handler_ref: HttpHandler,
-            req: &mut HttpRequest,
-            has_postprocess: bool,
-            postprocess_handlers: &[PipeContextItem],
-        ) -> HttpResponse {
-            req.method = HttpMethod::GET;
-            let mut res = match handler_ref {
-                HttpHandler::Async(handler) => handler(req).await,
-                HttpHandler::Sync(handler) => handler(req),
-            };
-            req.method = HttpMethod::HEAD;
-            res.body = crate::HttpResponseBody::Data(vec![]);
-            if has_postprocess {
-                execute_postprocess(postprocess_handlers, req, &mut res).await;
-            }
-            res
-        }
-
         for (_idx, item) in self2.items.iter().enumerate().skip(skip) {
             match item {
                 PipeContextItem::Postprocess(_) => {
@@ -2859,114 +3331,14 @@ impl PipeContext {
                 PipeContextItem::ConnectTunnel(_) => continue,
                 PipeContextItem::Cors(_) => continue,
                 PipeContextItem::Handlers => {
-                    // 先查精确匹配表（静态路由热路径），未命中再按段匹配动态路由
-                    let mut handler_ref = HANDLERS_FLAT
-                        .get(&(&req.url_path[..], req.method))
-                        .map(|p| p.handler);
-                    if handler_ref.is_none() {
-                        req.url_path_params.clear();
-                        handler_ref = match_dynamic_handlers(
-                            &req.url_path[..],
-                            req.method,
-                            &mut req.url_path_params,
-                        )
-                        .map(|p| p.handler);
-                    }
-                    if let Some(handler_ref) = handler_ref {
-                        let mut res = match handler_ref {
-                            HttpHandler::Async(handler) => handler(req).await,
-                            HttpHandler::Sync(handler) => handler(req),
-                        };
-                        maybe_execute_postprocess!(res);
+                    // 域名分层查找（域精确 → 域通配 → IP 站点 → 全局共享表），
+                    // 每层完整方法语义未命中返回 None 继续管线（管线尾 404）
+                    if let Some(res) =
+                        handlers_dispatch(req, has_postprocess, postprocess_handlers).await
+                    {
                         return res;
-                    } else {
-                        if req.method == HttpMethod::HEAD {
-                            if let Some(get_handler_ref) = HANDLERS_FLAT
-                                .get(&(&req.url_path[..], HttpMethod::GET))
-                                .map(|p| p.handler)
-                            {
-                                return run_get_fallback(
-                                    get_handler_ref,
-                                    req,
-                                    has_postprocess,
-                                    postprocess_handlers,
-                                )
-                                .await;
-                            }
-                            // 动态路由 GET 回退（HEAD /user/1 -> GET /user/{id}）
-                            req.url_path_params.clear();
-                            if let Some(get_handler_ref) = match_dynamic_handlers(
-                                &req.url_path[..],
-                                HttpMethod::GET,
-                                &mut req.url_path_params,
-                            )
-                            .map(|p| p.handler)
-                            {
-                                return run_get_fallback(
-                                    get_handler_ref,
-                                    req,
-                                    has_postprocess,
-                                    postprocess_handlers,
-                                )
-                                .await;
-                            }
-
-                            // If no GET fallback exists, continue the pipeline so
-                            // other route handlers (static/custom/proxy) can answer HEAD.
-                            continue;
-                        } else if req.method == HttpMethod::OPTIONS {
-                            let mut res2 = HttpResponse::html("");
-                            let methods_str: Cow<'static, str> = {
-                                let mut options: HashSet<_> =
-                                    [HttpMethod::OPTIONS].into_iter().collect();
-                                if req.target_form == HttpRequestTargetForm::Asterisk {
-                                    options.extend(HANDLERS_FLAT.keys().map(|(_, method)| *method));
-                                    if HANDLERS_FLAT
-                                        .keys()
-                                        .any(|(_, method)| *method == HttpMethod::GET)
-                                    {
-                                        options.insert(HttpMethod::HEAD);
-                                    }
-                                } else {
-                                    if let Some(handlers) = HANDLERS.get(&req.url_path[..]) {
-                                        options.extend(handlers.keys().copied());
-                                    }
-                                    // 动态路由按段匹配聚合 Allow 方法
-                                    for method in match_dynamic_methods(&req.url_path[..]) {
-                                        options.insert(method);
-                                    }
-                                    if options.contains(&HttpMethod::GET) {
-                                        options.insert(HttpMethod::HEAD);
-                                    }
-                                }
-                                options
-                                    .into_iter()
-                                    .map(|m| m.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                                    .into()
-                            };
-
-                            res2.add_header("Allow".into(), methods_str);
-                            maybe_execute_postprocess!(res2);
-                            return res2;
-                        } else {
-                            // #[git_clone]/#[git_push] 宏路由（feature `git`）：
-                            // 通用精确/动态表未命中后按 git smart HTTP 请求
-                            // 形态（模板前缀 + 末段 + service）分发；未命中
-                            // 返回 None 继续管线。经 Handlers 管线项随
-                            // use_handlers() 统一收编，无 git 专属接线。
-                            #[cfg(feature = "git")]
-                            {
-                                req.url_path_params.clear();
-                                if let Some(mut res) = crate::git::dispatch_git(req).await {
-                                    maybe_execute_postprocess!(res);
-                                    return res;
-                                }
-                            }
-                            continue;
-                        }
                     }
+                    continue;
                 }
                 PipeContextItem::LocationRoute((url_path, loc_path, allow_symlink_escape)) => {
                     let Some(req_suffix) = strip_path_prefix(&req.url_path, url_path) else {
@@ -3641,6 +4013,451 @@ impl PipeContext {
     }
 }
 
+// ===================== 统一入口：Proto 枚举 + 证书表（阶段 2） =====================
+//
+// server.cert()/cert_bytes()/cert_acme() 方法族前置证书（域名即 SNI 键），
+// serve([Proto::...]) 枚举直写协议清单并启动；TCP 连接首字节嗅探分流
+// 明文/TLS、ALPN 分派版本。证书表是内部实现（不引入公开 CertStore 类型），
+// resolve 读快照、更新整表替换，在途连接不受影响。
+
+/// 统一入口协议元素（显式编码安全属性，是否 https/明文一眼可读）：
+/// Http1=明文 HTTP/1.1 / Https1=TLS HTTP/1.1（需证书）/ Http2=明文 h2c
+/// （prior knowledge / preface 嗅探）/ Https2=TLS h2（需证书）/ Http3=
+/// QUIC h3（必加密，RFC 9000 强制 TLS 1.3；无证书 rcgen 自签名兜底）。
+/// 任意组合自由定义；变体随承载协议的 feature 门裁剪。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proto {
+    /// 明文 HTTP/1.1
+    Http1,
+    /// TLS HTTP/1.1（需先 cert()）
+    #[cfg(feature = "tls")]
+    Https1,
+    /// 明文 HTTP/2（h2c，prior knowledge / preface 嗅探）
+    #[cfg(feature = "http2")]
+    Http2,
+    /// TLS HTTP/2（需先 cert()；ALPN h2）
+    #[cfg(feature = "http2")]
+    Https2,
+    /// HTTP/3（QUIC，同端口 UDP 并跑）
+    #[cfg(feature = "http3")]
+    Http3,
+}
+
+/// cert() hosts 参数集：单域名（`"example.com"`）、域名数组
+///（`["a.example.com", "b.example.com"]`）或 `"*"`（默认证书）。每张
+/// 证书必须带域名即 SNI 键；hosts 元素仅接受域名或 `"*"`，IP 字面量
+/// 报错（无 SNI 永远匹配不到，防死键——IP 直连证书走 `cert("*", ...)`
+/// 指定的默认证书，证书文件含 IP SAN 用户自备）。
+pub trait CertHosts {
+    /// 归一为域名清单（小写；`"*"` 原样保留）
+    fn to_cert_hosts(self) -> Vec<String>;
+}
+
+impl CertHosts for &str {
+    fn to_cert_hosts(self) -> Vec<String> {
+        vec![self.to_ascii_lowercase()]
+    }
+}
+
+impl CertHosts for String {
+    fn to_cert_hosts(self) -> Vec<String> {
+        vec![self.to_ascii_lowercase()]
+    }
+}
+
+impl CertHosts for &[&str] {
+    fn to_cert_hosts(self) -> Vec<String> {
+        self.iter().map(|h| h.to_ascii_lowercase()).collect()
+    }
+}
+
+impl CertHosts for &[String] {
+    fn to_cert_hosts(self) -> Vec<String> {
+        self.iter().map(|h| h.to_ascii_lowercase()).collect()
+    }
+}
+
+impl<const N: usize> CertHosts for [&str; N] {
+    fn to_cert_hosts(self) -> Vec<String> {
+        self.iter().map(|h| h.to_ascii_lowercase()).collect()
+    }
+}
+
+impl<const N: usize> CertHosts for [&String; N] {
+    fn to_cert_hosts(self) -> Vec<String> {
+        self.iter().map(|h| h.to_ascii_lowercase()).collect()
+    }
+}
+
+impl CertHosts for Vec<&str> {
+    fn to_cert_hosts(self) -> Vec<String> {
+        self.into_iter().map(|h| h.to_ascii_lowercase()).collect()
+    }
+}
+
+impl CertHosts for Vec<String> {
+    fn to_cert_hosts(self) -> Vec<String> {
+        self.into_iter().map(|h| h.to_ascii_lowercase()).collect()
+    }
+}
+
+/// 证书条目来源（watch_certs 热重载只作用于文件形态条目）
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+enum CertSource {
+    /// 内存 PEM 注入（cert_bytes / ACME）
+    Memory,
+    /// PEM 文件（cert）：mtime 基线供 watch_certs 轮询比对
+    Files {
+        cert_path: String,
+        key_path: String,
+        cert_mtime: Option<std::time::SystemTime>,
+        key_mtime: Option<std::time::SystemTime>,
+    },
+}
+
+/// 单张证书条目：SNI 键集 + rustls 证书密钥对 + 来源
+#[cfg(feature = "tls")]
+struct CertEntry {
+    /// SNI 键集（小写归一；含 `"*"` 即默认证书槽）
+    hosts: Vec<String>,
+    key: Arc<rustls::sign::CertifiedKey>,
+    source: CertSource,
+}
+
+/// 证书表快照：精确表 + 通配表（`*.x` 单层，与 vhost 匹配同款语义）+
+/// 默认证书槽。resolve 按「SNI 精确（大小写不敏感）→ 通配 → 默认 →
+/// 第一张」选证；无 SNI（IP 直连，RFC 6066）走「默认 → 第一张」。
+#[cfg(feature = "tls")]
+struct CertTable {
+    /// 按注册顺序的条目（第一张兼缺省默认证书兜底）
+    entries: Vec<Arc<CertEntry>>,
+    /// 域精确表（小写域名 -> 条目下标，同键后注册覆盖）
+    exact: HashMap<String, usize>,
+    /// 通配表（剥掉 `*.` 后的小写后缀 -> 条目下标，同后缀后注册覆盖）
+    wilds: Vec<(String, usize)>,
+    /// 默认证书（`cert("*", ...)` 条目下标）
+    default: Option<usize>,
+}
+
+impl std::fmt::Debug for CertTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertTable")
+            .field("entries", &self.entries.iter().map(|e| &e.hosts).collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl CertTable {
+    /// SNI 选证：有 SNI → 精确匹配（大小写不敏感）→ 通配匹配（`*.x`
+    /// 单层）→ 默认证书 → 表内第一张兜底；无 SNI → 默认证书 → 第一张。
+    /// 空表返回 None（rustls 据此中止握手）。
+    fn resolve_cert(&self, sni: Option<&str>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        if let Some(name) = sni {
+            let name = name.to_ascii_lowercase();
+            if let Some(&idx) = self.exact.get(name.as_str()) {
+                return Some(Arc::clone(&self.entries[idx].key));
+            }
+            for (suffix, idx) in &self.wilds {
+                if domain_wildcard_matches(suffix, &name) {
+                    return Some(Arc::clone(&self.entries[*idx].key));
+                }
+            }
+        }
+        if let Some(idx) = self.default {
+            return Some(Arc::clone(&self.entries[idx].key));
+        }
+        self.entries.first().map(|e| Arc::clone(&e.key))
+    }
+
+    fn exact_covers(&self, key: &str) -> bool {
+        self.exact.contains_key(key)
+    }
+
+    /// 任一通配条目（`*.x` 单层语义）覆盖该域名
+    fn wild_covers(&self, key: &str) -> bool {
+        self.wilds
+            .iter()
+            .any(|(suffix, _)| domain_wildcard_matches(suffix, key))
+    }
+
+    /// 是否登记了覆盖 `*.<suffix>` 的通配证书（一致性检查用）
+    fn wild_suffix_registered(&self, suffix: &str) -> bool {
+        self.wilds.iter().any(|(s, _)| s == suffix)
+    }
+
+    fn has_default(&self) -> bool {
+        self.default.is_some()
+    }
+}
+
+impl rustls::server::ResolvesServerCert for CertTable {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.resolve_cert(client_hello.server_name())
+    }
+}
+
+/// 证书表句柄：`RwLock<Arc<CertTable>>` 整表快照形态。resolve 读快照
+/// （锁内 Arc 克隆，零拷贝），cert_bytes 换新 / ACME 续期 reload /
+/// watch_certs 文件变更整表替换——在途连接持有旧快照不受影响，新握手
+/// 取新快照。临界区极短且不跨 await，std 锁同时供同步 resolver 与
+/// async 方法使用。
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+pub(crate) struct CertTableHandle {
+    inner: Arc<std::sync::RwLock<Arc<CertTable>>>,
+}
+
+#[cfg(feature = "tls")]
+impl CertTableHandle {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(std::sync::RwLock::new(Arc::new(CertTable {
+                entries: Vec::new(),
+                exact: HashMap::new(),
+                wilds: Vec::new(),
+                default: None,
+            }))),
+        }
+    }
+
+    /// 当前快照（Arc 克隆，O(1)）
+    fn snapshot(&self) -> Arc<CertTable> {
+        Arc::clone(&*self.inner.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.snapshot().entries.is_empty()
+    }
+
+    fn replace(&self, table: CertTable) {
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(table);
+    }
+
+    /// 登记一张证书（cert()/cert_bytes()/ACME 共用）：hosts 校验
+    ///（IP 字面量/空域名报错，`"*"` 与通配域名 `*.x` 无冲突）、同域名集
+    /// 再次登记即换新（后注册覆盖同键）、`"*"` 至多一次（重复报错）。
+    fn insert(
+        &self,
+        hosts: Vec<String>,
+        key: Arc<rustls::sign::CertifiedKey>,
+        source: CertSource,
+    ) -> anyhow::Result<()> {
+        let hosts = normalize_cert_hosts(hosts)?;
+        let snapshot = self.snapshot();
+        // `*` 至多一次：默认证书重复登记报错（换新语义不适用于 "*"，
+        // 须在移除同键集旧条目之前判定）
+        if hosts.iter().any(|h| h == "*") && snapshot.default.is_some() {
+            anyhow::bail!(
+                "duplicate default certificate \"*\": only one cert(\"*\") entry is allowed"
+            );
+        }
+        let mut entries: Vec<Arc<CertEntry>> = snapshot.entries.clone();
+        // 同域名集再次登记即换新：先移除同键集旧条目，再追加新条目
+        // （精确/通配/默认槽映射重建时按条目顺序后注册覆盖）
+        entries.retain(|e| e.hosts != hosts);
+        entries.push(Arc::new(CertEntry {
+            hosts,
+            key,
+            source,
+        }));
+        self.replace(build_cert_table(entries));
+        Ok(())
+    }
+
+    /// watch_certs 轮询步：任一文件条目 mtime 变更即重建该条目并整表
+    /// 替换；解析失败保留旧证书（下轮再试）。返回替换条目数。
+    fn reload_changed_files(&self) -> anyhow::Result<usize> {
+        let entries: Vec<Arc<CertEntry>> = self.snapshot().entries.clone();
+        let mut new_entries = entries.clone();
+        let mut changed = 0usize;
+        for (idx, entry) in entries.iter().enumerate() {
+            let CertSource::Files {
+                cert_path,
+                key_path,
+                cert_mtime,
+                key_mtime,
+            } = &entry.source
+            else {
+                continue;
+            };
+            let cert_now = std::fs::metadata(cert_path).ok().and_then(|m| m.modified().ok());
+            let key_now = std::fs::metadata(key_path).ok().and_then(|m| m.modified().ok());
+            if cert_now == *cert_mtime && key_now == *key_mtime {
+                continue;
+            }
+            match build_certified_key_from_files(cert_path, key_path) {
+                Ok(key) => {
+                    new_entries[idx] = Arc::new(CertEntry {
+                        hosts: entry.hosts.clone(),
+                        key,
+                        source: CertSource::Files {
+                            cert_path: cert_path.clone(),
+                            key_path: key_path.clone(),
+                            cert_mtime: cert_now,
+                            key_mtime: key_now,
+                        },
+                    });
+                    changed += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[potato] certificate file reload failed ({}), keeping previous certificate: {e}",
+                        cert_path
+                    );
+                }
+            }
+        }
+        if changed > 0 {
+            self.replace(build_cert_table(new_entries));
+        }
+        Ok(changed)
+    }
+}
+
+/// hosts 归一与校验：小写、剥空白；仅接受域名或 `"*"`——IP 字面量报错
+///（无 SNI 永远匹配不到 IP 键，写了即死键，且写死 IP 违背「DHCP 换址/
+/// 换机自适应」原则），空域名报错，`"*"` 单次出现。
+#[cfg(feature = "tls")]
+fn normalize_cert_hosts(hosts: Vec<String>) -> anyhow::Result<Vec<String>> {
+    if hosts.is_empty() {
+        anyhow::bail!("cert hosts must not be empty: every certificate needs at least one SNI key (domain or \"*\")");
+    }
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            anyhow::bail!("cert host must not be empty");
+        }
+        if host == "*" {
+            if out.iter().any(|h: &String| h == "*") {
+                anyhow::bail!(
+                    "duplicate default certificate \"*\" in one hosts list: only one is allowed"
+                );
+            }
+            out.push(host);
+            continue;
+        }
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            anyhow::bail!(
+                "cert host must be a domain name, got IP literal \"{host}\": IP connections send no SNI (RFC 6066) so an IP key can never match; use cert(\"*\", ...) for the default certificate (with an IP SAN in the certificate)"
+            );
+        }
+        out.push(host);
+    }
+    Ok(out)
+}
+
+/// 由条目序列重建映射（精确/通配/默认槽；同键按条目顺序后注册覆盖，
+/// `"*"` 条目进默认槽、`*.x` 条目进通配表）
+#[cfg(feature = "tls")]
+fn build_cert_table(entries: Vec<Arc<CertEntry>>) -> CertTable {
+    let mut exact = HashMap::with_capacity(entries.len() * 2);
+    let mut wilds: Vec<(String, usize)> = Vec::new();
+    let mut default = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        for host in &entry.hosts {
+            if host == "*" {
+                default = Some(idx);
+            } else if let Some(suffix) = host.strip_prefix("*.") {
+                if let Some(slot) = wilds.iter_mut().find(|(s, _)| s == suffix) {
+                    slot.1 = idx;
+                } else {
+                    wilds.push((suffix.to_string(), idx));
+                }
+            } else {
+                exact.insert(host.clone(), idx);
+            }
+        }
+    }
+    wilds.shrink_to_fit();
+    CertTable {
+        entries,
+        exact,
+        wilds,
+        default,
+    }
+}
+
+/// PEM 字节构建 rustls 证书密钥对（cert_bytes / ACME 通道）
+#[cfg(feature = "tls")]
+fn build_certified_key_from_pems(
+    cert_pem: &str,
+    key_pem: &str,
+) -> anyhow::Result<Arc<rustls::sign::CertifiedKey>> {
+    init_rustls_crypto_provider();
+    let certs =
+        CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
+    let provider = crate::crypto::default_crypto_provider_arc();
+    let certified_key = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
+        .map_err(|e| anyhow::anyhow!("certificate/key parse failed: {e}"))?;
+    Ok(Arc::new(certified_key))
+}
+
+/// PEM 文件构建 rustls 证书密钥对（cert() 通道）
+#[cfg(feature = "tls")]
+fn build_certified_key_from_files(
+    cert_path: &str,
+    key_path: &str,
+) -> anyhow::Result<Arc<rustls::sign::CertifiedKey>> {
+    init_rustls_crypto_provider();
+    let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key_path)?;
+    let provider = crate::crypto::default_crypto_provider_arc();
+    let certified_key = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
+        .map_err(|e| anyhow::anyhow!("certificate/key parse failed: {e}"))?;
+    Ok(Arc::new(certified_key))
+}
+
+/// SNI 动态 resolver：握手期读证书表当前快照选证——证书表热更新
+///（换新/续期/文件重载）后新握手即时取新证书，在途连接不受影响。
+#[cfg(feature = "tls")]
+pub(crate) struct DynamicCertResolver {
+    pub(crate) table: CertTableHandle,
+}
+
+#[cfg(feature = "tls")]
+impl std::fmt::Debug for DynamicCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DynamicCertResolver")
+    }
+}
+
+#[cfg(feature = "tls")]
+impl rustls::server::ResolvesServerCert for DynamicCertResolver {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.table.snapshot().resolve_cert(client_hello.server_name())
+    }
+}
+
+/// 统一入口每连接分流的 TLS 配置：tls feature 关闭时无 TLS 路径
+///（Https* 变体不存在，清单恒为明文组合）。
+#[derive(Clone)]
+enum UnifiedSniff {
+    /// 无 TLS 路径：明文清单直派
+    PlainOnly,
+    /// TLS 路径就绪：首字节 0x16 命中后交 acceptor 握手（握手后按
+    /// ALPN 分派 h2/h1 回落，复用 handle_http2_connection）
+    #[cfg(feature = "tls")]
+    Tls(TlsAcceptor),
+}
+
+/// ACME 自动签发组数据（cert_acme 登记，serve 内自动执行）
+#[cfg(feature = "acme")]
+struct AcmeCertGroup {
+    domains: Vec<String>,
+    email: String,
+    acme_directory: Option<String>,
+    cert_dir: Option<String>,
+}
+
 pub struct HttpServer {
     addr: String,
     pipe_ctx: Arc<PipeContext>,
@@ -3648,6 +4465,16 @@ pub struct HttpServer {
     shutdown_grace: Duration,
     shutdown_signal: Option<oneshot::Receiver<()>>,
     reuse_port: bool,
+    /// 内部证书表（不引入公开 CertStore 类型）：cert()/cert_bytes()/
+    /// cert_acme() 方法族写入，serve([Proto::...]) 统一入口消费
+    #[cfg(feature = "tls")]
+    certs: CertTableHandle,
+    /// 证书文件热重载开关（watch_certs，默认关）
+    #[cfg(feature = "tls")]
+    watch_certs_enabled: bool,
+    /// ACME 自动签发组（cert_acme 登记，serve 内自动执行）
+    #[cfg(feature = "acme")]
+    acme_groups: Vec<AcmeCertGroup>,
     #[cfg(feature = "acme")]
     acme_manager: Option<crate::acme::AcmeManager>,
     #[cfg(feature = "acme")]
@@ -3852,6 +4679,12 @@ impl HttpServer {
             shutdown_grace: Duration::from_secs(30),
             shutdown_signal: None,
             reuse_port: false,
+            #[cfg(feature = "tls")]
+            certs: CertTableHandle::new(),
+            #[cfg(feature = "tls")]
+            watch_certs_enabled: false,
+            #[cfg(feature = "acme")]
+            acme_groups: Vec::new(),
             #[cfg(feature = "acme")]
             acme_manager: None,
             #[cfg(feature = "acme")]
@@ -3974,6 +4807,541 @@ impl HttpServer {
         if self.pipe_ctx.has_webtransport_routes() {
             eprintln!(
                 "[potato] warning: WebTransport/MoQ routes are mounted but `{entry}` cannot carry them (h3-only); use serve_http3[_without_encrypt] instead"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 统一入口证书面（阶段 2）：cert()/cert_bytes()/cert_acme()/watch_certs
+    // 每张证书必须带域名即 SNI 键；多次调用并入同一张表；同域名集再次
+    // 登记即换新；`"*"` 特指默认证书。
+    // ------------------------------------------------------------------
+
+    /// 登记一张 PEM 文件证书（feature `tls`）：hosts 为域名、域名数组或
+    /// `"*"`——域名即 SNI 匹配键（精确 + `*.x` 通配 + 大小写不敏感），
+    /// `"*"` 特指默认证书（SNI 未命中与无 SNI/IP 直连回落；缺省第一张
+    /// 兼默认；`*` 至多一次，重复报错；与通配域名 `*.x` 无冲突）。
+    /// hosts 元素为 IP 字面量时报错（防死键：IP 直连不发 SNI）。多张
+    /// 证书多次调用共存；同一域名再次登记即换新。
+    ///
+    /// ```rust,no_run
+    /// let mut server = potato::HttpServer::new("0.0.0.0:443");
+    /// server.cert("example1.com", "certs/site.pem", "certs/site.key")?;
+    /// server.cert(["a.example.com", "b.example.com"], "certs/san.pem", "certs/san.key")?; // SAN
+    /// server.cert("*.tenant.example.com", "certs/tenant.pem", "certs/tenant.key")?;       // 通配
+    /// server.cert("*", "certs/intranet.pem", "certs/intranet.key")?; // 默认证书（含 IP SAN）
+    /// # anyhow::Ok(())
+    /// ```
+    #[cfg(feature = "tls")]
+    pub fn cert(
+        &mut self,
+        hosts: impl CertHosts,
+        cert_path: impl AsRef<std::path::Path>,
+        key_path: impl AsRef<std::path::Path>,
+    ) -> anyhow::Result<()> {
+        if self.serving {
+            anyhow::bail!("server configuration cannot be changed while serving");
+        }
+        // hosts 先校验（IP 字面量/空域名即刻报错，不做文件 IO）
+        let hosts = normalize_cert_hosts(hosts.to_cert_hosts())?;
+        let cert_path = cert_path.as_ref().to_string_lossy().into_owned();
+        let key_path = key_path.as_ref().to_string_lossy().into_owned();
+        let key = build_certified_key_from_files(&cert_path, &key_path)?;
+        let cert_mtime = std::fs::metadata(&cert_path).ok().and_then(|m| m.modified().ok());
+        let key_mtime = std::fs::metadata(&key_path).ok().and_then(|m| m.modified().ok());
+        self.certs.insert(
+            hosts,
+            key,
+            CertSource::Files {
+                cert_path,
+                key_path,
+                cert_mtime,
+                key_mtime,
+            },
+        )
+    }
+
+    /// 内存注入一张 PEM 证书（feature `tls`）：即刻可用，同域名集再次
+    /// 调用即换新，无文件系统依赖（watch 热重载只作用于 cert() 文件条目）。
+    #[cfg(feature = "tls")]
+    pub fn cert_bytes(
+        &mut self,
+        hosts: impl CertHosts,
+        cert_pem: impl Into<String>,
+        key_pem: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        if self.serving {
+            anyhow::bail!("server configuration cannot be changed while serving");
+        }
+        let hosts = hosts.to_cert_hosts();
+        let key = build_certified_key_from_pems(&cert_pem.into(), &key_pem.into())?;
+        self.certs.insert(hosts, key, CertSource::Memory)
+    }
+
+    /// 登记 ACME 自动签发组（feature `acme`）：serve 时自动创建账户、
+    /// 绑 80 口 HTTP-01 挑战 listener、首签（或加载既有证书）并把证书
+    /// 换入证书表、spawn 续期循环——续期完成即整表替换，用户零感知。
+    /// 多域名 = 单张多 SAN 证书。通配域名报错（Let's Encrypt 通配符
+    /// 强制 DNS-01，HTTP-01 签不了，走 cert()/cert_bytes() 手动通道）。
+    #[cfg(feature = "acme")]
+    pub fn cert_acme(
+        &mut self,
+        domains: impl IntoIterator<Item = impl Into<String>>,
+        email: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        if self.serving {
+            anyhow::bail!("server configuration cannot be changed while serving");
+        }
+        let domains: Vec<String> = domains.into_iter().map(Into::into).collect();
+        if domains.is_empty() {
+            anyhow::bail!("cert_acme domains must not be empty");
+        }
+        for domain in &domains {
+            if domain.trim().to_ascii_lowercase().starts_with("*.") {
+                anyhow::bail!(
+                    "ACME group wildcard domain \"{domain}\" cannot be issued via HTTP-01 (wildcard certificates enforce DNS-01); use cert()/cert_bytes() manual channels"
+                );
+            }
+        }
+        self.acme_groups.push(AcmeCertGroup {
+            domains,
+            email: email.into(),
+            acme_directory: None,
+            cert_dir: None,
+        });
+        Ok(())
+    }
+
+    /// 证书文件热重载开关（feature `tls`，默认关）：开启后 serve 期间
+    /// 后台任务按 mtime 轮询（1s 周期）各 cert() 文件条目，变更即重建
+    /// 并整表替换（新握手取新证书，在途连接不受影响）。mtime 轮询实现
+    /// 零新依赖；解析失败保留旧证书下轮再试。
+    #[cfg(feature = "tls")]
+    pub fn watch_certs(&mut self, enable: bool) -> anyhow::Result<()> {
+        if self.serving {
+            anyhow::bail!("server configuration cannot be changed while serving");
+        }
+        self.watch_certs_enabled = enable;
+        Ok(())
+    }
+
+    /// 含 Https1/Https2 清单时证书是否就绪：证书表非空，或存在将在
+    /// serve 内自动签发的 ACME 组
+    #[cfg(all(feature = "tls", not(feature = "acme")))]
+    fn tls_certs_available(&self) -> bool {
+        !self.certs.is_empty()
+    }
+
+    #[cfg(all(feature = "tls", feature = "acme"))]
+    fn tls_certs_available(&self) -> bool {
+        !self.certs.is_empty() || !self.acme_groups.is_empty()
+    }
+
+    /// ALPN 清单按 Https* 子集推导：Https1+Https2 → ["h2","http/1.1"]、
+    /// 仅 Https2 → ["h2"]、仅 Https1 → None（对齐 serve_https ALPN=None）
+    #[cfg(feature = "tls")]
+    fn derive_tls_alpn(protocols: &[Proto]) -> Option<Vec<Vec<u8>>> {
+        let h1 = protocols.contains(&Proto::Https1);
+        #[cfg(feature = "http2")]
+        let h2 = protocols.contains(&Proto::Https2);
+        #[cfg(not(feature = "http2"))]
+        let h2 = false;
+        match (h1, h2) {
+            (false, true) => Some(vec![b"h2".to_vec()]),
+            (true, true) => Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            _ => None,
+        }
+    }
+
+    /// 证书表 resolver 版 TLS acceptor（with_cert_resolver 替代
+    /// with_single_cert；SNI 按域选证，ALPN 由协议清单推导）
+    #[cfg(feature = "tls")]
+    fn tls_acceptor_from_resolver(
+        resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+        alpn: Option<Vec<Vec<u8>>>,
+    ) -> anyhow::Result<TlsAcceptor> {
+        init_rustls_crypto_provider();
+        let provider = crate::crypto::default_crypto_provider_arc();
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        if let Some(alpn) = alpn {
+            config.alpn_protocols = alpn;
+        }
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    /// 路由域名集 vs 证书表一致性检查（serve 启动期，warn 不阻断）：
+    /// 路由域名无证书且无通配覆盖 → eprintln warn；IP 站点 warn 文案
+    /// 注明「IP 无 SNI，走默认证书」；反向（证书有路由无）不告警。
+    #[cfg(feature = "tls")]
+    fn warn_route_domain_cert_gaps(&self) {
+        let mut domains: Vec<&'static str> = inventory::iter::<RequestHandlerFlag>()
+            .map(|flag| flag.domain)
+            .filter(|d| !d.is_empty())
+            .collect();
+        let mut has_ip_site = false;
+        for site in inventory::iter::<crate::full::DomainSiteFlag>() {
+            if site.is_ip {
+                has_ip_site = true;
+            } else if !site.domain.is_empty() {
+                domains.push(site.domain);
+            }
+        }
+        let table = self.certs.snapshot();
+        for warn in cert_gap_warnings(&domains, has_ip_site, &table) {
+            eprintln!("{warn}");
+        }
+    }
+
+    /// ACME 组自动执行（serve 内）：创建/加载 ACME 账户 → 绑 80 口
+    /// HTTP-01 挑战 listener（一次绑定应答全部组，token 自区分；独立
+    /// task 应答不进主 accept loop select）→ 首签或加载既有证书换入
+    /// 证书表 → spawn 续期循环（续期完成整表替换）。
+    #[cfg(feature = "acme")]
+    async fn provision_acme_groups(
+        certs: CertTableHandle,
+        groups: Vec<AcmeCertGroup>,
+        reuse_port: bool,
+    ) -> anyhow::Result<()> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let mut managers = Vec::with_capacity(groups.len());
+        for group in &groups {
+            managers.push(
+                crate::acme::AcmeManager::new(crate::acme::AcmeOptions {
+                    domains: group.domains.clone(),
+                    email: group.email.clone(),
+                    acme_directory: group.acme_directory.clone(),
+                    cert_dir: group.cert_dir.clone(),
+                })
+                .await?,
+            );
+        }
+        let challenge_listener =
+            bind_reuse_listener(SocketAddr::from(([0, 0, 0, 0], 80)), reuse_port).await?;
+        tokio::spawn(Self::run_acme_challenge_listener(
+            challenge_listener,
+            managers.clone(),
+        ));
+        for (group, manager) in groups.into_iter().zip(managers) {
+            // 加载既有证书（续期/重启场景）或首签（挑战 listener 已就绪，
+            // HTTP-01 验证请求可即时应答）
+            let (cert_pem, key_pem) = match manager.load_cert_pems().await? {
+                Some(pems) => pems,
+                None => manager.obtain_certificate().await?,
+            };
+            certs.insert(
+                group.domains.clone(),
+                build_certified_key_from_pems(&cert_pem, &key_pem)?,
+                CertSource::Memory,
+            )?;
+            let renewal_certs = certs.clone();
+            let renewal_domains = group.domains.clone();
+            tokio::spawn(manager.start_renewal_loop_with(move |cert_pem, key_pem| {
+                // 续期完成 → 证书表整表替换（新握手取新证书）
+                let outcome = build_certified_key_from_pems(&cert_pem, &key_pem)
+                    .and_then(|key| {
+                        renewal_certs.insert(
+                            renewal_domains.clone(),
+                            key,
+                            CertSource::Memory,
+                        )
+                    });
+                match outcome {
+                    Ok(()) => println!("[ACME] renewed certificate swapped into cert table"),
+                    Err(e) => eprintln!("[ACME] renewal cert table update failed: {e}"),
+                }
+            }));
+        }
+        Ok(())
+    }
+
+    /// ACME HTTP-01 挑战独立应答任务：80 口 listener 循环 accept，按
+    /// token 依次查全部 ACME 组（token 自区分），未命中回 404
+    #[cfg(feature = "acme")]
+    async fn run_acme_challenge_listener(
+        listener: TcpListener,
+        managers: Vec<crate::acme::AcmeManager>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let accepted = listener.accept().await;
+            let (mut stream, _) = match accepted {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[potato] ACME challenge listener accept error: {e}");
+                    break;
+                }
+            };
+            _ = stream.set_nodelay(true);
+            let managers = managers.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                // 空闲/慢速连接同样受请求超时约束
+                let read = tokio::time::timeout(
+                    crate::global_config::ServerConfig::get_request_timeout().await,
+                    stream.read(&mut buf),
+                )
+                .await;
+                let n = match read {
+                    Ok(Ok(n)) => n,
+                    _ => return,
+                };
+                if n == 0 {
+                    return;
+                }
+                let request = String::from_utf8_lossy(&buf);
+                let token = request
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|target| target.strip_prefix("/.well-known/acme-challenge/"))
+                    .unwrap_or_default()
+                    .split(['?', ' '])
+                    .next()
+                    .unwrap_or_default();
+                for manager in &managers {
+                    if let Some(response) = Self::acme_challenge_response(manager, token).await {
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    }
+
+    /// 统一 serve 入口（十四版拍板形态）：`serve([Proto::...])` 枚举直写
+    /// 协议清单并启动——Http1=明文 h1 / Https1=TLS h1 / Http2=明文 h2c /
+    /// Https2=TLS h2 / Http3=QUIC；TLS 与否由枚举变体本身表达。TCP 同
+    /// 端口混跑按连接首字节嗅探分流（0x16 → TLS 握手后按 ALPN 分派
+    /// Https1/Https2；明文首行匹配 h2c preface → h2c，其余 → h1，已读
+    /// 字节缓冲复用不丢）；Http3 独立 UDP 并跑（同端口）。启动期校验：
+    /// 空清单报错；清单含 Https1/Https2 而证书未设报错提示先 cert()；
+    /// 全明文清单 + 证书已设 warn 证书闲置；路由域名集与证书表一致性
+    /// 检查 warn 不阻断。
+    pub async fn serve(&mut self, protocols: impl IntoIterator<Item = Proto>) -> anyhow::Result<()> {
+        let protocols: Vec<Proto> = protocols.into_iter().collect();
+        if protocols.is_empty() {
+            anyhow::bail!(
+                "serve protocol list is empty: pass at least one Proto (e.g. serve([Proto::Http1]))"
+            );
+        }
+        #[cfg(feature = "tunnel")]
+        if self.is_tunnel_addr() {
+            anyhow::bail!(
+                "serve([Proto::...]) requires a local listen address; tunnel addresses (ws:// / wss://) must use serve_http / serve_tunnel"
+            );
+        }
+        #[cfg(feature = "webtransport")]
+        if !protocols.contains(&Proto::Http3) {
+            self.warn_webtransport_entry("serve");
+        }
+
+        #[cfg(feature = "tls")]
+        let wants_tls = protocols.contains(&Proto::Https1)
+            || {
+                #[cfg(feature = "http2")]
+                {
+                    protocols.contains(&Proto::Https2)
+                }
+                #[cfg(not(feature = "http2"))]
+                {
+                    false
+                }
+            };
+        #[cfg(feature = "tls")]
+        if wants_tls && !self.tls_certs_available() {
+            anyhow::bail!(
+                "serve protocol list contains Https1/Https2 but no certificate is set: call server.cert(...) / cert_bytes(...) / cert_acme(...) before serve"
+            );
+        }
+        // 全明文清单 + 证书已设：证书闲置不报错，warn 一条提示
+        #[cfg(feature = "tls")]
+        if !wants_tls && !self.certs.is_empty() {
+            eprintln!(
+                "[potato] warning: certificates are configured but the serve protocol list has no Https1/Https2 entry; certificates stay unused"
+            );
+        }
+
+        let addr: SocketAddr = self.addr.parse()?;
+        #[cfg(feature = "acme")]
+        let reuse_port = self.reuse_port;
+        #[cfg(not(feature = "acme"))]
+        let _ = self.reuse_port;
+        let grace = self.shutdown_grace;
+        let shutdown_signal = self.shutdown_signal.take();
+        let pipe_ctx = Arc::clone(&self.pipe_ctx);
+
+        // ACME 组自动执行（先于监听：挑战 listener 就绪后才首签）
+        #[cfg(feature = "acme")]
+        Self::provision_acme_groups(
+            self.certs.clone(),
+            std::mem::take(&mut self.acme_groups),
+            reuse_port,
+        )
+        .await?;
+
+        // 路由域名集 vs 证书表一致性检查（ACME 组证书已入表后执行）
+        #[cfg(feature = "tls")]
+        self.warn_route_domain_cert_gaps();
+
+        // h3 并跑（同端口 UDP，独立 task；停机协同见 finish_serve 之后）
+        #[cfg(feature = "http3")]
+        let h3_runner = if protocols.contains(&Proto::Http3) {
+            Some(http3::spawn_h3_unified(
+                &addr,
+                self.certs.clone(),
+                Arc::clone(&pipe_ctx),
+            )?)
+        } else {
+            None
+        };
+
+        // TCP 侧：清单无任何 TCP 协议（仅 Http3）时不绑 TCP 监听，
+        // 空闲 future 交 finish_serve 的停机 select
+        let plain_h1 = protocols.contains(&Proto::Http1);
+        #[cfg(feature = "http2")]
+        let plain_h2c = protocols.contains(&Proto::Http2);
+        #[cfg(not(feature = "http2"))]
+        let plain_h2c = false;
+        let has_tcp = plain_h1
+            || plain_h2c
+            || {
+                #[cfg(feature = "tls")]
+                {
+                    protocols.contains(&Proto::Https1)
+                        || {
+                            #[cfg(feature = "http2")]
+                            {
+                                protocols.contains(&Proto::Https2)
+                            }
+                            #[cfg(not(feature = "http2"))]
+                            {
+                                false
+                            }
+                        }
+                }
+                #[cfg(not(feature = "tls"))]
+                {
+                    false
+                }
+            };
+        #[cfg(feature = "tls")]
+        let sniff = if wants_tls {
+            UnifiedSniff::Tls(Self::tls_acceptor_from_resolver(
+                Arc::new(DynamicCertResolver {
+                    table: self.certs.clone(),
+                }),
+                Self::derive_tls_alpn(&protocols),
+            )?)
+        } else {
+            UnifiedSniff::PlainOnly
+        };
+        #[cfg(not(feature = "tls"))]
+        let sniff = UnifiedSniff::PlainOnly;
+
+        // 证书文件热重载 watcher（默认关；启动后无失败路径，先置 serving
+        // 再进主循环，异常出口在 serving=true 之前全部走完）
+        #[cfg(feature = "tls")]
+        if self.watch_certs_enabled {
+            spawn_cert_file_watcher(self.certs.clone());
+        }
+
+        self.serving = true;
+
+        let tcp: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> = if has_tcp {
+            Box::pin(self.serve_unified_tcp(
+                addr,
+                sniff,
+                plain_h1,
+                plain_h2c,
+                Arc::clone(&pipe_ctx),
+            ))
+        } else {
+            Box::pin(std::future::pending())
+        };
+        let result = Self::finish_serve(tcp, shutdown_signal, grace, &pipe_ctx).await;
+
+        #[cfg(feature = "http3")]
+        if let Some((endpoint, task)) = h3_runner {
+            // 停机协同：TCP 侧已收拢（含连接 drain）→ close QUIC endpoint
+            //（accept 返回 None → 循环退出 → wait_idle 语义不变）并在
+            // 宽限期内收拢 h3 task
+            endpoint.close(quinn::VarInt::from_u32(0), b"potato shutdown");
+            let _ = tokio::time::timeout(grace, task).await;
+        }
+
+        self.serving = false;
+        result
+    }
+
+    /// 统一入口 TCP 侧服务：静态模板/gRPC 预热 → 三种 TCP 拓扑（linux
+    /// reuseport per-core / windows dispatched / 共享监听）的连接闭包
+    /// 统一指向分流器 dispatch_unified_connection。
+    async fn serve_unified_tcp(
+        &mut self,
+        addr: SocketAddr,
+        sniff: UnifiedSniff,
+        plain_h1: bool,
+        plain_h2c: bool,
+        pipe_ctx: Arc<PipeContext>,
+    ) -> anyhow::Result<()> {
+        #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
+        self.pipe_ctx.init_jemalloc_if_configured()?;
+
+        // 静态模板表预热：强制初始化并收集宏自动登记条目（幂等）
+        static_templates_prepare();
+        // gRPC 注册表预热：收集 inventory 条目并做 gRPC/HTTP 路径冲突检测
+        #[cfg(feature = "grpc")]
+        crate::grpc::startup_prepare();
+
+        // 每核 current-thread 拓扑（plain h1 release 默认启用，与
+        // serve_http_impl 同款门控与形态选择）
+        if Self::per_core_enabled_with_default(!cfg!(debug_assertions)) {
+            let sniff2 = sniff.clone();
+            let handle_conn: PerCoreConnHandler = Arc::new(move |pipe_ctx, client_addr, stream| {
+                let sniff = sniff2.clone();
+                Self::spawn_connection(
+                    &pipe_ctx,
+                    dispatch_unified_connection(
+                        pipe_ctx.clone(),
+                        client_addr,
+                        stream,
+                        sniff,
+                        plain_h1,
+                        plain_h2c,
+                    ),
+                );
+            });
+            if Self::per_core_balanced_dispatch() || !Self::reuseport_supported() {
+                // 分发形态不依赖 SO_REUSEPORT，各平台统一可用
+                return Self::serve_per_core_dispatched(addr, pipe_ctx, handle_conn).await;
+            }
+            return Self::serve_per_core(addr, pipe_ctx, handle_conn).await;
+        }
+
+        Self::start_session_cache_cleanup();
+
+        let listener = bind_reuse_listener(addr, self.reuse_port).await?;
+        loop {
+            let (stream, client_addr) = listener.accept().await?;
+            _ = stream.set_nodelay(true);
+            let sniff = sniff.clone();
+            Self::spawn_connection(
+                &pipe_ctx,
+                dispatch_unified_connection(
+                    Arc::clone(&pipe_ctx),
+                    client_addr,
+                    stream,
+                    sniff,
+                    plain_h1,
+                    plain_h2c,
+                ),
             );
         }
     }
@@ -5239,6 +6607,222 @@ impl HttpServer {
     }
 }
 
+// ===================== 统一入口连接分流器（三种 TCP 拓扑共用） =====================
+
+/// h2c preface 首行（明文嗅探标记；完整 preface 为
+/// "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"，首行即唯一可靠区分点——h1 请求行
+/// 恒以方法名开头，不可能等于该行）
+#[cfg(feature = "http2")]
+const H2C_PREFACE_LINE: &[u8] = b"PRI * HTTP/2.0";
+
+/// TLS handshake record 首字节（ClientHello 首字节恒 0x16；明文 HTTP
+/// 方法首字符均为 ASCII ≥ 0x21，理论零误判）
+const TLS_HANDSHAKE_FIRST_BYTE: u8 = 0x16;
+
+/// 统一 serve 入口每连接分流：清单含 Https* 备 TLS 路径——连接建立后
+/// peek 首 1 字节，0x16 → TLS 握手（ALPN 分派 h2/h1 回落，复用
+/// handle_http2_connection；peek 不消费，整条流直接交握手）；否则明文
+/// 路径——首行匹配 h2c preface → h2c，其余 → h1（已读字节经 WithPreRead
+/// 包装回放不丢）。单协议清单走直派快路径，字节级行为与既有单协议
+/// 入口一致。
+async fn dispatch_unified_connection(
+    pipe_ctx: Arc<PipeContext>,
+    client_addr: SocketAddr,
+    stream: tokio::net::TcpStream,
+    sniff: UnifiedSniff,
+    plain_h1: bool,
+    plain_h2c: bool,
+) {
+    #[cfg(not(feature = "http2"))]
+    let _ = plain_h2c; // 无 http2 feature：清单恒为 h1/Https1 单协议组合
+    // 明文嗅探与 h2c 分派需要可变流（peek 是 &self，TLS 路径不需要）
+    #[cfg(feature = "http2")]
+    let mut stream = stream;
+    // TLS 路径：peek 首 1 字节判定（peek 不消费，明文回落从流头继续）
+    match sniff {
+        #[cfg(feature = "tls")]
+        UnifiedSniff::Tls(acceptor) => {
+            let mut probe = [0u8; 1];
+            let peek = tokio::time::timeout(
+                crate::global_config::ServerConfig::get_request_timeout().await,
+                stream.peek(&mut probe),
+            )
+            .await;
+            if matches!(peek, Ok(Ok(1)) if probe[0] == TLS_HANDSHAKE_FIRST_BYTE) {
+                #[cfg(feature = "http2")]
+                {
+                    // TLS 握手（限时）→ ALPN 分派 h2 / h1 回落（公共入口）
+                    http2::handle_http2_connection(acceptor, pipe_ctx, client_addr, stream).await;
+                    return;
+                }
+                #[cfg(not(feature = "http2"))]
+                {
+                    // tls-only 环境（无 http2 feature）清单恒为 Https1：
+                    // 握手后直入 h1（serve_https 同款）
+                    let handshake = tokio::time::timeout(
+                        crate::global_config::ServerConfig::get_tls_handshake_timeout().await,
+                        acceptor.accept(stream),
+                    )
+                    .await;
+                    if let Ok(Ok(tls_stream)) = handshake {
+                        HttpServer::spawn_http1_connection(
+                            pipe_ctx,
+                            client_addr,
+                            HttpStream::from_server_tls(tls_stream),
+                        );
+                    }
+                    return;
+                }
+            }
+            // 非 TLS 字节 / 连接立即断开：明文回落继续
+        }
+        UnifiedSniff::PlainOnly => {}
+    }
+
+    #[cfg(feature = "http2")]
+    {
+        // 明文组合分派：
+        // (h1, h2c) = (false, false)：TLS-only 清单打到明文连接，直接关连接
+        // (true, false)：仅明文 h1，直派（与 serve_http 字节级行为一致）
+        // (false, true)：仅明文 h2c，直派（prior knowledge，与
+        //                serve_http2_without_encrypt 一致）
+        // (true, true)：混跑嗅探——首行匹配 h2c preface → h2c，其余 → h1
+        match (plain_h1, plain_h2c) {
+            (false, false) => return,
+            (true, false) => {
+                HttpServer::spawn_http1_connection(
+                    pipe_ctx,
+                    client_addr,
+                    HttpStream::from_tcp(stream),
+                );
+                return;
+            }
+            (false, true) => {
+                http2::handle_h2c_connection(pipe_ctx, client_addr, stream).await;
+                return;
+            }
+            (true, true) => {}
+        }
+        // 混跑嗅探：缓冲读首行（已读字节回放复用不丢）。首行以首个 b'\n'
+        // 切界（h2c 客户端 preface 之后紧跟 SETTINGS 帧，窗口内远不止一行）
+        let Some(pre_read) = read_sniff_first_line(&mut stream).await else {
+            return;
+        };
+        let line: &[u8] = match pre_read.iter().position(|b| *b == b'\n') {
+            Some(end) => {
+                let mut l = &pre_read[..end];
+                if l.last() == Some(&b'\r') {
+                    l = &l[..l.len() - 1];
+                }
+                l
+            }
+            None => &[],
+        };
+        if line == H2C_PREFACE_LINE {
+            http2::handle_h2c_connection(
+                pipe_ctx,
+                client_addr,
+                HttpStream::with_pre_read(HttpStream::from_tcp(stream), pre_read),
+            )
+            .await;
+        } else {
+            HttpServer::spawn_http1_connection(
+                pipe_ctx,
+                client_addr,
+                HttpStream::with_pre_read(HttpStream::from_tcp(stream), pre_read),
+            );
+        }
+    }
+
+    #[cfg(not(feature = "http2"))]
+    {
+        // 无 http2 feature：清单恒为 Http1 单协议（Https* 变体不存在）
+        if plain_h1 {
+            HttpServer::spawn_http1_connection(pipe_ctx, client_addr, HttpStream::from_tcp(stream));
+        }
+    }
+}
+
+/// 明文嗅探首行读取：读到 b'\n' 或 32 字节上限（h2c preface 首行
+/// 18 字节内必见 \n；长请求行的 h1 连接以已读 32 字节回放后由 h1
+/// 解析器续读）。受请求超时约束；连接断开/超时返回 None。
+#[cfg(feature = "http2")]
+async fn read_sniff_first_line(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(32);
+    let mut chunk = [0u8; 32];
+    loop {
+        let read = tokio::time::timeout(
+            crate::global_config::ServerConfig::get_request_timeout().await,
+            stream.read(&mut chunk),
+        )
+        .await;
+        let n = match read {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return None,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.contains(&b'\n') || buf.len() >= 32 {
+            return Some(buf);
+        }
+    }
+}
+
+/// 证书文件热重载 watcher（watch_certs(true) 时 serve 期启动）：mtime
+/// 轮询（1s 周期，tokio time 零新依赖），变更即重建条目整表替换——
+/// 新握手取新证书，在途连接不受影响
+#[cfg(feature = "tls")]
+fn spawn_cert_file_watcher(certs: CertTableHandle) {
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(1));
+        loop {
+            ticker.tick().await;
+            match certs.reload_changed_files() {
+                Ok(0) => {}
+                Ok(n) => eprintln!("[potato] {n} certificate file(s) changed, cert table reloaded"),
+                Err(e) => eprintln!("[potato] certificate file watch failed: {e}"),
+            }
+        }
+    });
+}
+
+/// 路由域名集 vs 证书表一致性检查纯函数（单元可测）：route_domains =
+/// 路由显式 domain 参数 + 域名站点声明（含通配形态），has_ip_site =
+/// 存在 #[domain(ip)] 声明。路由域名无证书且无通配覆盖 → warn（IP 站点
+/// 文案注明「IP 无 SNI，走默认证书」）；反向（证书有路由无）不告警。
+#[cfg(feature = "tls")]
+fn cert_gap_warnings(route_domains: &[&str], has_ip_site: bool, table: &CertTable) -> Vec<String> {
+    let mut warns = Vec::new();
+    for domain in route_domains {
+        let key = domain.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = key.strip_prefix("*.") {
+            if !table.wild_suffix_registered(suffix) {
+                warns.push(format!(
+                    "[potato] warning: route wildcard domain \"{key}\" has no matching wildcard certificate; TLS clients for it will get the fallback certificate and may fail hostname verification"
+                ));
+            }
+            continue;
+        }
+        // 路由域名形态应为域名（IP 由 IP 站点归类承接，集合期已防）
+        if table.exact_covers(&key) || table.wild_covers(&key) {
+            continue;
+        }
+        warns.push(format!(
+            "[potato] warning: route domain \"{key}\" has no matching certificate (neither exact nor wildcard); TLS handshakes for it will fall back to the default/first certificate and may fail client verification"
+        ));
+    }
+    if has_ip_site && !table.has_default() {
+        warns.push(
+            "[potato] warning: an #[domain(ip)] IP site is declared but no default certificate is set: IP connections send no SNI (RFC 6066) and are served by the default certificate; set it with cert(\"*\", ...) (the certificate file needs an IP SAN)"
+                .to_string(),
+        );
+    }
+    warns
+}
+
 #[cfg(test)]
 mod ultraspeed_template_tests {
     use super::*;
@@ -5303,5 +6887,217 @@ mod ultraspeed_template_tests {
             String::from_utf8_lossy(def_prefix).ends_with("Date: "),
             "prefix must end at Date value start"
         );
+    }
+}
+
+// rcgen 仅随 http3 feature 引入（自签名兜底），证书表单测随该门编译
+#[cfg(all(test, feature = "tls", feature = "http3"))]
+mod cert_table_tests {
+    use super::*;
+
+    /// 测试用内存证书（rcgen 现场自签）：返回 rustls 证书密钥对与证书
+    /// PEM（比对用）
+    fn mem_cert(domains: &[String]) -> anyhow::Result<(Arc<rustls::sign::CertifiedKey>, String)> {
+        let certified_key = rcgen::generate_simple_self_signed(domains.to_vec())?;
+        let cert_pem = certified_key.cert.pem();
+        let key_pem = certified_key.signing_key.serialize_pem();
+        let key = build_certified_key_from_pems(&cert_pem, &key_pem)?;
+        Ok((key, cert_pem))
+    }
+
+    fn mem_key() -> Arc<rustls::sign::CertifiedKey> {
+        mem_cert(&["localhost".to_string()]).expect("rcgen self-signed").0
+    }
+
+    #[test]
+    fn sni_resolution_order_exact_wild_default_first() {
+        let handle = CertTableHandle::new();
+        let key_a = mem_key();
+        let key_b = mem_key();
+        let key_default = mem_key();
+        handle
+            .insert(
+                vec!["a.example.com".into()],
+                Arc::clone(&key_a),
+                CertSource::Memory,
+            )
+            .expect("insert a");
+        handle
+            .insert(
+                vec!["*.tenant.example.com".into()],
+                Arc::clone(&key_b),
+                CertSource::Memory,
+            )
+            .expect("insert wild");
+        handle
+            .insert(vec!["*".into()], Arc::clone(&key_default), CertSource::Memory)
+            .expect("insert default");
+
+        let table = handle.snapshot();
+        // 精确命中（大小写不敏感）
+        assert!(Arc::ptr_eq(
+            &table.resolve_cert(Some("A.EXAMPLE.com")).expect("resolve"),
+            &key_a
+        ));
+        // 通配命中（单层标签）
+        assert!(Arc::ptr_eq(
+            &table
+                .resolve_cert(Some("x.tenant.example.com"))
+                .expect("resolve"),
+            &key_b
+        ));
+        // 通配不跨两层标签 → 默认证书
+        assert!(Arc::ptr_eq(
+            &table
+                .resolve_cert(Some("x.y.tenant.example.com"))
+                .expect("resolve"),
+            &key_default
+        ));
+        // SNI 未命中 → 默认证书
+        assert!(Arc::ptr_eq(
+            &table.resolve_cert(Some("other.org")).expect("resolve"),
+            &key_default
+        ));
+        // 无 SNI（IP 直连）→ 默认证书
+        assert!(Arc::ptr_eq(
+            &table.resolve_cert(None).expect("resolve"),
+            &key_default
+        ));
+    }
+
+    #[test]
+    fn first_entry_serves_as_default_without_star() {
+        let handle = CertTableHandle::new();
+        let key_a = mem_key();
+        let key_b = mem_key();
+        handle
+            .insert(
+                vec!["a.example.com".into()],
+                Arc::clone(&key_a),
+                CertSource::Memory,
+            )
+            .expect("insert a");
+        handle
+            .insert(
+                vec!["b.example.com".into()],
+                Arc::clone(&key_b),
+                CertSource::Memory,
+            )
+            .expect("insert b");
+        let table = handle.snapshot();
+        // 缺省第一张兼默认：未命中与无 SNI 均回落第一张
+        assert!(Arc::ptr_eq(
+            &table.resolve_cert(Some("unknown.net")).expect("resolve"),
+            &key_a
+        ));
+        assert!(Arc::ptr_eq(&table.resolve_cert(None).expect("resolve"), &key_a));
+    }
+
+    #[test]
+    fn same_domain_reinsert_replaces() {
+        let handle = CertTableHandle::new();
+        let key_old = mem_key();
+        let key_new = mem_key();
+        handle
+            .insert(
+                vec!["swap.example.com".into()],
+                Arc::clone(&key_old),
+                CertSource::Memory,
+            )
+            .expect("insert old");
+        handle
+            .insert(
+                vec!["swap.example.com".into()],
+                Arc::clone(&key_new),
+                CertSource::Memory,
+            )
+            .expect("insert new");
+        let table = handle.snapshot();
+        assert_eq!(table.entries.len(), 1, "same-domain reinsert must replace");
+        assert!(Arc::ptr_eq(
+            &table
+                .resolve_cert(Some("swap.example.com"))
+                .expect("resolve"),
+            &key_new
+        ));
+    }
+
+    #[test]
+    fn duplicate_star_and_ip_literal_rejected() {
+        let handle = CertTableHandle::new();
+        handle
+            .insert(vec!["*".into()], mem_key(), CertSource::Memory)
+            .expect("first star ok");
+        let err = handle
+            .insert(vec!["*".into()], mem_key(), CertSource::Memory)
+            .expect_err("duplicate star must fail");
+        assert!(err.to_string().contains("duplicate default certificate"));
+
+        let err = handle
+            .insert(
+                vec!["192.168.1.5".into()],
+                mem_key(),
+                CertSource::Memory,
+            )
+            .expect_err("ip literal must fail");
+        assert!(err.to_string().contains("IP literal"));
+        // IPv6 同样拒绝
+        assert!(handle
+            .insert(vec!["::1".into()], mem_key(), CertSource::Memory)
+            .is_err());
+    }
+
+    #[test]
+    fn cert_gap_warnings_message_forms() {
+        let empty = CertTableHandle::new();
+        let table = empty.snapshot();
+        // 域名无证书
+        let warns = cert_gap_warnings(&["site.example.com"], false, &table);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("site.example.com"));
+        // 通配路由无对应通配证书
+        let warns = cert_gap_warnings(&["*.tenant.example.com"], false, &table);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("*.tenant.example.com"));
+        // IP 站点无默认证书：专用文案（IP 无 SNI，走默认证书）
+        let warns = cert_gap_warnings(&[], true, &table);
+        assert_eq!(warns.len(), 1);
+        assert!(
+            warns[0].contains("IP connections send no SNI"),
+            "ip-site warn wording miss: {}",
+            warns[0]
+        );
+        assert!(warns[0].contains("cert(\"*\""));
+
+        // 覆盖形态全部命中 → 无告警
+        let handle = CertTableHandle::new();
+        handle
+            .insert(
+                vec!["site.example.com".into()],
+                mem_key(),
+                CertSource::Memory,
+            )
+            .expect("insert exact");
+        handle
+            .insert(
+                vec!["*.tenant.example.com".into()],
+                mem_key(),
+                CertSource::Memory,
+            )
+            .expect("insert wild");
+        handle
+            .insert(vec!["*".into()], mem_key(), CertSource::Memory)
+            .expect("insert default");
+        let table = handle.snapshot();
+        let warns = cert_gap_warnings(
+            &["site.example.com", "*.tenant.example.com", "uncovered.example.net"],
+            true,
+            &table,
+        );
+        assert_eq!(warns.len(), 1, "only uncovered domain should warn");
+        assert!(warns[0].contains("uncovered.example.net"));
+        // 大小写不敏感覆盖
+        let warns = cert_gap_warnings(&["SITE.EXAMPLE.COM"], false, &table);
+        assert!(warns.is_empty());
     }
 }

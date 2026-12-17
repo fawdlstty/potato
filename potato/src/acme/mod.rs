@@ -152,12 +152,21 @@ impl AcmeManager {
     }
 
     pub async fn load_tls_acceptor(&self) -> anyhow::Result<Option<DynamicTlsAcceptor>> {
+        match self.load_cert_pems().await? {
+            Some((cert_pem, key_pem)) => Ok(Some(DynamicTlsAcceptor::new(&cert_pem, &key_pem)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 读取已有证书 PEM（续期/重启场景）：证书文件缺失返回 None。
+    /// 统一 serve 入口（cert_acme 组）据此把证书换入证书表。
+    pub async fn load_cert_pems(&self) -> anyhow::Result<Option<(String, String)>> {
         if !self.has_certificate() {
             return Ok(None);
         }
         let cert_pem = std::fs::read_to_string(format!("{}/cert.pem", self.cert_dir))?;
         let key_pem = std::fs::read_to_string(format!("{}/key.pem", self.cert_dir))?;
-        Ok(Some(DynamicTlsAcceptor::new(&cert_pem, &key_pem)?))
+        Ok(Some((cert_pem, key_pem)))
     }
 
     async fn create_account(
@@ -283,6 +292,37 @@ impl AcmeManager {
 
         println!("[ACME] Certificate obtained and saved successfully");
         Ok((cert_chain_pem, private_key_pem))
+    }
+
+    /// 启动后台续期循环（回调形态）：续期完成回调送出新证书/私钥 PEM，
+    /// 统一 serve 入口（cert_acme 组）据此整表替换证书表快照。检查周期与
+    /// 续期判定逻辑与 [`Self::start_renewal_loop`] 一致（6 小时一查、
+    /// 缺失或 30 天内过期即续）。
+    pub async fn start_renewal_loop_with(
+        self,
+        mut on_renew: impl FnMut(String, String) + Send,
+    ) -> anyhow::Result<()> {
+        let cert_path = format!("{}/cert.pem", self.cert_dir);
+        loop {
+            // 每6小时检查一次
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+
+            // 证书文件缺失，或将在30天内过期（含已过期）时续期/申请
+            if !self.has_certificate() || Self::should_renew(&cert_path) {
+                println!("[ACME] Certificate missing or expiring soon, renewing...");
+                match self.obtain_certificate().await {
+                    Ok((cert_pem, key_pem)) => {
+                        on_renew(cert_pem, key_pem);
+                        println!("[ACME] Certificate renewed successfully");
+                    }
+                    Err(e) => {
+                        eprintln!("[ACME] Failed to renew certificate: {e}");
+                    }
+                }
+            } else {
+                println!("[ACME] Certificate still valid, next check in 6 hours");
+            }
+        }
     }
 
     /// 启动后台续期循环

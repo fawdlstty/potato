@@ -4,6 +4,7 @@ use crate::{HttpMethod, HttpRequest};
 use h2::server as h2_server;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
 
 use super::PipeContext;
@@ -59,7 +60,7 @@ pub async fn serve_http2_impl(
                 stream,
             ));
         });
-        return super::HttpServer::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
+        return super::HttpServer::serve_per_core_dispatched(addr, pipe_ctx, handle_conn).await;
     }
 
     let listener = super::bind_reuse_listener(addr, reuse_port).await?;
@@ -119,7 +120,7 @@ pub async fn serve_http2_without_encrypt_impl(
                 ));
             },
         );
-        return super::HttpServer::serve_per_core_windows(addr, pipe_ctx, handle_conn).await;
+        return super::HttpServer::serve_per_core_dispatched(addr, pipe_ctx, handle_conn).await;
     }
 
     let listener = super::bind_reuse_listener(addr, reuse_port).await?;
@@ -152,11 +153,16 @@ fn h2_server_builder() -> h2_server::Builder {
 }
 
 /// 明文 h2 单连接处理：直接 h2 握手（prior knowledge）→ 请求流循环。
-async fn handle_h2c_connection(
+/// 泛型流形态：收裸 TcpStream，也收包装已读字节的回放缓存流
+/// （统一 serve 入口明文首行嗅探分流共用本入口——嗅探已读字节经
+/// WithPreRead 包装回放，h2 握手看到完整 preface）。
+pub(crate) async fn handle_h2c_connection<T>(
     pipe_ctx: Arc<PipeContext>,
     client_addr: SocketAddr,
-    stream: tokio::net::TcpStream,
-) {
+    stream: T,
+) where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut h2_conn = match h2_server_builder().handshake(stream).await {
         Ok(conn) => conn,
         Err(_) => return,
@@ -176,7 +182,9 @@ async fn handle_h2c_connection(
 
 /// 单连接处理：TLS 握手（限时）→ ALPN 分派（h2 / HTTP/1.1 回落）。
 /// 共享监听与每核拓扑共用此入口，保证两条路径行为一致。
-async fn handle_http2_connection(
+/// 统一 serve 入口（serve([Proto::...])）的 TLS 路径同样复用本入口：
+/// 连接首字节 0x16 嗅探命中后整条流交到这里，握手后按 ALPN 分派。
+pub(crate) async fn handle_http2_connection(
     acceptor: TlsAcceptor,
     pipe_ctx: Arc<PipeContext>,
     client_addr: SocketAddr,

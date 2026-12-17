@@ -22,6 +22,13 @@ async fn vhost_who() -> HttpResponse {
     HttpResponse::text("default-route")
 }
 
+// 静态模板边界样本：零参同步 -> &'static str 字面量 GET handler，路由宏
+// 自动登记 StaticTemplateFlag（本测试二进制内触发模板快路径装配）
+#[potato::http_get("/tpl-vhost")]
+fn tpl_vhost_route() -> &'static str {
+    "tpl-template-body"
+}
+
 async fn start_server(configure: impl Fn(&mut PipeContext)) -> anyhow::Result<u16> {
     let port = get_test_port();
     let mut server = HttpServer::new(format!("127.0.0.1:{port}"));
@@ -151,5 +158,44 @@ async fn vhost_exact_wildcard_and_fallback() -> anyhow::Result<()> {
     // Host 带端口仍匹配（剥端口）
     let raw = raw_request_one_response(port, "special.example.com:8443", "/vhost-who").await?;
     assert!(raw.contains("vhost-special"), "host with port miss: {raw}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn vhost_instance_not_bypassed_by_template_fast_path() -> anyhow::Result<()> {
+    // 模板边界回归：挂载 vhost 的实例 tpl_allowed = false（
+    // allows_static_templates 带 vhosts 判定），GET 请求不得被模板快路径
+    // 按 url_path 全局命中绕过 vhost 分流直接应答
+    let port = start_server(|ctx| {
+        ctx.use_handlers();
+        ctx.use_vhost("tpl.example.com", |inner| {
+            inner.use_custom_sync(|req| {
+                if req.url_path.as_str() == "/tpl-vhost" {
+                    Some(HttpResponse::text("vhost-inner-answer"))
+                } else {
+                    None
+                }
+            });
+        });
+    })
+    .await?;
+
+    // vhost 命中的 GET 必须由内层处理器应答，而非模板体
+    let raw = raw_request_one_response(port, "tpl.example.com", "/tpl-vhost").await?;
+    assert!(
+        raw.contains("vhost-inner-answer"),
+        "vhost inner handler miss: {raw:.200}"
+    );
+    assert!(
+        !raw.contains("tpl-template-body"),
+        "template fast path bypassed vhost: {raw:.200}"
+    );
+
+    // 非 vhost 主机同路径走普通路由，语义一致
+    let raw = raw_request_one_response(port, "other.example.com", "/tpl-vhost").await?;
+    assert!(
+        raw.contains("tpl-template-body"),
+        "plain host route miss: {raw:.200}"
+    );
     Ok(())
 }

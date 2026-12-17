@@ -64,11 +64,21 @@ fn real_git_available() -> bool {
 }
 
 fn build_fixture() -> PathBuf {
+    // 隔离本机 git 全局/系统配置：Windows 常见默认 core.autocrlf=true 会把
+    // clone checkout 出的 LF 文本转成 CRLF，破坏逐字节内容断言；测试全部
+    // 用 -c 自配身份（不依赖全局配置），替换为空受控配置零损失。
+    std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
     let base = std::env::temp_dir().join(format!("potato_git_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let work = base.join("work");
     let bare = base.join("demo.git");
     std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(base.join("gitconfig"), "[core]\n\tautocrlf = false\n").unwrap();
+    std::env::set_var("GIT_CONFIG_GLOBAL", base.join("gitconfig"));
+    // fixture 根目录自身初始化为仓库：pack 校验辅助在 check_dir（即 base）
+    // 里跑 git index-pack，部分 Windows git 版本在仓库外独立运行该子命令
+    // 会崩溃（段错误且无 stderr），仓库内运行则正常。
+    run_git(&base, &["init", "-q", "."]);
     run_git(&base, &["init", "-b", "main", work.to_str().unwrap()]);
     std::fs::write(work.join("hello.txt"), b"hello potato git\n").unwrap();
     run_git(&work, &["add", "."]);
@@ -1608,7 +1618,9 @@ async fn template_suffix_matching() {
 const AUTH_OK: &str = "Authorization: Basic YWxpY2U6c2VjcmV0";
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
-/// 以 demo.git 为底克隆独立裸仓（每用例自有仓，并行互不踩）。
+/// 以 demo.git 为底克隆独立裸仓（每用例自有仓，并行互不踩）。--no-hardlinks：
+/// 并行用例对同一批 demo.git 源对象同时建硬链接时，部分 Windows git 版本
+/// 的 TOCTOU 校验会误报 "hardlink different from source"，对象拷贝绕开。
 fn make_bare_repo_from_demo(name: &str) -> PathBuf {
     let base = FIXTURE.get().unwrap().parent().unwrap().to_path_buf();
     let dir = base.join(format!("{name}.git"));
@@ -1619,6 +1631,7 @@ fn make_bare_repo_from_demo(name: &str) -> PathBuf {
             "clone",
             "--bare",
             "--quiet",
+            "--no-hardlinks",
             base.join("demo.git").to_str().unwrap(),
             dir.to_str().unwrap(),
         ],
@@ -1626,7 +1639,7 @@ fn make_bare_repo_from_demo(name: &str) -> PathBuf {
     dir
 }
 
-/// 克隆 demo 出带工作树的源仓（用例自造提交用）。
+/// 克隆 demo 出带工作树的源仓（用例自造提交用）。--no-hardlinks 理由同上。
 fn make_source_repo(name: &str) -> PathBuf {
     let base = FIXTURE.get().unwrap().parent().unwrap().to_path_buf();
     let dir = base.join(name);
@@ -1636,6 +1649,7 @@ fn make_source_repo(name: &str) -> PathBuf {
         &[
             "clone",
             "--quiet",
+            "--no-hardlinks",
             base.join("demo.git").to_str().unwrap(),
             dir.to_str().unwrap(),
         ],
@@ -2632,7 +2646,7 @@ async fn git_real_shallow_and_partial_clone() {
     let addr = server_addr().await;
     let base = fixture_base();
 
-    // 自有裸仓：从 demo 本地克隆。
+    // 自有裸仓：从 demo 本地克隆（--no-hardlinks 理由见 make_bare_repo_from_demo）。
     let bare = base.join("shallow_e2e.git");
     let _ = std::fs::remove_dir_all(&bare);
     run_git(
@@ -2641,6 +2655,7 @@ async fn git_real_shallow_and_partial_clone() {
             "clone",
             "--bare",
             "--quiet",
+            "--no-hardlinks",
             FIXTURE.get().unwrap().to_str().unwrap(),
             bare.to_str().unwrap(),
         ],

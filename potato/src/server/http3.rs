@@ -237,6 +237,73 @@ pub async fn serve_http3_impl(
     Ok(())
 }
 
+/// 统一 serve 入口（serve([Proto::...])）的 h3 并跑件集合：resolver 变体
+/// 服务端配置 + rcgen 自签名兜底 + 独立 task 派发。
+///
+/// resolver 变体（证书表选证）：with_cert_resolver 替代 with_single_cert，
+/// SNI 按域选证（握手期读证书表当前快照，热更新后新连接取新表）；
+/// h3 ALPN 与传输参数与 [`quinn_server_config_from_certs`] 一致。
+fn quinn_server_config_from_resolver(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> anyhow::Result<quinn::ServerConfig> {
+    super::init_rustls_crypto_provider();
+
+    let provider = crate::crypto::default_crypto_provider_arc();
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+
+    server_config.alpn_protocols = vec![b"h3".to_vec()];
+
+    let server_config = QuicServerConfig::try_from(server_config)?;
+
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(server_config));
+
+    let transport_config = Arc::get_mut(&mut config.transport)
+        .ok_or_else(|| anyhow::anyhow!("Failed to get mutable reference to transport config"))?;
+    transport_config.max_concurrent_bidi_streams(100u32.into());
+    transport_config.max_concurrent_uni_streams(100u32.into());
+
+    Ok(config)
+}
+
+/// 无证书 h3 兜底：rcgen 自签名（QUIC 强制 TLS 1.3，自签名让无证书场景
+/// 也能跑 h3；客户端需跳过验证）。语义与
+/// serve_http3_without_encrypt_impl 的自签构造一致。
+fn quinn_server_config_self_signed() -> anyhow::Result<quinn::ServerConfig> {
+    let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let certs = vec![certified_key.cert.der().clone()];
+    let key = PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())
+        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))?;
+    quinn_server_config_from_certs(certs, key)
+}
+
+/// 统一 serve 入口 h3 并跑：绑定 UDP endpoint（与 TCP 同端口），accept
+/// 循环挂独立 task（endpoint wait_idle 语义不变），返回（endpoint 控制
+/// 句柄，task 句柄）。停机协同：TCP 侧停机后调用方 close endpoint
+/// （accept 返回 None → 循环退出 → wait_idle）并在宽限期内收拢 task。
+/// 证书表非空走 resolver 选证，空表 rcgen 自签名兜底。
+pub(crate) fn spawn_h3_unified(
+    addr: &SocketAddr,
+    certs: super::CertTableHandle,
+    pipe_ctx: Arc<PipeContext>,
+) -> anyhow::Result<(quinn::Endpoint, tokio::task::JoinHandle<()>)> {
+    let server_config = if certs.is_empty() {
+        quinn_server_config_self_signed()?
+    } else {
+        quinn_server_config_from_resolver(Arc::new(super::DynamicCertResolver {
+            table: certs,
+        }))?
+    };
+    let endpoint = quinn::Endpoint::server(server_config, *addr)?;
+    let loop_endpoint = endpoint.clone();
+    let task = tokio::spawn(async move {
+        serve_h3_connections(loop_endpoint, pipe_ctx).await;
+    });
+    Ok((endpoint, task))
+}
+
 pub async fn serve_http3_without_encrypt_impl(
     addr: &str,
     pipe_ctx: Arc<PipeContext>,

@@ -18,6 +18,25 @@
 - 匹配算法（对标 actix/axum 调研结论，效率优先）：静态路由走精确匹配表不变；动态路由 init 时一次性把模板拆成段存表（按段数分桶），请求期只做固定段 `==` 精确比较 + 参数段非空捕获，严禁正则（actix 动态路由编译正则是其最慢路径，130 路由 ~454µs vs matchit 2.45µs）。参数以原始路径字节区间存入 `req.url_path_params`（无 %xx 转义零拷贝），取值经 `req.path_param(name)`（String 参数返回 `Cow<str>`，仅含转义才分配解码；%2F 不切分段）。宏为每个路径参数生成专用提取代码（宏生成参数解析）。固定段精确命中优先于参数段（/user/admin 不被 /user/{id} 抢走）；HEAD 回退动态 GET；OPTIONS Allow 聚合动态方法；HTTP/1.1、HTTP/2、HTTP/3 共用同一分发。（AI 演绎，调研对标 actix-router/axum+matchit）
 - 无宏提取的路由（controller 等）也可通过 `req.path_param(name)` 手动取值；OpenAPI 文档把路径参数渲染为 `in: path` required 参数。（AI 演绎）
 
+## 域名路由（宏路由域名化，阶段 1：路由与宏）
+
+- 域名站点 = rust 原生 mod：`#[potato::domain("example1.com")] mod example1_com;` 标注 mod 声明即采纳，文件加载完全是 rustc 原生 mod 机制（`foo.rs` 单文件与 `foo/mod.rs` 目录两形态自动兼容，宏零文件探测零路径生成，展开物 = mod 原样转发 + `DomainSiteFlag` inventory 提交）；IP 站点 `#[domain(ip)]` 归类不写死具体 IP（Host 剥端口后为合法 IP 字面量即命中，IPv4/IPv6/方括号自动覆盖，未声明 ip 模块走共享路由兜底；多个 domain(ip) 收集期 panic）。（用户要求，todo_domain.md 十四版拍板）
+- 域内路由零标注自动归属：路由注册物携带声明处模块路径（`module_path!()`，宏生成），与 DomainSiteFlag 模块路径按 `::` 段前缀匹配即归属该域名（域内子文件经模块路径段天然命中）；显式 `domain = "..."` 参数 > 模块归属，冲突收集期 warn 以显式为准；单路由跨域用路由宏 `domain = "..."` 参数（支持 `*.x` 单层通配，与 use_vhost 匹配规则一致），不声明 domain = 全域共享（现状语义不变）；serve 自动装配无手挂入口。（用户要求 + AI 演绎）
+- 请求分发分层：Host 剥端口 + 大小写不敏感 → 域精确表 → 域通配表（`*.x` 单层）→ IP 站点表 → 全局共享表；每层内完成完整方法语义（精确/动态命中、HEAD→GET 回退、OPTIONS Allow 聚合）未命中才落下一层；域表为空时短路直达全局表——无域名路由的项目行为与开销与特性加入前一致。域内可见「本域路由 + 共享路由」，其他域路由不可见；无 Host 请求视为未命中（HTTP/1.1 缺 Host 在解析期即 400，HTTP/1.0/h2 无 :authority 才达分发）；h1/h2/h3 同一套域表（h2/h3 `:authority` 归一进 Host）；vhost 内外层查同一套域表，组内可见性口径一致。（AI 演绎）
+- `req.domain()` 访问器返回去端口 + IPv6 方括号归一后的 Host 匹配键（IP 直连请求返回实际 IP 字面量）；带 domain 的路由不参与静态模板自动登记，挂 vhost 的实例不命中模板快路径（防按 url_path 全局命中绕过域名分流）。（AI 演绎）
+- lite（no_std）无域名能力：`domain = "..."` 参数与 `#[domain]` mod 声明显式吞掉/原样转发；OpenAPI 零影响（domain/module 不进 RequestHandlerFlagDoc）。证书（cert()/SNI 选证）与 serve([Proto::...]) 统一入口为阶段 2 范围。（AI 演绎）
+
+## 证书与协议入口（阶段 2：证书面与 serve 统一入口）
+
+- `server.cert(hosts, cert_path, key_path)` 前置登记 PEM 文件证书（域名即 SNI 匹配键），`server.serve([Proto::...])` 枚举直写协议清单并启动——Http1=明文 h1 / Https1=TLS h1 / Http2=明文 h2c / Https2=TLS h2 / Http3=QUIC，显式编码安全属性、任意组合自由定义。（用户要求，todo_domain.md 十四版拍板）
+- hosts 形态：单域名 / 域名数组（一张多 SAN）/ `*.x` 通配 / `"*"` 默认证书；每张证书必须带域名（SNI 键），多张多次 cert() 共存，同域名集再次登记即换新；`"*"` 特指默认证书（SNI 未命中与无 SNI/IP 直连回落，缺省第一张兼默认；`*` 至多一次重复报错）；hosts 元素为 IP 字面量启动报错（IP 直连不发 SNI，IP 键必死，且写死 IP 违背 DHCP 换址/换机自适应——IP 直连证书走 `cert("*", ...)`，证书文件含 IP SAN 用户自备）。（用户要求 + AI 演绎）
+- SNI 选证：有 SNI → 精确匹配（大小写不敏感）→ 通配匹配（`*.x` 单层）→ 默认证书 → 表内第一张兜底；无 SNI → 默认证书 → 第一张。证书表为内部实现（`RwLock<Arc<CertTable>>` 整表快照，无公开 CertStore 类型）：resolve 读快照，换新/续期/文件重载整表替换，在途连接不受影响、新握手取新表。（AI 演绎，形态为用户拍板）
+- 证书来源三通道：`cert()` PEM 文件 / `cert_bytes(hosts, cert_pem, key_pem)` 内存注入（同域换新）/ `cert_acme(domains, email)` ACME 组（serve 内自动执行：创建账户 + 绑 80 口 HTTP-01 挑战 listener 一次应答全部组 + 首签/加载既有证书 + 续期循环，续期完成表替换；仅 HTTP-01，通配域名启动报错提示走手动通道）；`watch_certs(bool)` 文件热重载开关（mtime 轮询 1s，默认关，零新依赖）。（用户要求，todo_domain.md 需求 8/11 拍板形态）
+- serve 启动期校验：空清单报错；清单含 Https1/Https2 而证书未设（表空且无 ACME 组）报错提示先 cert()；全明文清单 + 证书已设 warn 证书闲置；路由域名集（domain 参数 + 域名站点声明 + IP 站点）与证书表一致性检查——路由域名无精确/通配覆盖 warn 不阻断，IP 站点 warn 注明「IP 无 SNI，走默认证书」，反向（证书有路由无）不告警。（用户要求，todo_domain.md 需求 13）
+- TCP 同端口混跑按连接首字节嗅探分流：peek 首 1 字节 `0x16`（TLS ClientHello）→ TLS 握手后按 ALPN 分派（复用 handle_http2_connection 公共入口；ALPN 按 Https* 子集推导：Https1+Https2→["h2","http/1.1"]、仅 Https2→["h2"]、仅 Https1→None）；明文缓冲读首行匹配 h2c preface `PRI * HTTP/2.0` → h2c，其余 → h1，已读字节 WithPreRead 包装回放不丢；单协议清单直派快路径（字节级行为与既有单协议入口一致）；三种 TCP 拓扑（per-core/dispatched/共享监听）连接闭包统一指向分流器。（AI 演绎，嗅探形态为用户拍板）
+- Http3 同端口 UDP 并跑（独立 task）：证书表非空走 resolver 选证（quinn_server_config_from_resolver 变体），无证书 rcgen 自签名兜底（QUIC 必加密，客户端需跳过校验）；停机协同挂主入口收拢流程（TCP 侧停机后 close endpoint → wait_idle）。（用户要求形态 + AI 演绎）
+- 既有 serve_http/serve_https/serve_http2(_without_encrypt)/serve_http3(_without_encrypt)/serve_acme(_with_opts)/serve_tunnel 入口族一律不动（处置方式待拍板项），统一入口与它们并存。（用户要求）
+
 ## TechEmpower 测评接入（benchmark/techempower/）
 
 - 目的：以 TechEmpower FrameworkBenchmarks（TFB）标准规格评测 potato。（用户要求，2026-11-25）

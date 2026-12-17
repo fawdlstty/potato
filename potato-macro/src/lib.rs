@@ -87,22 +87,49 @@ fn is_potato_attr(attr: &syn::Attribute, name: &str) -> bool {
     segs.len() == 2 && segs[0].ident == "potato" && segs[1].ident == name
 }
 
+/// 路由属性解析结果：路径（必填）与可选 `domain` 命名参数
+struct RoutePathAttr {
+    path: String,
+    /// 路由显式归属域名（`domain = "..."`，支持 `*.x` 单层通配）；
+    /// None = 未声明，参与共享路由/模块归属推导
+    domain: Option<String>,
+}
+
 /// 解析路由属性里的路径：支持 `"...path..."` 与 `path = "...path..."` 两种形态
 /// （多个字面量时取最后一个）。与路径并列书写的 `Send` 标志不参与展开，
-/// 作为裸标识静默跳过。
-fn parse_route_path_attr(attr: proc_macro2::TokenStream) -> String {
+/// 作为裸标识静默跳过；`domain = "..."` 命名参数为路由显式归属域名。
+/// 未知命名参数显式报错列出全部合法名（不静默忽略）。
+fn parse_route_path_attr(attr: proc_macro2::TokenStream) -> RoutePathAttr {
     use syn::parse::Parser;
     if attr.is_empty() {
-        return String::new();
+        return RoutePathAttr {
+            path: String::new(),
+            domain: None,
+        };
     }
-    let parser = |input: syn::parse::ParseStream| -> syn::Result<String> {
+    let parser = |input: syn::parse::ParseStream| -> syn::Result<RoutePathAttr> {
         let mut path = String::new();
+        let mut domain: Option<String> = None;
         while !input.is_empty() {
             if input.peek(syn::Ident) {
                 let ident: Ident = input.parse()?;
                 if ident == "path" {
                     input.parse::<Token![=]>()?;
                     path = input.parse::<syn::LitStr>()?.value();
+                } else if ident == "domain" {
+                    input.parse::<Token![=]>()?;
+                    let value = input.parse::<syn::LitStr>()?.value();
+                    if value.is_empty() {
+                        panic!("route `domain` parameter must not be empty (omit it for shared routes)");
+                    }
+                    if value == "*" {
+                        panic!(
+                            "route `domain = \"*\"` is not supported; omit the parameter for shared routes"
+                        );
+                    }
+                    domain = Some(value);
+                } else if input.peek(Token![=]) {
+                    panic!("unknown route attribute parameter `{ident}` (valid: `path`, `domain`)");
                 }
             } else if input.peek(syn::LitStr) {
                 path = input.parse::<syn::LitStr>()?.value();
@@ -113,7 +140,7 @@ fn parse_route_path_attr(attr: proc_macro2::TokenStream) -> String {
                 input.parse::<Token![,]>()?;
             }
         }
-        Ok(path)
+        Ok(RoutePathAttr { path, domain })
     };
     parser
         .parse2(attr)
@@ -280,7 +307,8 @@ fn extract_static_str_literal(func: &syn::ItemFn) -> Option<proc_macro2::TokenSt
 /// 裸路径。命中时生成
 /// `StaticTemplateFlag` 的 inventory 提交（运行时收集进模板表；
 /// 命中受服务端默认管线形态守卫约束，带 CORS/预处理等管线项的
-/// 实例不会命中模板，语义无损）。
+/// 实例不会命中模板，语义无损）。带 `domain` 参数的路由不参与自动
+/// 登记：模板快路径按 url_path 全局命中，会绕过域名分流直接应答。
 fn static_template_flag_submit(
     req_name: &str,
     has_receiver: bool,
@@ -288,7 +316,11 @@ fn static_template_flag_submit(
     ret_type: &str,
     final_path_expr: &proc_macro2::TokenStream,
     root_fn: &syn::ItemFn,
+    domain: Option<&str>,
 ) -> Option<proc_macro2::TokenStream> {
+    if domain.is_some() {
+        return None;
+    }
     if req_name != "GET"
         || has_receiver
         || is_async
@@ -616,8 +648,10 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         .iter()
         .any(|arg| matches!(arg, syn::FnArg::Receiver(_)));
 
+    let parsed_attr = parse_route_path_attr(attr.into());
+    let route_domain = parsed_attr.domain;
     let route_path = {
-        let route_path = parse_route_path_attr(attr.into());
+        let route_path = parsed_attr.path;
 
         // 如果是 controller 方法，需要处理路径拼接
         let route_path = if has_receiver {
@@ -1521,7 +1555,12 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         &ret_type,
         &final_path_expr,
         &root_fn,
+        route_domain.as_deref(),
     );
+    // 路由归属字段：domain = 显式 `domain = "..."` 参数（空串 = 共享路由），
+    // module = 声明处模块全路径（域名模块采纳的归属推导键，两者均为
+    // 编译期常量，兼容 inventory::submit!）
+    let route_domain_lit = route_domain.as_deref().unwrap_or("");
     quote! {
         #root_fn
 
@@ -1535,7 +1574,9 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
             potato::HttpMethod::#req_name,
             #final_path_expr,
             #handler_call,
-            potato::RequestHandlerFlagDoc::new(#doc_show, #doc_auth, #doc_summary, #doc_desp, #doc_args, #tag_expr)
+            potato::RequestHandlerFlagDoc::new(#doc_show, #doc_auth, #doc_summary, #doc_desp, #doc_args, #tag_expr),
+            #route_domain_lit,
+            module_path!()
         )}
 
         #static_template_submit
@@ -1779,6 +1820,113 @@ pub fn http_get(attr: TokenStream, input: TokenStream) -> TokenStream {
     http_handler_macro(attr, input, "GET")
 }
 
+/// 域名站点采纳宏（标注原生 mod 声明，路由方案一）：
+/// `#[potato::domain("example.com")] mod example_com;` 或
+/// `#[potato::domain(ip)] mod intranet;`（IP 站点归类，不写死具体 IP）。
+/// 展开物 = mod 项原样转发 + `DomainSiteFlag` inventory 提交（域名 +
+/// 模块路径；文件加载完全是 rustc 原生 mod 机制——`foo.rs` / `foo/mod.rs`
+/// 两形态自动兼容，宏零文件探测零路径生成）。模块路径在展开处用
+/// `concat!(module_path!(), "::", <mod 名>)` 编译期拼出：展开物内
+/// `module_path!()` = 声明处路径（不含域段），域段取 mod 声明 ident 补齐，
+/// 路由注册物的 module 字段按 `::` 段前缀匹配即得域内自动归属。
+#[cfg(feature = "std")]
+#[proc_macro_attribute]
+pub fn domain(attr: TokenStream, input: TokenStream) -> TokenStream {
+    domain_macro(attr.into(), input.into()).into()
+}
+
+/// [`domain`] 属性宏展开主体。
+#[cfg(feature = "std")]
+fn domain_macro(
+    attr: proc_macro2::TokenStream,
+    input: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let item_mod = match syn::parse2::<syn::ItemMod>(input) {
+        Ok(item_mod) => item_mod,
+        Err(err) => return err.to_compile_error(),
+    };
+    let module_name = item_mod.ident.to_string();
+
+    // 参数解析：单字符串字面量（域名）或裸 ident `ip`（IP 站点归类）
+    let mut groups: Vec<Vec<proc_macro2::TokenTree>> = vec![Vec::new()];
+    for tt in attr {
+        if matches!(&tt, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',') {
+            groups.push(Vec::new());
+        } else {
+            groups.last_mut().expect("groups seeded").push(tt);
+        }
+    }
+    enum DomainArg {
+        Named(String),
+        Ip,
+    }
+    let mut arg: Option<DomainArg> = None;
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        if arg.is_some() {
+            panic!("#[domain] accepts exactly one argument (a domain literal or `ip`)");
+        }
+        match &group[0] {
+            proc_macro2::TokenTree::Literal(_) => {
+                let lit: syn::LitStr = syn::parse2(group.iter().cloned().collect())
+                    .expect("#[domain] domain must be a string literal");
+                let value = lit.value();
+                if value.is_empty() {
+                    panic!("#[domain] domain must not be empty");
+                }
+                if value == "*" {
+                    panic!(
+                        "#[domain] bare `*` is not a domain; a module without #[domain] annotation has shared routes"
+                    );
+                }
+                arg = Some(DomainArg::Named(value));
+            }
+            proc_macro2::TokenTree::Ident(id) if id == "ip" => {
+                arg = Some(DomainArg::Ip);
+            }
+            proc_macro2::TokenTree::Ident(id) => {
+                panic!(
+                    "#[domain] unknown parameter `{id}` (expect a domain string literal or bare `ip`)"
+                );
+            }
+            _ => panic!("#[domain] unexpected attribute token"),
+        }
+    }
+    let arg = arg.unwrap_or_else(|| {
+        panic!(
+            "#[domain] requires an argument: a domain string literal (`#[domain(\"example.com\")]`) or bare `ip` (`#[domain(ip)]`)"
+        )
+    });
+
+    let submit = match arg {
+        DomainArg::Named(domain) => {
+            let module_full = quote! { concat!(module_path!(), "::", #module_name) };
+            quote! { potato::inventory::submit! { potato::DomainSiteFlag::new(#domain, #module_full) } }
+        }
+        DomainArg::Ip => {
+            let module_full = quote! { concat!(module_path!(), "::", #module_name) };
+            quote! { potato::inventory::submit! { potato::DomainSiteFlag::new_ip(#module_full) } }
+        }
+    };
+    let item_mod = &item_mod;
+    quote! {
+        #item_mod
+
+        #submit
+    }
+}
+
+/// lite（no_std）无域名能力：mod 声明原样转发，域名采纳忽略（std 构建
+/// 才生成 DomainSiteFlag 提交；路由宏的 `domain = "..."` 参数由
+/// lite_http_handler 显式吞掉）。
+#[cfg(not(feature = "std"))]
+#[proc_macro_attribute]
+pub fn domain(_attr: TokenStream, input: TokenStream) -> TokenStream {
+    input
+}
+
 #[cfg(not(feature = "std"))]
 #[proc_macro_attribute]
 pub fn http_get(attr: TokenStream, input: TokenStream) -> TokenStream {
@@ -1838,7 +1986,13 @@ fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
     {
         panic!("#[dns_query] does not support controller methods (&self)");
     }
-    let route_path = parse_route_path_attr(attr.into());
+    let parsed = parse_route_path_attr(attr.into());
+    if parsed.domain.is_some() {
+        panic!(
+            "#[dns_query] does not support the `domain` parameter (domain routing is not implemented for DNS endpoints)"
+        );
+    }
+    let route_path = parsed.path;
     if route_path.is_empty() {
         panic!("`path` argument is required, e.g. #[potato::dns_query(\"/dns-query\")]");
     }
@@ -1965,6 +2119,8 @@ fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
                 #route_path,
                 potato::HttpHandler::Async(#wrapper_ident),
                 potato::RequestHandlerFlagDoc::new(false, false, "", "", "", ""),
+                "",
+                module_path!()
             )
         }
         potato::inventory::submit! {
@@ -1973,6 +2129,8 @@ fn dns_query_macro(attr: TokenStream, input: TokenStream) -> TokenStream {
                 #route_path,
                 potato::HttpHandler::Async(#wrapper_ident),
                 potato::RequestHandlerFlagDoc::new(false, false, "", "", "", ""),
+                "",
+                module_path!()
             )
         }
         // 标注即注册标准 DNS 解析入口：DnsServer::serve() 无参取用
@@ -2047,7 +2205,13 @@ fn git_route_macro(
     if root_fn.sig.asyncness.is_none() {
         panic!("#[git_clone]/#[git_push] handler must be `async fn`");
     }
-    let route_path = parse_route_path_attr(attr);
+    let parsed = parse_route_path_attr(attr);
+    if parsed.domain.is_some() {
+        panic!(
+            "#[git_clone]/#[git_push] does not support the `domain` parameter (git routes have no domain isolation)"
+        );
+    }
+    let route_path = parsed.path;
     if route_path.is_empty() {
         panic!(
             "`path` argument is required, e.g. #[potato::git_clone(\"/{{username}}/{{reponame}}.git\")]"
@@ -2864,16 +3028,66 @@ fn http_attr_method(attr: &syn::Attribute) -> Option<&'static str> {
         .map(|(_, method)| *method)
 }
 
+/// 解析 impl 块 controller 属性：`"路径"` 单字面量，或 `"/路径", domain =
+/// "域名"` 命名参数形态（controller 级 domain 作用到 impl 全部方法，
+/// 方法级声明可覆盖）。返回（base path, controller 级域名）。
+fn parse_controller_impl_attr(attr: proc_macro2::TokenStream) -> (Option<String>, Option<String>) {
+    let mut groups: Vec<Vec<proc_macro2::TokenTree>> = vec![Vec::new()];
+    for tt in attr {
+        if matches!(&tt, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',') {
+            groups.push(Vec::new());
+        } else {
+            groups.last_mut().expect("groups seeded").push(tt);
+        }
+    }
+    let mut base_path = None;
+    let mut domain = None;
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        match &group[0] {
+            // base path（首位文本字面量）
+            proc_macro2::TokenTree::Literal(_) => {
+                let lit: syn::LitStr = syn::parse2(group.iter().cloned().collect())
+                    .expect("#[controller] base path must be a string literal");
+                base_path = Some(lit.value());
+            }
+            // 命名参数：name = value
+            proc_macro2::TokenTree::Ident(id) => {
+                let name = id.to_string();
+                if !matches!(&group.get(1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '=')
+                {
+                    panic!("#[controller] parameter `{name}` expects `= value`");
+                }
+                let value: proc_macro2::TokenStream = group[2..].iter().cloned().collect();
+                match name.as_str() {
+                    "domain" => {
+                        let lit: syn::LitStr = syn::parse2(value)
+                            .expect("#[controller] domain expects a string literal");
+                        if lit.value().is_empty() {
+                            panic!("#[controller] domain must not be empty");
+                        }
+                        domain = Some(lit.value());
+                    }
+                    other => panic!("#[controller] unknown parameter `{other}` (valid: `domain`)"),
+                }
+            }
+            _ => panic!("#[controller] unexpected attribute token"),
+        }
+    }
+    (base_path, domain)
+}
+
 /// 处理 impl 块的 controller 宏
 fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenStream {
     // 解析 base path（如果 attr 为空，则从常量读取）
-    let base_path_str = if attr.is_empty() {
+    let (base_path_str, controller_domain) = if attr.is_empty() {
         // 从结构体上的 controller 宏生成的常量读取
         // 这种情况暂不支持，因为宏展开时无法读取常量值
-        None
+        (None, None)
     } else {
-        let attr_str = attr.to_string();
-        Some(attr_str.trim_matches('"').to_string())
+        parse_controller_impl_attr(attr.into())
     };
 
     // 从 impl 块中提取类型名称
@@ -2929,11 +3143,20 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                 // 为每个 http_* 标注生成包装函数和路由注册
                 for attr in &method.attrs {
                     if let Some(http_method) = http_attr_method(attr) {
-                        // 提取 path 参数（与路径并列书写的 Send 标志不参与展开，静默跳过）
-                        let method_path = match &attr.meta {
+                        // 提取 path/domain 参数（与路径并列书写的 Send 标志
+                        // 不参与展开，静默跳过）；方法级 domain 可覆盖
+                        // controller 级 domain
+                        let method_attr = match &attr.meta {
                             syn::Meta::List(list) => parse_route_path_attr(list.tokens.clone()),
-                            _ => String::new(),
+                            _ => RoutePathAttr {
+                                path: String::new(),
+                                domain: None,
+                            },
                         };
+                        let method_path = method_attr.path;
+                        let route_domain =
+                            method_attr.domain.or_else(|| controller_domain.clone());
+                        let route_domain_lit = route_domain.as_deref().unwrap_or("");
 
                         // 拼接路径（在宏展开时完成）
                         let final_path = if let Some(ref base_path) = base_path_str {
@@ -3185,7 +3408,9 @@ fn controller_impl_macro(attr: TokenStream, item_impl: syn::ItemImpl) -> TokenSt
                                         potato::HttpMethod::#http_method_ident,
                                         #final_path_lit,
                                         potato::HttpHandler::Async(#wrapper_fn_name),
-                                        potato::RequestHandlerFlagDoc::new(true, #doc_auth, "", "", "", #self_type_tag)
+                                        potato::RequestHandlerFlagDoc::new(true, #doc_auth, "", "", "", #self_type_tag),
+                                        #route_domain_lit,
+                                        module_path!()
                                         )
                                     }
                         };

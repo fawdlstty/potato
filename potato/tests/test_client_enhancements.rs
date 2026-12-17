@@ -255,11 +255,14 @@ fn chunk_frame(payload: &[u8]) -> Vec<u8> {
 const READ_WAIT: Duration = Duration::from_secs(65);
 
 /// accept 循环：跨连接共服务 total_requests 个请求，每请求经 handle 产出
-/// 响应字节；accepts 计 accepted 连接数。
+/// 响应字节；serving_conns 计「成功服务过至少一个请求」的连接数（写响应
+/// 成功才计入）。不数裸 accept：WSL mirrored 网络并行负载下 listener 偶发
+/// 幽灵 accept（同一条客户端连接在镜像层产出两条 accepted socket，其一
+/// 零请求即 EOF），裸 accept 计数会把这类环境噪声计入连接复用断言。
 async fn serve_requests(
     listener: TcpListener,
     total_requests: usize,
-    accepts: Arc<AtomicUsize>,
+    serving_conns: Arc<AtomicUsize>,
     mut handle: impl FnMut(RawReq) -> Vec<u8>,
 ) {
     let mut served = 0usize;
@@ -267,7 +270,7 @@ async fn serve_requests(
         let Ok((mut stream, _)) = listener.accept().await else {
             break;
         };
-        accepts.fetch_add(1, Ordering::SeqCst);
+        let mut served_on_conn = 0usize;
         let mut first_on_conn = true;
         loop {
             let read_fut = read_raw_request(&mut stream);
@@ -287,6 +290,10 @@ async fn serve_requests(
             }
             let _ = stream.flush().await;
             served += 1;
+            served_on_conn += 1;
+            if served_on_conn == 1 {
+                serving_conns.fetch_add(1, Ordering::SeqCst);
+            }
             if served >= total_requests {
                 break;
             }
@@ -294,7 +301,7 @@ async fn serve_requests(
     }
 }
 
-fn no_accepts() -> Arc<AtomicUsize> {
+fn no_serving_conns() -> Arc<AtomicUsize> {
     Arc::new(AtomicUsize::new(0))
 }
 
@@ -309,7 +316,7 @@ async fn redirect_chain_follows_to_final_response() -> anyhow::Result<()> {
     let visited = Arc::new(Mutex::new(Vec::<String>::new()));
     let visited_in_server = visited.clone();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 4, no_accepts(), move |req| {
+        serve_requests(listener, 4, no_serving_conns(), move |req| {
             let path = req_path(&req).to_string();
             visited_in_server.lock().unwrap().push(path.clone());
             // Location 一律用绝对 URL：库的相对 Location 重建存在缺陷
@@ -358,7 +365,7 @@ async fn redirect_disabled_returns_3xx_untouched() -> anyhow::Result<()> {
     let visited = Arc::new(Mutex::new(Vec::<String>::new()));
     let visited_in_server = visited.clone();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 1, no_accepts(), move |req| {
+        serve_requests(listener, 1, no_serving_conns(), move |req| {
             visited_in_server.lock().unwrap().push(req_path(&req).to_string());
             resp("HTTP/1.1 302 Found", &[("Location", "/r2")], b"")
         })
@@ -383,7 +390,7 @@ async fn redirect_303_and_302_convert_post_to_get_and_drop_body() -> anyhow::Res
     let seen = Arc::new(Mutex::new(Vec::<RawReq>::new()));
     let seen_in_server = seen.clone();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 4, no_accepts(), move |req| {
+        serve_requests(listener, 4, no_serving_conns(), move |req| {
             let path = req_path(&req).to_string();
             let base = format!("http://127.0.0.1:{port}");
             match path.as_str() {
@@ -449,7 +456,7 @@ async fn redirect_307_and_308_preserve_method_and_body() -> anyhow::Result<()> {
     let seen = Arc::new(Mutex::new(Vec::<RawReq>::new()));
     let seen_in_server = seen.clone();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 4, no_accepts(), move |req| {
+        serve_requests(listener, 4, no_serving_conns(), move |req| {
             let path = req_path(&req).to_string();
             seen_in_server.lock().unwrap().push(req);
             let base = format!("http://127.0.0.1:{port}");
@@ -502,7 +509,7 @@ async fn redirect_loop_is_detected_and_last_response_returned() -> anyhow::Resul
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 2, no_accepts(), move |_| {
+        serve_requests(listener, 2, no_serving_conns(), move |_| {
             // 自指绝对 Location：跟随一次后命中循环检测
             let loc = format!("http://127.0.0.1:{port}/loop");
             resp("HTTP/1.1 302 Found", &[("Location", loc.as_str())], b"")
@@ -537,7 +544,7 @@ async fn redirect_cross_host_strips_credentials() -> anyhow::Result<()> {
     let loc = format!("http://127.0.0.1:{port_b}/final");
     let keep_loc = format!("http://127.0.0.1:{port_a}/final2");
     let server_a = tokio::spawn(async move {
-        serve_requests(listener_a, 3, no_accepts(), move |req| {
+        serve_requests(listener_a, 3, no_serving_conns(), move |req| {
             let path = req_path(&req).to_string();
             seen_a_in_server.lock().unwrap().push(req);
             match path.as_str() {
@@ -557,7 +564,7 @@ async fn redirect_cross_host_strips_credentials() -> anyhow::Result<()> {
     let seen_b = Arc::new(Mutex::new(Vec::<RawReq>::new()));
     let seen_b_in_server = seen_b.clone();
     let server_b = tokio::spawn(async move {
-        serve_requests(listener_b, 1, no_accepts(), move |req| {
+        serve_requests(listener_b, 1, no_serving_conns(), move |req| {
             seen_b_in_server.lock().unwrap().push(req);
             resp("HTTP/1.1 200 OK", &[], b"done-b")
         })
@@ -653,7 +660,7 @@ async fn auto_decompress_gzip_and_raw_passthrough() -> anyhow::Result<()> {
     let gz = payload.as_bytes().compress()?;
     let gz_for_server = gz.clone();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 2, no_accepts(), move |_| {
+        serve_requests(listener, 2, no_serving_conns(), move |_| {
             resp(
                 "HTTP/1.1 200 OK",
                 &[
@@ -875,7 +882,7 @@ async fn sse_subscriber_errors_on_non_sse_response() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 1, no_accepts(), |_| {
+        serve_requests(listener, 1, no_serving_conns(), |_| {
             resp("HTTP/1.1 404 Not Found", &[], b"nope")
         })
         .await;
@@ -902,7 +909,7 @@ async fn get_streaming_takes_over_chunked_response() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 2, no_accepts(), |_| {
+        serve_requests(listener, 2, no_serving_conns(), |_| {
             let mut out = head(
                 "HTTP/1.1 200 OK",
                 &[("Content-Type", "text/plain"), ("Transfer-Encoding", "chunked")],
@@ -1011,7 +1018,7 @@ async fn multipart_form_posts_well_formed_bytes() -> anyhow::Result<()> {
     let seen = Arc::new(Mutex::new(Vec::<RawReq>::new()));
     let seen_in_server = seen.clone();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 1, no_accepts(), move |req| {
+        serve_requests(listener, 1, no_serving_conns(), move |req| {
             seen_in_server.lock().unwrap().push(req);
             resp("HTTP/1.1 200 OK", &[], b"received")
         })
@@ -1076,7 +1083,7 @@ async fn cookie_jar_roundtrip_and_max_age_delete() -> anyhow::Result<()> {
     let seen = Arc::new(Mutex::new(Vec::<RawReq>::new()));
     let seen_in_server = seen.clone();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 5, no_accepts(), move |req| {
+        serve_requests(listener, 5, no_serving_conns(), move |req| {
             let path = req_path(&req).to_string();
             seen_in_server.lock().unwrap().push(req);
             match path.as_str() {
@@ -1156,19 +1163,19 @@ async fn connection_pool_reuses_conn_after_host_switch() -> anyhow::Result<()> {
     let port_b = listener_b.local_addr()?.port();
 
     let seen_a = Arc::new(Mutex::new(Vec::<String>::new()));
-    let accepts_a = Arc::new(AtomicUsize::new(0));
-    let (seen_a_in_server, accepts_a_in_server) = (seen_a.clone(), accepts_a.clone());
+    let serving_a = Arc::new(AtomicUsize::new(0));
+    let (seen_a_in_server, serving_a_in_server) = (seen_a.clone(), serving_a.clone());
     let server_a = tokio::spawn(async move {
-        serve_requests(listener_a, 2, accepts_a_in_server, move |req| {
+        serve_requests(listener_a, 2, serving_a_in_server, move |req| {
             seen_a_in_server.lock().unwrap().push(req_path(&req).to_string());
             resp("HTTP/1.1 200 OK", &[], b"a")
         })
         .await;
     });
-    let accepts_b = Arc::new(AtomicUsize::new(0));
-    let accepts_b_in_server = accepts_b.clone();
+    let serving_b = Arc::new(AtomicUsize::new(0));
+    let serving_b_in_server = serving_b.clone();
     let server_b = tokio::spawn(async move {
-        serve_requests(listener_b, 1, accepts_b_in_server, |_| {
+        serve_requests(listener_b, 1, serving_b_in_server, |_| {
             resp("HTTP/1.1 200 OK", &[], b"b")
         })
         .await;
@@ -1181,12 +1188,14 @@ async fn connection_pool_reuses_conn_after_host_switch() -> anyhow::Result<()> {
     session.get(&format!("{base_b}/x"), vec![]).await?;
     session.get(&format!("{base}/y"), vec![]).await?;
 
+    // 连接复用断言按「服务过请求的连接数」口径：WSL mirrored 网络并行负载
+    // 下 listener 偶发幽灵 accept（零请求连接），裸 accept 计数会误报
     assert_eq!(
-        accepts_a.load(Ordering::SeqCst),
+        serving_a.load(Ordering::SeqCst),
         1,
         "second visit to host A must reuse the pooled connection"
     );
-    assert_eq!(accepts_b.load(Ordering::SeqCst), 1);
+    assert_eq!(serving_b.load(Ordering::SeqCst), 1);
     assert_eq!(seen_a.lock().unwrap().as_slice(), ["/x", "/y"]);
     server_a.await.unwrap();
     server_b.await.unwrap();
@@ -1204,7 +1213,7 @@ async fn chunked_trailers_are_parsed_into_response() -> anyhow::Result<()> {
     let server = tokio::spawn(async move {
         // 多连接长驻（限 8 条）：WSL mirrored 网络下 loopback 建连可能瞬时
         // RST，客户端限次重试时本服务器须能承接重试连接
-        serve_requests(listener, 8, no_accepts(), |_| {
+        serve_requests(listener, 8, no_serving_conns(), |_| {
             let mut out = head(
                 "HTTP/1.1 200 OK",
                 &[
@@ -1253,7 +1262,7 @@ async fn redirect_relative_locations_preserve_port_and_path() -> anyhow::Result<
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 4, no_accepts(), |req| {
+        serve_requests(listener, 4, no_serving_conns(), |req| {
             match req_path(&req) {
                 "/abs" => resp(
                     "HTTP/1.1 302 Found",
@@ -1443,7 +1452,7 @@ async fn single_range_206_response_is_consumed() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(async move {
-        serve_requests(listener, 1, no_accepts(), |_| {
+        serve_requests(listener, 1, no_serving_conns(), |_| {
             resp(
                 "HTTP/1.1 206 Partial Content",
                 &[("Content-Range", "bytes 2-5/10")],
@@ -1612,7 +1621,7 @@ async fn plain_http_target_via_proxy_uses_absolute_url_target() -> anyhow::Resul
     let proxy = tokio::spawn(async move {
         // quota 8：WSL mirrored 网络下建连瞬时 RST 时客户端限次重试，
         // 本服务器须能承接重试请求（重试请求与首次内容一致，断言取首条）
-        serve_requests(proxy_listener, 8, no_accepts(), move |req| {
+        serve_requests(proxy_listener, 8, no_serving_conns(), move |req| {
             proxy_seen_in_server.lock().unwrap().push(req);
             resp("HTTP/1.1 200 OK", &[], b"via-plain-proxy")
         })

@@ -1,6 +1,6 @@
 [package]
 name = "potato"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -30,7 +30,11 @@ flate2 = { version = "1.1.10", optional = true }
 gix-hash = { version = "0.29.0", optional = true, default-features = false, features = ["sha1"] }
 gix-object = { version = "0.67.0", optional = true, default-features = false, features = ["sha1"] }
 gix-odb = { version = "0.88.0", optional = true, default-features = false, features = ["sha1"] }
-gix-pack = { version = "0.78.0", optional = true, default-features = false, features = ["generate", "streaming-input", "sha1"] }
+gix-pack = { version = "0.78.0", optional = true, default-features = false, features = [
+    "generate",
+    "streaming-input",
+    "sha1",
+] }
 # gix-parallel 仅以 feature 传播形态引入：`parallel` feature 决定 OwnShared
 # 为 Arc（否则 Rc，spawn_blocking 无法跨线程），pack 管线必须在 blocking
 # 线程池执行
@@ -41,7 +45,7 @@ httparse = { version = "1.10.1", optional = true }
 inventory = { version = "0.3.24", optional = true }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "pkcs8"], optional = true }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "rand_core"], optional = true }
-potato-macro = { version = "0.5.6", path = "../potato-macro" }
+potato-macro = { version = "0.5.7", path = "../potato-macro" }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic"], optional = true }
 ring = { version = "0.17", optional = true }
 linkme = { version = "0.3.37" }
@@ -114,7 +118,7 @@ libc = "0.2"
 windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_System_IO"] }
 
 [build-dependencies]
-potato-build = { version = "0.5.6", path = "../potato-build" }
+potato-build = { version = "0.5.7", path = "../potato-build" }
 
 [dev-dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

@@ -1137,6 +1137,14 @@ pub struct RequestHandlerFlag {
     pub path: &'static str,
     pub handler: HttpHandler,
     pub doc: RequestHandlerFlagDoc,
+    /// 路由显式归属域名（路由宏 `domain = "..."` 参数，支持 `*.x` 单层
+    /// 通配）；空串 = 未声明，按模块归属推导，推导不出即共享路由
+    /// （全域兜底，语义与无域名特性时一致）
+    pub domain: &'static str,
+    /// 声明处模块全路径（module_path!()）：域名模块采纳（[`DomainSiteFlag`]）
+    /// 的模块路径与本字段按 `::` 段前缀匹配做域内自动归属——域内路由
+    /// 零标注自动归属、子文件经模块路径段天然命中
+    pub module: &'static str,
 }
 
 impl RequestHandlerFlag {
@@ -1145,17 +1153,58 @@ impl RequestHandlerFlag {
         path: &'static str,
         handler: HttpHandler,
         doc: RequestHandlerFlagDoc,
+        domain: &'static str,
+        module: &'static str,
     ) -> Self {
         RequestHandlerFlag {
             method,
             path,
             handler,
             doc,
+            domain,
+            module,
         }
     }
 }
 
 inventory::collect!(RequestHandlerFlag);
+
+/// 域名站点注册物：`#[potato::domain("example.com")] mod xxx;` 展开时经
+/// inventory 提交，进程级域表收集时消费（serve 侧自动装配，无 use_xxx
+/// 手挂）。`#[domain(ip)]` 归类为 IP 站点（is_ip = true）：请求 Host 剥
+/// 端口后为合法 IP 字面量即命中，不写死具体 IP（DHCP 换址/换机自适应）。
+pub struct DomainSiteFlag {
+    /// 站点域名（`example.com` / `*.tenant.example.com`）；IP 站点为空串
+    pub domain: &'static str,
+    /// 采纳的模块全路径（`concat!(module_path!(), "::", <mod 名>)`）：路由
+    /// 注册物 [`RequestHandlerFlag::module`] 与本字段按 `::` 段前缀匹配
+    /// 做归属推导
+    pub module: &'static str,
+    /// true = IP 站点（#[domain(ip)]）；多个 IP 站点收集期 panic（只允许
+    /// 一个归类桶）
+    pub is_ip: bool,
+}
+
+impl DomainSiteFlag {
+    pub const fn new(domain: &'static str, module: &'static str) -> Self {
+        DomainSiteFlag {
+            domain,
+            module,
+            is_ip: false,
+        }
+    }
+
+    /// IP 站点构造（#[domain(ip)]）
+    pub const fn new_ip(module: &'static str) -> Self {
+        DomainSiteFlag {
+            domain: "",
+            module,
+            is_ip: true,
+        }
+    }
+}
+
+inventory::collect!(DomainSiteFlag);
 
 /// 异步错误处理器类型
 pub type AsyncErrorHandler =
@@ -2362,6 +2411,14 @@ impl HttpRequest {
 
     pub fn get_header_host(&self) -> Option<&str> {
         self.get_header_key(HeaderItem::Host)
+    }
+
+    /// 请求的域名匹配键（Host 头剥端口 + IPv6 方括号归一，见
+    /// [`domain_host_key`]）。无 Host 头返回 None；IP 直连请求返回实际
+    /// IP 字面量（如 "192.168.1.5"、"::1"）。命名上 domain 泛指 Host
+    /// 匹配键（域名路由 / IP 站点统一口径）。
+    pub fn domain(&self) -> Option<&str> {
+        Some(domain_host_key(self.get_header_host()?))
     }
 
     /// 解析 `Authorization: Basic base64(user:pass)` 请求头，返回
@@ -3655,6 +3712,30 @@ pub(crate) fn byteranges_boundary() -> String {
         nanos,
         BYTERANGES_BOUNDARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
+}
+
+/// Host 匹配键归一（域名路由分层查找 / IP 站点命中 /
+/// [`HttpRequest::domain`] 访问器共用）：剥 `:port` 端口（端口段为合法
+/// u16 才剥）+ IPv6 方括号剥除。`example.com:8080` → `example.com`；
+/// `[::1]:8080` / `[::1]` → `::1`；其余形态（含裸 IPv6 无方括号）原样
+/// 返回（裸 IPv6 带端口的形态本就歧义，不作展开）。
+pub(crate) fn domain_host_key(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((inner, tail)) = rest.split_once(']') {
+            if tail.is_empty()
+                || (tail.len() > 1
+                    && tail.starts_with(':')
+                    && tail[1..].parse::<u16>().is_ok())
+            {
+                return inner;
+            }
+        }
+        return host;
+    }
+    match host.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') && !port.is_empty() && port.parse::<u16>().is_ok() => h,
+        _ => host,
+    }
 }
 
 #[derive(Debug)]
