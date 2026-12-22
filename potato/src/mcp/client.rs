@@ -258,6 +258,7 @@ async fn envelope_of(mut res: HttpResponse) -> anyhow::Result<Value> {
     }
     let body = match res.body {
         HttpResponseBody::Data(bytes) => bytes,
+        HttpResponseBody::Static { data, .. } => data.to_vec(),
         HttpResponseBody::Stream(mut rx) => {
             let mut buf = Vec::new();
             while let Some(chunk) = rx.recv().await {

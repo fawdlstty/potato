@@ -116,6 +116,7 @@ impl ResponseBatcher {
     ) -> QueueOutcome {
         let payload_len = match &res.body {
             HttpResponseBody::Data(data) => data.len(),
+            HttpResponseBody::Static { data, .. } => data.len(),
             HttpResponseBody::Stream(_) => return QueueOutcome::Direct,
         };
         if payload_len > BATCH_MAX_PAYLOAD {
@@ -986,13 +987,330 @@ impl StaticTemplateFlag {
 
 inventory::collect!(StaticTemplateFlag);
 
+/// 常函数 thunk 签名（零参调用 → HttpResponse，宏生成的隐藏函数）
+type ConstHandlerThunk = fn() -> crate::HttpResponse;
+
+/// 常函数 handler 登记条目（路由宏对零参同步 HttpResponse handler 自动生成）：
+/// 路由宏标注本身即常函数担保——零参同步 handler 无输入，输出仅由函数
+/// 体决定。运行时据此把该 (method, path) 登记进静态模板表并开放请求行
+/// 快扫——命中请求合法旁路解析/头表/分发/构造全链（与 &'static str 体
+/// 模板同守卫：默认管线形态、无压缩协商差异、无 Early Hints）。
+pub struct ConstHandlerFlag {
+    pub path: &'static str,
+    /// 请求方法（宏期按路由宏种类固化的枚举值，const 构造直存，无运行时解析）
+    pub method: HttpMethod,
+    /// 零参调用 thunk：宏生成的隐藏函数，内部调用用户 handler
+    pub call: ConstHandlerThunk,
+}
+
+impl ConstHandlerFlag {
+    pub const fn new(path: &'static str, method: HttpMethod, call: ConstHandlerThunk) -> Self {
+        ConstHandlerFlag {
+            path,
+            method,
+            call,
+        }
+    }
+}
+
+inventory::collect!(ConstHandlerFlag);
+
+/// 常函数登记表（inventory 收集，服务开始前惰性初始化；非空置位快路径
+/// 开关）：pieces 构建时按需调用 thunk 并序列化，与 &'static str 体条目
+/// 走同一 pieces 发布管道。
+/// 常函数登记表条目（path, method, thunk）
+type ConstHandlerEntry = (&'static str, HttpMethod, ConstHandlerThunk);
+
+static CONST_HANDLER_FLAGS: LazyLock<Vec<ConstHandlerEntry>> = LazyLock::new(|| {
+        let flags: Vec<ConstHandlerEntry> =
+            inventory::iter::<ConstHandlerFlag>()
+                .map(|f| (f.path, f.method, f.call))
+                .collect();
+        if !flags.is_empty() {
+            STATIC_TEMPLATES_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        flags
+    });
+
+/// 模板登记总条目数（&'static str 体 + 常函数标记）：pieces 快照
+/// covers_all 判定的表长口径
+fn static_templates_total_len() -> usize {
+    STATIC_TEMPLATES.read().unwrap().len() + CONST_HANDLER_FLAGS.len()
+}
+
 /// 服务开始前强制初始化模板表（含宏自动登记条目），非空时置位快路径
-/// 开关。仅显式登记的场景（登记已自行置位）调用为幂等空转。
+/// 开关。仅显式登记的场景（登记已自行置位）调用为幂等空转。同时：
+/// ① 预构建全部登记条目的 pieces（含常函数 thunk 调用，ultraspeed 等
+/// 形态开关须已在服务前设置）；② 构建并发布请求行快扫表（扫描命中
+/// 后查 pieces 恒为热快照，零锁零构建）。
 pub(crate) fn static_templates_prepare() {
     let templates = STATIC_TEMPLATES.read().unwrap();
-    if !templates.is_empty() {
+    let has_templates = !templates.is_empty();
+    let const_flags_nonempty = !CONST_HANDLER_FLAGS.is_empty();
+    drop(templates);
+    if has_templates || const_flags_nonempty {
         STATIC_TEMPLATES_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // 预构建全部 pieces + 发布请求行快扫表（幂等：重复 serve 泄漏旧表，
+    // 量以服务调用次数为界）
+    let mut scan_entries: Vec<ConstScanEntry> = Vec::new();
+    for (path, method, call) in CONST_HANDLER_FLAGS.iter() {
+        // 输出恒定性启动自检不通过：剔除快扫，保守回落全量链（每请求
+        // 活值，语义与普通路由一致）
+        if !const_handler_output_stable(*call) {
+            continue;
+        }
+        // 常函数条目强制预构建（快扫命中路径无解析，pieces 必须就绪）
+        if static_template_pieces(path, *method).is_some() {
+            scan_entries.push(ConstScanEntry {
+                line: Box::leak(
+                    format!("{} {} HTTP/1.1\r\n", const_method_name(*method), path)
+                        .into_bytes()
+                        .into_boxed_slice(),
+                ),
+                path,
+                method: *method,
+            });
+        }
+    }
+    for (path, method, _) in STATIC_TEMPLATES.read().unwrap().iter() {
+        // str 体条目同样预构建并参与快扫（命中即旁路全链，语义同模板守卫）
+        if static_template_pieces(path, *method).is_some() {
+            scan_entries.push(ConstScanEntry {
+                line: Box::leak(
+                    format!("{} {} HTTP/1.1\r\n", const_method_name(*method), path)
+                        .into_bytes()
+                        .into_boxed_slice(),
+                ),
+                path,
+                method: *method,
+            });
+        }
+    }
+    let leaked: &'static Vec<ConstScanEntry> = Box::leak(Box::new(scan_entries));
+    CONST_SCAN_TABLE.store(
+        leaked as *const Vec<ConstScanEntry> as *mut Vec<ConstScanEntry>,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// 响应体字节视图（Data/Static 两形态；Stream 等流形态无恒定字节视图）
+fn response_body_bytes(body: &crate::HttpResponseBody) -> Option<&[u8]> {
+    match body {
+        crate::HttpResponseBody::Data(data) => Some(data),
+        crate::HttpResponseBody::Static { data, .. } => Some(data),
+        _ => None,
+    }
+}
+
+/// 常函数输出恒定性启动自检：两次零参调用比对状态码/头数/体字节。
+/// 不一致 = 输出并非恒定（纵深防御层：宏侧编译期强制求值已拦截主流
+/// 破坏形态——运行期可变 static 内容读取等；unsafe 改写 &'static 体
+/// 内容等残余缝隙无法静态发现）。返回 false 的条目由 prepare 剔除
+/// 快扫表，保守回落全量链（每请求活值），运行时绝不 panic。
+fn const_handler_output_stable(call: ConstHandlerThunk) -> bool {
+    let first = call();
+    let second = call();
+    first.http_code == second.http_code
+        && first.headers.len() == second.headers.len()
+        && first.multi_headers.len() == second.multi_headers.len()
+        && match (
+            response_body_bytes(&first.body),
+            response_body_bytes(&second.body),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+}
+
+/// HttpMethod 的标准大写方法名（快扫表请求行键构建用）
+fn const_method_name(method: HttpMethod) -> &'static str {
+    match method {
+        HttpMethod::GET => "GET",
+        HttpMethod::PUT => "PUT",
+        HttpMethod::POST => "POST",
+        HttpMethod::DELETE => "DELETE",
+        HttpMethod::HEAD => "HEAD",
+        HttpMethod::OPTIONS => "OPTIONS",
+        HttpMethod::PATCH => "PATCH",
+        HttpMethod::TRACE => "TRACE",
+        HttpMethod::COPY => "COPY",
+        HttpMethod::LOCK => "LOCK",
+        HttpMethod::MOVE => "MOVE",
+        HttpMethod::MKCOL => "MKCOL",
+        HttpMethod::PROPFIND => "PROPFIND",
+        HttpMethod::PROPPATCH => "PROPPATCH",
+        HttpMethod::REPORT => "REPORT",
+        HttpMethod::UNLOCK => "UNLOCK",
+        HttpMethod::MKCALENDAR => "MKCALENDAR",
+        HttpMethod::MKADDRESSBOOK => "MKADDRESSBOOK",
+        HttpMethod::CONNECT => "CONNECT",
+    }
+}
+
+/// 请求行快扫表条目：精确请求行字节键（含 \r\n）→ 模板登记定位
+struct ConstScanEntry {
+    line: &'static [u8],
+    path: &'static str,
+    method: HttpMethod,
+}
+
+/// 快扫表发布指针：prepare 一次性构建 + Release 发布，请求侧 Acquire 读
+/// （无锁；表内容不可变，快扫只读）
+static CONST_SCAN_TABLE: std::sync::atomic::AtomicPtr<Vec<ConstScanEntry>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// 读快扫表（未登记常函数/模板路由时为 None，请求侧单指针判空零开销）
+fn const_scan_entries() -> Option<&'static [ConstScanEntry]> {
+    // SAFETY：指针只由 prepare 端 Release 发布，指向 Box::leak 的 'static
+    // Vec——从不回收、从不改写，任意时刻解引用均合法
+    let ptr = CONST_SCAN_TABLE.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { (&*ptr).as_slice() })
+    }
+}
+
+/// 在缓冲前缀中定位请求头段终点（\r\n\r\n 终止空行），返回终点偏移
+/// （含空行整体，即完整请求头字节数）
+fn find_request_head_end(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    for i in 3..buf.len() {
+        if buf[i] == b'\n'
+            && buf[i - 1] == b'\r'
+            && buf[i - 2] == b'\n'
+            && buf[i - 3] == b'\r'
+        {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// 请求行快扫匹配：完整头可见（`buf[..head_end]`）时把请求行与登记表
+/// 精确比对（逐字节，含方法/路径/版本），命中且头安全巡视通过则返回
+/// 该登记的模板 pieces（prefix, suffix）。任何失配返回 None 回落全量链。
+fn const_scan_match(
+    buf: &[u8],
+    head_end: usize,
+) -> Option<(&'static [u8], &'static [u8])> {
+    let head = &buf[..head_end];
+    let line_len = head.iter().position(|&b| b == b'\n')? + 1;
+    for entry in const_scan_entries()? {
+        if entry.line.len() == line_len && entry.line == &head[..line_len] {
+            if !head_is_safe_for_const_scan(&head[line_len..]) {
+                return None;
+            }
+            return static_template_pieces(entry.path, entry.method);
+        }
+    }
+    None
+}
+
+/// 头安全巡视（扫描命中后的语义守卫，逐头行解析）：快扫要旁路解析与
+/// 管线，放行请求必须保证「走全量链得到的结果与直出模板逐字节一致且
+/// 连接语义不变」——任何可能改变响应或连接语义的头形态一律失配回落：
+/// - Expect / Transfer-Encoding：任何值回落（100-continue 插写 / 分块体）
+/// - Content-Length：值必须全为 '0'（无体；有体请求必须走全量链读体）
+/// - Connection：值必须恰为 keep-alive（close/upgrade 语义走全量链）
+/// - Accept-Encoding：值必须恰为 identity（压缩协商差异走全量链）
+/// - Host：必须恰好出现一次且值通过 authority 校验（1.1 语义必需头，
+///   缺失/重复/非法值全量链会回 4xx，快扫不得放行）
+/// - 其余头：name 须为合法 RFC token 且行含 ':'；值字节须为可见 ASCII
+///   （httparse 同口径，控制字节/非 ASCII 一律回落由全量链按原语义
+///   校验或拒绝，保证快扫放行的请求与解析结果严格一致）
+fn head_is_safe_for_const_scan(head_rest: &[u8]) -> bool {
+    // head_rest 以头段终止空行（\r\n）收尾（head_end 定位保证），剥掉
+    // 后逐头行巡视；终止空行本身不参与巡视
+    let headers = head_rest.len().saturating_sub(2);
+    let mut line_start = 0;
+    let mut host_count = 0usize;
+    let headers_slice = &head_rest[..headers];
+    while line_start < headers_slice.len() {
+        let line_end = match headers_slice[line_start..].iter().position(|&b| b == b'\n') {
+            Some(p) => line_start + p + 1,
+            None => return false,
+        };
+        let line = &headers_slice[line_start..line_end];
+        line_start = line_end;
+        // 值字节合法性：HT 与可见 ASCII 之外（含 \r 已剥、非法控制字节、
+        // 非 ASCII）回落（httparse 值域同口径）
+        let line_no_cr = line.strip_suffix(b"\r\n").unwrap_or(line);
+        if !line_no_cr
+            .iter()
+            .all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b))
+        {
+            return false;
+        }
+        let colon = match line_no_cr.iter().position(|&b| b == b':') {
+            Some(p) => p,
+            None => return false,
+        };
+        let name = trim_ascii_space(&line_no_cr[..colon]);
+        if name.is_empty() || !is_rfc_token_bytes(name) {
+            return false;
+        }
+        let value = trim_ascii_space(&line_no_cr[colon + 1..]);
+        if eq_ci(name, b"expect") || eq_ci(name, b"transfer-encoding") {
+            return false;
+        } else if eq_ci(name, b"content-length") {
+            if value.is_empty() || !value.iter().all(|&b| b == b'0') {
+                return false;
+            }
+        } else if eq_ci(name, b"connection") {
+            if !value.eq_ignore_ascii_case(b"keep-alive") {
+                return false;
+            }
+        } else if eq_ci(name, b"accept-encoding") {
+            if !value.eq_ignore_ascii_case(b"identity") {
+                return false;
+            }
+        } else if eq_ci(name, b"host") {
+            host_count += 1;
+            match std::str::from_utf8(value) {
+                Ok(v) if super::validate_authority_str(v) => {}
+                _ => return false,
+            }
+        }
+    }
+    host_count == 1
+}
+
+/// ASCII 空白剥除（头行 name/值的 OWS 处理）
+fn trim_ascii_space(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first != b' ' && first != b'\t' {
+            break;
+        }
+        s = rest;
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last != b' ' && last != b'\t' {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
+/// RFC 7230 token 字节集校验（头 name 合法性）
+fn is_rfc_token_bytes(s: &[u8]) -> bool {
+    s.iter().all(|&b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                    | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+    })
+}
+
+/// ASCII 大小写不敏感字节串比较
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// 当前模板表条目数（含宏自动登记与显式登记）：测试观测用。
@@ -1028,20 +1346,39 @@ fn static_template_pieces(
             }
         }
     }
-    let static_key = {
+    // 两登记源合并查表：&'static str 体条目（宏自动登记/显式登记）优先，
+    // 其次常函数标记条目（命中即调用 thunk 构建响应）。序列化字节分叉按
+    // 条目种类：str 体走 html 默认形态，常函数体用 handler 返回的
+    // HttpResponse 原样序列化（用户担保输出恒定）。
+    enum TemplateEntryKind {
+        Str(&'static str),
+        Const(fn() -> crate::HttpResponse),
+    }
+    let found: Option<(&'static str, HttpMethod, TemplateEntryKind)> = {
         let templates = STATIC_TEMPLATES.read().unwrap();
-        let static_key = templates
+        let from_str = templates
             .iter()
             .find(|(p, m, _)| *p == path && *m == method)
-            .map(|(p, m, b)| (*p, *m, *b));
-        let Some(static_key) = static_key else {
-            // 表内无此条目。若全部登记条目均已构建（快照 entries.len() 达到
-            // 表长），补发布一份带完备标记的快照：此后该 (path, method) 的
+            .map(|(p, m, b)| (*p, *m, TemplateEntryKind::Str(b)));
+        if from_str.is_some() {
+            from_str
+        } else {
+            drop(templates);
+            CONST_HANDLER_FLAGS
+                .iter()
+                .find(|(p, m, _)| *p == path && *m == method)
+                .map(|(p, m, c)| (*p, *m, TemplateEntryKind::Const(*c)))
+        }
+    };
+    let (static_key, entry_kind) = match found {
+        Some((p, m, kind)) => ((p, m), kind),
+        None => {
+            // 两表皆无此条目。若全部登记条目均已构建（快照 entries.len() 达到
+            // 总表长），补发布一份带完备标记的快照：此后该 (path, method) 的
             // miss 走快照快路径零锁返回——否则未命中模板的请求（WFB 场景
             // 的主测路由）将每请求拿 RwLock 读锁重扫（实测 ~11% 采样热点）。
             // 表长读取在锁内完成，drop 后再进发布锁（两锁无嵌套）。
-            let table_len = templates.len();
-            drop(templates);
+            let table_len = static_templates_total_len();
             let publish = STATIC_TEMPLATE_PIECES_PUBLISH.lock().unwrap();
             // SAFETY：同上，快照指针永不悬垂。
             let old_snapshot = STATIC_TEMPLATE_PIECES.load(std::sync::atomic::Ordering::Acquire);
@@ -1061,28 +1398,51 @@ fn static_template_pieces(
             }
             drop(publish);
             return None;
-        };
-        drop(templates);
-        static_key
+        }
     };
 
-    let bytes = crate::HttpResponse::html(static_key.2.to_string())
-        .as_bytes(crate::CompressMode::None, Some(method));
-    let pieces: (&'static [u8], &'static [u8]) =
-        match bytes.windows(6).position(|w| w == b"Date: ") {
+    let bytes = match entry_kind {
+        TemplateEntryKind::Str(body) => {
+            crate::HttpResponse::html(body.to_string())
+                .as_bytes(crate::CompressMode::None, Some(method))
+        }
+        TemplateEntryKind::Const(call) => {
+            // 常函数 thunk：零参调用取得用户担保恒定的响应，原样序列化
+            let res = call();
+            res.as_bytes(crate::CompressMode::None, Some(method))
+        }
+    };
+    // Date 劈分收口：只在头区（\r\n\r\n 之前）按行首锚定搜「Date: 」——
+    // body 含字样不误劈、"X-Date: " 尾部不误命中；值恒 29 字节 RFC1123
+    // + 随后 \r\n 为劈分前提（get 越界防御），非标形态一律整段冻结
+    // （Date 值固化），劈分路径运行时零 panic
+    let head_end = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(bytes.len());
+    let date_split = bytes[..head_end]
+        .windows(6)
+        .position(|w| w == b"Date: ")
+        .filter(|&pos| {
+            (pos == 0 || bytes[pos - 1] == b'\n')
+                && bytes.get(pos + 35) == Some(&b'\r')
+                && bytes.get(pos + 36) == Some(&b'\n')
+        });
+    let pieces: (&'static [u8], &'static [u8]) = match date_split {
         // 默认形态：Date 值恒为 29 字节 RFC1123（%a, %d %b %Y %H:%M:%S GMT），
         // 拆成「Date: 前缀 + 当前日期 + 后缀」两段，写出端补当前日期
         Some(pos) => (
             Box::leak(bytes[..pos + 6].to_vec().into_boxed_slice()),
             Box::leak(bytes[pos + 35..].to_vec().into_boxed_slice()),
         ),
-        // ultraspeed 形态无 Date 头：整段字节全静态（前缀=全字节、后缀=空段），
-        // 写出端按空后缀跳过 Date 补插
+        // ultraspeed 形态/无标准 Date 头（含 const 构造响应头家族缺省）：
+        // 整段字节全静态（前缀=全字节、后缀=空段），写出端按空后缀跳过
+        // Date 补插
         None => (Box::leak(bytes.into_boxed_slice()), &[] as &'static [u8]),
     };
-    // 表长在锁内取（登记须发生在服务开始前，运行期恒定）：merged 达到表长
-    // 即快照完备，后续 miss 免锁
-    let table_len = STATIC_TEMPLATES.read().unwrap().len();
+    // 表长取双登记源合计（登记须发生在服务开始前，运行期恒定）：merged 达
+    // 到表长即快照完备，后续 miss 免锁
+    let table_len = static_templates_total_len();
     // 发布新快照：发布锁内 double-check（并发同模板构建只发布一份，先到
     // 者已被后者快照收录则直接复用），旧快照整体泄漏不回收。
     let publish = STATIC_TEMPLATE_PIECES_PUBLISH.lock().unwrap();
@@ -1095,7 +1455,7 @@ fn static_template_pieces(
     };
     if let Some((_, _, v)) = old
         .iter()
-        .find(|(p, m, _)| *p == static_key.0 && *m == static_key.1)
+        .find(|(p, m, _)| *p == path && *m == method)
     {
         return Some(*v);
     }
@@ -2550,6 +2910,24 @@ impl PipeContext {
         self.use_custom_async(move |req| {
             let server = std::sync::Arc::clone(&server);
             Box::pin(async move { server.handle_request(req).await })
+        });
+    }
+
+    /// 挂载 OIDC Provider 发行侧（feature `oidc`）：authorize / token /
+    /// jwks / userinfo / discovery 端点族，请求路径命中挂载前缀时交
+    /// [`potato::oidc::OidcProvider::handle_request`] 处理（None 回落普通
+    /// 管线）。`path` 为挂载路径，覆盖 provider 构造时的默认挂载（后写
+    /// 覆盖先写），自动归一化。HRTB 形态同 [`Self::use_mercure`]。
+    #[cfg(feature = "oidc")]
+    pub fn use_oidc(
+        &mut self,
+        path: impl Into<String>,
+        provider: std::sync::Arc<crate::oidc::OidcProvider>,
+    ) {
+        provider.set_mount_path(path);
+        self.use_custom_async(move |req| {
+            let provider = std::sync::Arc::clone(&provider);
+            Box::pin(async move { provider.handle_request(req).await })
         });
     }
 
@@ -4140,6 +4518,7 @@ struct CertTable {
     default: Option<usize>,
 }
 
+#[cfg(feature = "tls")]
 impl std::fmt::Debug for CertTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CertTable")
@@ -4148,6 +4527,7 @@ impl std::fmt::Debug for CertTable {
     }
 }
 
+#[cfg(feature = "tls")]
 impl CertTable {
     /// SNI 选证：有 SNI → 精确匹配（大小写不敏感）→ 通配匹配（`*.x`
     /// 单层）→ 默认证书 → 表内第一张兜底；无 SNI → 默认证书 → 第一张。
@@ -4191,6 +4571,7 @@ impl CertTable {
     }
 }
 
+#[cfg(feature = "tls")]
 impl rustls::server::ResolvesServerCert for CertTable {
     fn resolve(
         &self,
@@ -5564,6 +5945,15 @@ impl HttpServer {
             // 静态 103 Early Hints 字节块（opt-in）：每连接读一次引用，
             // 请求路径零开销
             let early_hint_bytes = conn_ctx.early_hint_bytes.as_deref();
+            // 常函数/模板请求行快扫的连接级守卫：默认管线形态 + 无 Early
+            // Hints（同模板守卫）+ 扫描表非空。env POTATO_CONST_SCAN=0
+            // 显式关闭（ABBA 对照与排障用），缺省启用。
+            let const_scan_allowed = std::env::var_os("POTATO_CONST_SCAN")
+                .map(|v| v != *std::ffi::OsStr::new("0"))
+                .unwrap_or(true)
+                && tpl_allowed
+                && early_hint_bytes.is_none()
+                && const_scan_entries().is_some();
             let mut req = HttpRequest::new();
             // 批合并：待发响应批量队列
             let mut batch = ResponseBatcher::new();
@@ -5586,6 +5976,150 @@ impl HttpServer {
                 // timeout(request_timeout, read).await。
                 #[cfg(feature = "bench-phases")]
                 let t_read = std::time::Instant::now();
+                // 常函数/模板请求行快扫（显式登记路由的解析/分发旁路）：
+                // 请求头完整可见（\r\n\r\n）且请求行精确命中登记表、头安
+                // 全巡视通过时，直出预构建模板 pieces，旁路 httparse 解析/
+                // 头表/管线分发/响应构造全链。miss 一律回落下方全量链
+                // （字节已在游标，零额外 syscall）。读形态与读阶段一致：
+                // 快路径一次 poll 直取，Pending 再懒重臂 + biased select。
+                if const_scan_allowed {
+                    // 头段累积上限与全量链同口径：超限停止扫描交全量链
+                    // 按原语义报错（防恶意超长头在快扫侧无限攒 buf）
+                    let max_header_bytes = request_limits
+                        .map(|(header, _)| header)
+                        .unwrap_or_else(crate::global_config::ServerConfig::get_max_header_bytes)
+                        .min(crate::global_config::ServerConfig::get_max_header_bytes());
+                    let mut scan_hit: Option<(&'static [u8], &'static [u8], usize)> = None;
+                    let mut scan_closed = false;
+                    loop {
+                        let scanned = cursor.slice_from_pos();
+                        if let Some(head_end) = find_request_head_end(scanned) {
+                            if let Some((prefix, suffix)) = const_scan_match(scanned, head_end) {
+                                scan_hit = Some((prefix, suffix, head_end));
+                            }
+                            break;
+                        }
+                        if scanned.len() > max_header_bytes {
+                            // 超限未再见头段终点：回落全量链报错
+                            break;
+                        }
+                        // 阻塞读前冲刷红线：下一步 read 必阻塞，先冲掉批内
+                        // 待发响应（保写序）
+                        if batch.has_pending() && batch.flush(&mut stream).await.is_err() {
+                            scan_closed = true;
+                            break;
+                        }
+                        let outcome = {
+                            let rd = stream.read_into_vec(cursor.buf_mut());
+                            tokio::pin!(rd);
+                            let fast = std::future::poll_fn(|cx| match rd.as_mut().poll(cx) {
+                                std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
+                                std::task::Poll::Pending => std::task::Poll::Ready(None),
+                            })
+                            .await;
+                            match fast {
+                                Some(result) => match result {
+                                    Ok(n) => Ok(n),
+                                    Err(err) => Err(Some(err.to_string())),
+                                },
+                                None => {
+                                    // 读阶段超时懒重臂同款：距上次重臂不足
+                                    // SLACK 沿用现有 armed deadline
+                                    let now = tokio::time::Instant::now();
+                                    if now.saturating_duration_since(last_rearm)
+                                        >= (request_timeout / 4)
+                                            .min(std::time::Duration::from_secs(1))
+                                    {
+                                        request_read_sleep.as_mut().reset(now + request_timeout);
+                                        last_rearm = now;
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        result = &mut rd => match result {
+                                            Ok(n) => Ok(n),
+                                            Err(err) => Err(Some(err.to_string())),
+                                        },
+                                        _ = &mut request_read_sleep => Err(None),
+                                    }
+                                }
+                            }
+                        };
+                        match outcome {
+                            Ok(0) => {
+                                // EOF：游标无残留 = 空闲正常断连静默结束；
+                                // 半截头截断 = 全量链同款 400 + close
+                                if cursor.consumed_to_end(0) {
+                                    scan_closed = true;
+                                } else {
+                                    let mut res =
+                                        HttpResponse::bad_request("Bad Request");
+                                    res.add_header("Connection".into(), "close".into());
+                                    let _ = batch.flush(&mut stream).await;
+                                    let _ = res
+                                        .write_to_stream(
+                                            &mut stream,
+                                            CompressMode::None,
+                                            None,
+                                        )
+                                        .await;
+                                    scan_closed = true;
+                                }
+                                break;
+                            }
+                            Ok(_) => {}
+                            // 读错误/超时：读错误连接已死静默结束；超时与
+                            // 读阶段超时出口同款（冲批后静默结束，不回包）
+                            Err(_) => {
+                                if batch.has_pending() {
+                                    let _ = batch.flush(&mut stream).await;
+                                }
+                                scan_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if scan_closed {
+                        break;
+                    }
+                    if let Some((prefix, suffix, head_end)) = scan_hit {
+                        // 写出与静态模板写块同形（直写/入批按批态与残留
+                        // 判定；空后缀 = ultraspeed 形态整段静态直出，
+                        // 非空后缀补当前日期）
+                        let direct = !batch.has_pending() && cursor.consumed_to_end(head_end);
+                        tpl_scratch.clear();
+                        tpl_scratch.extend_from_slice(prefix);
+                        if !suffix.is_empty() {
+                            tpl_scratch.extend_from_slice(crate::full::now_http_date_bytes());
+                        }
+                        tpl_scratch.extend_from_slice(suffix);
+                        if direct {
+                            if stream.write_all(&tpl_scratch).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            match batch.queue_bytes(&tpl_scratch) {
+                                QueueOutcome::Queued => {
+                                    if batch.should_flush()
+                                        && batch.flush(&mut stream).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                QueueOutcome::Direct => {
+                                    if batch.flush(&mut stream).await.is_err() {
+                                        break;
+                                    }
+                                    if stream.write_all(&tpl_scratch).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        cursor.advance(head_end);
+                        continue;
+                    }
+                    // miss：落到下方全量读/解析（字节已在游标）
+                }
                 let outcome = {
                     let read = HttpRequest::from_stream_with_limits_into(
                         &mut cursor,
@@ -5973,6 +6507,7 @@ impl HttpServer {
         }
     }
 
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     fn per_core_enabled() -> bool {
         Self::per_core_enabled_with_default(!cfg!(debug_assertions))
     }
@@ -6617,6 +7152,7 @@ const H2C_PREFACE_LINE: &[u8] = b"PRI * HTTP/2.0";
 
 /// TLS handshake record 首字节（ClientHello 首字节恒 0x16；明文 HTTP
 /// 方法首字符均为 ASCII ≥ 0x21，理论零误判）
+#[cfg(feature = "tls")]
 const TLS_HANDSHAKE_FIRST_BYTE: u8 = 0x16;
 
 /// 统一 serve 入口每连接分流：清单含 Https* 备 TLS 路径——连接建立后
@@ -6821,6 +7357,28 @@ fn cert_gap_warnings(route_domains: &[&str], has_ip_site: bool, table: &CertTabl
         );
     }
     warns
+}
+
+#[cfg(test)]
+mod const_handler_stability_tests {
+    use super::*;
+
+    /// 常函数启动自检形态锚：恒定 thunk（两次调用同码同体）通过；
+    /// 状态码漂移 thunk（atomic 计数器）判不恒定。纯函数级测试，
+    /// 不触碰全局模板表；自检本身零 panic，失败仅表现为剔除快扫。
+    #[test]
+    fn const_handler_output_stable_gates() {
+        fn stable() -> crate::HttpResponse {
+            crate::HttpResponse::const_text("stable-body")
+        }
+        static DRIFT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        fn unstable() -> crate::HttpResponse {
+            let n = DRIFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::HttpResponse::const_text("stable-body").const_with_status(200 + n as u16)
+        }
+        assert!(const_handler_output_stable(stable));
+        assert!(!const_handler_output_stable(unstable));
+    }
 }
 
 #[cfg(test)]

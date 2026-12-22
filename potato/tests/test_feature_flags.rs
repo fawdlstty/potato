@@ -57,6 +57,9 @@ mod webdav_tests {
                     potato::HttpResponseBody::Data(data) => {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                     potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
                 };
                 if res.http_code == 200 {

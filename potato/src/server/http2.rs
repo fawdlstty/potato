@@ -414,6 +414,19 @@ async fn handle_h2_request(
                         .map_err(|e| anyhow::anyhow!("Failed to send data: {e}"))?;
                 }
             }
+            crate::HttpResponseBody::Static { data, .. } => {
+                // 静态体：Bytes::from_static 零拷贝直发（内容编译期固定）
+                if !data.is_empty() {
+                    let eos = res.trailers.is_empty();
+                    stream
+                        .send_data(bytes::Bytes::from_static(data), eos)
+                        .map_err(|e| anyhow::anyhow!("Failed to send data: {e}"))?;
+                } else if res.trailers.is_empty() {
+                    stream
+                        .send_data(bytes::Bytes::new(), true)
+                        .map_err(|e| anyhow::anyhow!("Failed to send data: {e}"))?;
+                }
+            }
             crate::HttpResponseBody::Stream(mut rx) => {
                 while let Some(chunk) = rx.recv().await {
                     if chunk.is_empty() {

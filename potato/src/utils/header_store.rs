@@ -91,6 +91,15 @@ impl ResponseHeaders {
         Self::default()
     }
 
+    /// const 构造（空头表）：`const fn` handler 的 const 兼容构造路径
+    pub const fn const_new() -> Self {
+        Self {
+            entries: Vec::new(),
+            std_idx: [0; STD_SLOTS],
+            std_mask: 0,
+        }
+    }
+
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             entries: Vec::with_capacity(cap),

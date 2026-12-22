@@ -173,6 +173,7 @@ impl DavClient {
         let code = res.http_code;
         let body = match res.body {
             HttpResponseBody::Data(data) => data.to_vec(),
+            HttpResponseBody::Static { data, .. } => data.to_vec(),
             HttpResponseBody::Stream(_) => Vec::new(),
         };
         Ok((code, body))
@@ -410,6 +411,7 @@ impl DavClient {
 fn response_text(res: &HttpResponse) -> String {
     match &res.body {
         HttpResponseBody::Data(data) => String::from_utf8_lossy(data).to_string(),
+        HttpResponseBody::Static { data, .. } => String::from_utf8_lossy(data).to_string(),
         HttpResponseBody::Stream(_) => String::new(),
     }
 }

@@ -219,6 +219,9 @@ impl SignalingClient {
         let resource_url = resolve_resource_url(endpoint_url, &resource_location);
         let answer_sdp = match &res.body {
             crate::HttpResponseBody::Data(data) => String::from_utf8_lossy(data).to_string(),
+            crate::HttpResponseBody::Static { data, .. } => {
+                String::from_utf8_lossy(data).to_string()
+            }
             crate::HttpResponseBody::Stream(_) => {
                 anyhow::bail!("{what}: answer body arrived as stream (not supported)")
             }

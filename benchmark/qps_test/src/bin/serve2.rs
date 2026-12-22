@@ -37,13 +37,13 @@ fn json(mut r: potato::HttpResponse) -> potato::HttpResponse {
 }
 
 #[potato::http_get("/")]
-fn wfb_index() -> potato::HttpResponse {
-    potato::HttpResponse::empty()
+const fn wfb_index() -> potato::HttpResponse {
+    potato::HttpResponse::const_empty()
 }
 
 #[potato::http_post("/user")]
-fn wfb_create_user() -> potato::HttpResponse {
-    potato::HttpResponse::empty()
+const fn wfb_create_user() -> potato::HttpResponse {
+    potato::HttpResponse::const_empty()
 }
 
 #[potato::http_get("/user/{id}")]

@@ -2,322 +2,220 @@
 
 高性能、简洁的 HTTP 框架，支持 HTTP/1.1、HTTP/2、HTTP/3，同时提供客户端与服务端能力。（用户要求，见 README）
 
-## 模块
+## 模块与 feature
 
-- `potato/`：框架主体 crate。服务端（HttpServer：HTTP/1.1 keep-alive + 流水线 + writev 合批响应、HTTP/2、HTTP/3）、客户端（get! 等宏）、WebSocket、TLS、OpenAPI、WebDAV、SSH 反向代理、ACME、WebRTC/WebTransport、会话缓存、限流限速等能力，经 feature 开关裁剪（default = std/websocket/openapi/tls，full 全开）。（AI 演绎，依据 Cargo.toml features 与 examples）
-- `potato-macro/`：过程宏 crate，提供 `#[http_get]` 等路由注解宏。（AI 演绎）
-- `examples/`：按编号排列的服务端/客户端示例集。（AI 演绎）
-- `docs/`：VuePress 2 文档站，`npm run docs:build` 构建，发布至 potato.fawdlstty.com。（AI 演绎）
-- `scripts/patch-vuepress-ssr-externals.cjs`：docs 构建链路补丁。@vuepress/bundler-webpack rc.30 的 SSR 打包只外置 `vue`，`@vue/*` 被内联成两份 Vue runtime：`useTemplateRef` 经 external 副本把 navbar 属性定义到内联副本的全局 `EMPTY_OBJ` 哨兵上，首页之后的每页 SSR 丢失 navbar 且每页刷 `Cannot redefine property: navbar`。本补丁把 SSR externals 扩为 `["vue", /^@vue\//]`，经 package.json postinstall 在装依赖后自动重放（上游 rc.33 未修，版本升级需重新确认）。（AI 演绎，修复主人报告的 docs:build 报错）
-- `benchmark/qps_test/`：压测实验台（独立 workspace）。`serve2 <potato|raw> <端口>` 起 potato/raw 双变体（raw 为零解析零分配参考锚；potato 变体支持 `POTATO_PER_CORE=1` 每核拓扑、`POTATO_TEMPLATE=1` 静态模板登记），`serve_{ntex,hyper,axum,actix,may}` 五对手方（potato/raw 18080/18082，对手方 18083~18087），`bench2 [端口] [连接数] [秒数] [depth]` 压测（Content-Length 精确分帧校验；env `BENCH_BIND_IP` 指定连接目标地址，WSL2 mirrored 下 roster 脚本默认走 docker0），`run_bench2.sh <对手方> <depth> [对数]` 微 ABBA 配对采集（结果 /tmp/potato_vs/pairs.csv），`run_ab2.sh` / `run_ab_bin.sh` 新旧二进制 ABBA 对比，`run_strace_d1.sh` syscall 定量，`analyze_pairs.py` 脏对剔除汇总。构建 `cd benchmark/qps_test && cargo build --release`（**plain profile**；实测 LTO=fat 使 potato d8 -10%/d1 -5% 而 actix 无感，属系统性负优化处方，已弃用）；服务端 taskset -c 0-11、客户端 taskset -c 12-19。（AI 演绎）
-- `fuzz/`：cargo-fuzz 模糊测试 crate，覆盖 HTTP/1.1 自研分帧状态机（请求头解析、完整分帧含 chunked body、响应解析）。断言内存安全（ASan）、消耗量不越界、帧边界可复现，并对齐 hyper 的走私防御语义：TE+CL 并存、重复/冲突/非纯数字 CL、重复 TE、非纯 chunked TE、1.1 多 Host 一律拒绝（请求响应两侧同口径）；flush 探测 `buf_holds_complete_request` 与真解析一致性也在断言内。零运行时代价，产物只存在于 fuzz 构建。（用户要求 + AI 演绎，2026-11-25）
-
-## 路径参数路由（/user/{id}）
-
-- 路由模板里 `{name}` 段按 handler 同名参数的类型自动解析，支持 String/bool/全部数值类型（`#[potato::http_get("/user/{id}")] async fn user(id: i64)`）；参数必须占满整段，编译期校验模板合法性（参数名与函数参数一一对应、无重复、无残缺括号），类型不匹配请求返回 400。（用户要求 + AI 演绎）
-- 匹配算法（对标 actix/axum 调研结论，效率优先）：静态路由走精确匹配表不变；动态路由 init 时一次性把模板拆成段存表（按段数分桶），请求期只做固定段 `==` 精确比较 + 参数段非空捕获，严禁正则（actix 动态路由编译正则是其最慢路径，130 路由 ~454µs vs matchit 2.45µs）。参数以原始路径字节区间存入 `req.url_path_params`（无 %xx 转义零拷贝），取值经 `req.path_param(name)`（String 参数返回 `Cow<str>`，仅含转义才分配解码；%2F 不切分段）。宏为每个路径参数生成专用提取代码（宏生成参数解析）。固定段精确命中优先于参数段（/user/admin 不被 /user/{id} 抢走）；HEAD 回退动态 GET；OPTIONS Allow 聚合动态方法；HTTP/1.1、HTTP/2、HTTP/3 共用同一分发。（AI 演绎，调研对标 actix-router/axum+matchit）
-- 无宏提取的路由（controller 等）也可通过 `req.path_param(name)` 手动取值；OpenAPI 文档把路径参数渲染为 `in: path` required 参数。（AI 演绎）
-
-## 域名路由（宏路由域名化，阶段 1：路由与宏）
-
-- 域名站点 = rust 原生 mod：`#[potato::domain("example1.com")] mod example1_com;` 标注 mod 声明即采纳，文件加载完全是 rustc 原生 mod 机制（`foo.rs` 单文件与 `foo/mod.rs` 目录两形态自动兼容，宏零文件探测零路径生成，展开物 = mod 原样转发 + `DomainSiteFlag` inventory 提交）；IP 站点 `#[domain(ip)]` 归类不写死具体 IP（Host 剥端口后为合法 IP 字面量即命中，IPv4/IPv6/方括号自动覆盖，未声明 ip 模块走共享路由兜底；多个 domain(ip) 收集期 panic）。（用户要求，todo_domain.md 十四版拍板）
-- 域内路由零标注自动归属：路由注册物携带声明处模块路径（`module_path!()`，宏生成），与 DomainSiteFlag 模块路径按 `::` 段前缀匹配即归属该域名（域内子文件经模块路径段天然命中）；显式 `domain = "..."` 参数 > 模块归属，冲突收集期 warn 以显式为准；单路由跨域用路由宏 `domain = "..."` 参数（支持 `*.x` 单层通配，与 use_vhost 匹配规则一致），不声明 domain = 全域共享（现状语义不变）；serve 自动装配无手挂入口。（用户要求 + AI 演绎）
-- 请求分发分层：Host 剥端口 + 大小写不敏感 → 域精确表 → 域通配表（`*.x` 单层）→ IP 站点表 → 全局共享表；每层内完成完整方法语义（精确/动态命中、HEAD→GET 回退、OPTIONS Allow 聚合）未命中才落下一层；域表为空时短路直达全局表——无域名路由的项目行为与开销与特性加入前一致。域内可见「本域路由 + 共享路由」，其他域路由不可见；无 Host 请求视为未命中（HTTP/1.1 缺 Host 在解析期即 400，HTTP/1.0/h2 无 :authority 才达分发）；h1/h2/h3 同一套域表（h2/h3 `:authority` 归一进 Host）；vhost 内外层查同一套域表，组内可见性口径一致。（AI 演绎）
-- `req.domain()` 访问器返回去端口 + IPv6 方括号归一后的 Host 匹配键（IP 直连请求返回实际 IP 字面量）；带 domain 的路由不参与静态模板自动登记，挂 vhost 的实例不命中模板快路径（防按 url_path 全局命中绕过域名分流）。（AI 演绎）
-- lite（no_std）无域名能力：`domain = "..."` 参数与 `#[domain]` mod 声明显式吞掉/原样转发；OpenAPI 零影响（domain/module 不进 RequestHandlerFlagDoc）。证书（cert()/SNI 选证）与 serve([Proto::...]) 统一入口为阶段 2 范围。（AI 演绎）
-
-## 证书与协议入口（阶段 2：证书面与 serve 统一入口）
-
-- `server.cert(hosts, cert_path, key_path)` 前置登记 PEM 文件证书（域名即 SNI 匹配键），`server.serve([Proto::...])` 枚举直写协议清单并启动——Http1=明文 h1 / Https1=TLS h1 / Http2=明文 h2c / Https2=TLS h2 / Http3=QUIC，显式编码安全属性、任意组合自由定义。（用户要求，todo_domain.md 十四版拍板）
-- hosts 形态：单域名 / 域名数组（一张多 SAN）/ `*.x` 通配 / `"*"` 默认证书；每张证书必须带域名（SNI 键），多张多次 cert() 共存，同域名集再次登记即换新；`"*"` 特指默认证书（SNI 未命中与无 SNI/IP 直连回落，缺省第一张兼默认；`*` 至多一次重复报错）；hosts 元素为 IP 字面量启动报错（IP 直连不发 SNI，IP 键必死，且写死 IP 违背 DHCP 换址/换机自适应——IP 直连证书走 `cert("*", ...)`，证书文件含 IP SAN 用户自备）。（用户要求 + AI 演绎）
-- SNI 选证：有 SNI → 精确匹配（大小写不敏感）→ 通配匹配（`*.x` 单层）→ 默认证书 → 表内第一张兜底；无 SNI → 默认证书 → 第一张。证书表为内部实现（`RwLock<Arc<CertTable>>` 整表快照，无公开 CertStore 类型）：resolve 读快照，换新/续期/文件重载整表替换，在途连接不受影响、新握手取新表。（AI 演绎，形态为用户拍板）
-- 证书来源三通道：`cert()` PEM 文件 / `cert_bytes(hosts, cert_pem, key_pem)` 内存注入（同域换新）/ `cert_acme(domains, email)` ACME 组（serve 内自动执行：创建账户 + 绑 80 口 HTTP-01 挑战 listener 一次应答全部组 + 首签/加载既有证书 + 续期循环，续期完成表替换；仅 HTTP-01，通配域名启动报错提示走手动通道）；`watch_certs(bool)` 文件热重载开关（mtime 轮询 1s，默认关，零新依赖）。（用户要求，todo_domain.md 需求 8/11 拍板形态）
-- serve 启动期校验：空清单报错；清单含 Https1/Https2 而证书未设（表空且无 ACME 组）报错提示先 cert()；全明文清单 + 证书已设 warn 证书闲置；路由域名集（domain 参数 + 域名站点声明 + IP 站点）与证书表一致性检查——路由域名无精确/通配覆盖 warn 不阻断，IP 站点 warn 注明「IP 无 SNI，走默认证书」，反向（证书有路由无）不告警。（用户要求，todo_domain.md 需求 13）
-- TCP 同端口混跑按连接首字节嗅探分流：peek 首 1 字节 `0x16`（TLS ClientHello）→ TLS 握手后按 ALPN 分派（复用 handle_http2_connection 公共入口；ALPN 按 Https* 子集推导：Https1+Https2→["h2","http/1.1"]、仅 Https2→["h2"]、仅 Https1→None）；明文缓冲读首行匹配 h2c preface `PRI * HTTP/2.0` → h2c，其余 → h1，已读字节 WithPreRead 包装回放不丢；单协议清单直派快路径（字节级行为与既有单协议入口一致）；三种 TCP 拓扑（per-core/dispatched/共享监听）连接闭包统一指向分流器。（AI 演绎，嗅探形态为用户拍板）
-- Http3 同端口 UDP 并跑（独立 task）：证书表非空走 resolver 选证（quinn_server_config_from_resolver 变体），无证书 rcgen 自签名兜底（QUIC 必加密，客户端需跳过校验）；停机协同挂主入口收拢流程（TCP 侧停机后 close endpoint → wait_idle）。（用户要求形态 + AI 演绎）
-- 既有 serve_http/serve_https/serve_http2(_without_encrypt)/serve_http3(_without_encrypt)/serve_acme(_with_opts)/serve_tunnel 入口族一律不动（处置方式待拍板项），统一入口与它们并存。（用户要求）
-
-## TechEmpower 测评接入（benchmark/techempower/）
-
-- 目的：以 TechEmpower FrameworkBenchmarks（TFB）标准规格评测 potato。（用户要求，2026-11-25）
-- 内容：该目录与 TFB 官方仓库 `frameworks/Rust/potato/` 一一对应，含 `benchmark_config.json`（json + plaintext 两个测试，database=None）、`potato.dockerfile`、TFB 应用（`/json`、`/plaintext` 端点）与 README。官方验证要求：/plaintext 响应体精确为 "Hello, World!"（text/plain），/json 响应体精确为 `{"message":"Hello, World!"}`（application/json），且支持 keep-alive、流水线与高并发；potato 默认响应头自带 Date/Server/Connection 满足要求。（AI 演绎，规格依据 TFB 官方源码 metadata.py 与 actix 模板）
-- 只实现 json 与 plaintext 两类测试；数据库类测试（db/queries/fortunes/updates/cached-queries）未实现。（AI 演绎：potato 无数据库依赖）
-- 本地验证方式：`benchmark/techempower` 下 `cargo run --release -- [端口]` 起服务，curl 检查响应头与响应体，`cd benchmark && cargo run --release -- bench` 压测；Git Bash 下需 `MSYS_NO_PATHCONV=1` 前缀避免路径参数被改写。（AI 演绎）
-- 2026-11-25 本机参考分值（单机自压，128 连接 × 5000 请求）：plaintext ≈ 7.58 万 qps，json ≈ 7.72 万 qps。仅作参考，不代表 TFB 官方分值。（AI 演绎）
-
-## d1 热路径性能（追平 actix/ntex）
-
-- 目标与授权：ratio.md 显示 depth=1 无流水线下 potato 距 actix/ntex 有明显差距，主人下令追平并授权必要的 API break。（用户要求，2026-11-26）
-- 头存储平铺化：请求/响应头表从 FxHashMap 迁移为平铺插入序向量（`potato/src/utils/header_store.rs` 的 RequestHeaders/ResponseHeaders，典型 2~10 项线性扫描优于哈希）；`HttpRequest::headers` / `HttpResponse::headers` 公开字段类型随之变更（API break），公开方法面同名同语义。响应头序列化顺序由哈希随机序变为确定的插入序（HTTP 头序无语义约束，fuzz 断言已同步）。（用户要求授权 break + AI 演绎实现）
-- 头值字符串 Arc 后端化：请求侧头值/请求体等原用 hipstr Rc 后端（LocalHipStr/LocalHipByt，非原子引用计数），曾靠 `unsafe impl Send/Sync for HttpRequest` 承重；hipstr 0.8.1 收紧该不健全 Send 后（Cargo.lock 不入库、CI 每次重新解析依赖才暴露），全部改用 Arc 后端（HipStr/HipByt，原子引用计数）——HttpRequest 自动获得 Send+Sync，unsafe 断言删除，macro 生成代码/示例/测试的查询键同步改 `potato::hipstr::HipStr`。（AI 演绎，修复 CI 编译失败）
-- 响应标准头位掩码：ResponseHeaders 内置 10 个标准头槽位（std_mask/std_idx），Date/Server/Connection/Content-Type/Pragma/Cache-Control/Content-Encoding/Trailer/Content-Length/Transfer-Encoding 的 get/insert 掩码命中直达下标；调用点零改动，d1/d8 双受益。（AI 演绎）
-- keep-alive 读超时懒重臂：每连接一根 Sleep，距上次重臂 ≥ SLACK（min(timeout/4, 1s)）才 reset；空闲关闭语义由「timeout 整」放宽为「timeout-SLACK ~ timeout」。Sleep 已触发时重臂条件必然成立，不会误杀活跃连接。（AI 演绎）
-- 请求特判头判别值分派：解析期每头单次 HeaderItem 判别值分派，替代 Content-Length/Transfer-Encoding/Host/Expect 逐头最多 4 次大小写不敏感字符串比较；拒绝与合并语义不变。（AI 演绎）
-- 读路径零拷贝零清零：请求读取经 `HttpStream::read_into_vec` 直读连接缓冲备用容量（省每请求 4KB 栈缓冲清零与中转 memcpy）；空缓冲跳过解析调用（httparse 对空输入必然 Partial，省一次 48 槽头数组初始化）；头区大小校验单点化（解析函数内部承担，连接循环顶同款重复检查删除）。（AI 演绎）
-- d8 批合并 piece 池化：ResponseBatcher 序列化经 `HttpResponse::as_bytes_into`（与公开 `as_bytes` 同源同字节序，仅目标缓冲由调用方提供）写入 flush 后回收的复用缓冲，免每响应一次序列化堆分配；线上字节形态不变。曾试验的文本构造器 `Into<Cow<'static, str>>` 收紧（API break）实测仅 ~0.6%（噪声级）已还原为 `Into<String>`。（AI 演绎；注：分项增益 d8 +12.7%/d1 +3.9% 为 fat-profile 时代读数，2026-11-26 下午 plain 口径新旧 ABBA 复测工作树整体 vs 0.4.7 ≈持平）
-- 每核 current-thread 拓扑（方案A，全入口 release 默认启用，默认中央 accept 分发形态）：N 个工作线程各持独立 current-thread runtime，连接终身单线程亲和（无工作窃取与跨线程唤醒，线程本地池命中率 100%）；TLS 握手与 h2 连接处理落 worker 本地后台任务（accept 不被握手阻塞）。连接分配默认走「单 listener + 专用 accept 线程 round-robin 均衡分发」（serve_per_core_dispatched，全平台统一实现，无 SO_REUSEPORT 依赖）；`POTATO_PER_CORE_BALANCED=0` 退回 SO_REUSEPORT 形态（内核四元组哈希分配，忙闲不均风险：实测 64 连接 20 worker 6 个全空闲、最忙/中位 2.6 倍）。plain h1（serve_http）2026-12-16 起 release 默认启用每核拓扑——2026-12-09「plain h1 默认共享」的结论被推翻：闭环压测的吞吐上限在每请求唤醒延迟链而非服务端 CPU 饱和（per-core CPU/req 略高但吞吐更高），本机 20 核 d1 同二进制 env ABBA 分发形态 vs 共监听 +9.0%/+19.0%/+70.7%（64/256/512 连接中位），vs 榜首 may_minihttp WFB 同形 +5.8%/+18.0%/+11.6%（此前共享形态落后 may 6.7%；注意该组为 20 核不钉核读数——WFB 同款钉 4 核形态下对 may 64/256c 为 0.90/0.89 仍落后，见榜单节环境偏差条目）；vs SO_REUSEPORT 形态 ±3% 带内等效，分发形态凭无哈希偏斜风险与全平台统一胜出为默认。debug 构建默认共享监听便于调试；`POTATO_PER_CORE` 显式覆盖所有入口（=0 关闭、其余值含 =1 开启）。停机语义：serve future 被丢弃时 watch 发送端释放，worker 随之退出（测试钉死）；绑定失败回 Err。边界：h3（QUIC/UDP）与 acme（动态 acceptor）仍走共享拓扑；accept 错误时线程退出。公开 API 零变化。（AI 演绎，2026-12-16 榜单调查后修订默认）
-- Windows per-core 拓扑（与 Linux 统一实现）：分发形态 serve_per_core_dispatched 为全平台唯一分发实现（单 listener + 专用 accept 线程 round-robin 分发到 N 个 per-core current-thread runtime，连接终身单线程），http1/https/http2/h2c 四入口 per-core 启用时统一走此形态；环回 listener bind 前附加 SIO_LOOPBACK_FAST_PATH（Win8+，失败静默）。停机/退出计数语义各平台对齐。ABBA 实证 Windows 口径 vs actix d1 1.30→0.99、d8 1.21→0.90，vs ntex d1 1.27→0.95、d8 1.11→0.84（各 3/3 同向）。（AI 演绎，主人指令「找到 Windows 口径落后原因并尽可能修复」；2026-12-16 实现与 Linux 统一）
-- per-core 内核协同开关（实验）：`POTATO_PER_CORE_PIN=1` 启用——worker 线程经 sched_setaffinity 绑到进程可用核列表第 worker_idx 核（读掩码映射，taskset 段位下正确），listener 经 SO_INCOMING_CPU 把 RX 软中断定向同核；系统调用失败或平台不支持静默不启用。WSL2 环回 ABBA 实测无效果（loopback 不经物理 NIC 中断路由），默认关，物理网卡生产环境有效性待复测。（AI 演绎）
-- 静态响应模板快路径（方案C）：`potato::register_static_template(path, method, body)` 登记后，命中门控（GET、keep-alive、无压缩协商、无请求体）的请求跳过管线分发/响应构造/序列化，直接写预构造字节（Date 按秒刷新）；未登记时原子开关短路零开销。模板字节按秒刷新：已构建 pieces 表（Date 前缀/后缀泄漏驻留）稳态走读锁快速路径直查（借鉴 apex 零分配查表；此前稳态命中也拿写锁，per-core 多 worker 逐请求写锁 CAS 是 d8 热路径共享竞争点，ABBA d8 +7.6%）。宏自动登记（方案C 自动化）：`#[http_get]` 修饰的零参同步 `-> &'static str` 且函数体为单一字符串字面量或 const/static 别名裸路径（`{ BODY }` 形态，加宽后 const 别名同样命中——此前 const 别名静默不登记导致默认形态从未命中模板，是 2026-11-27 之前"模板剩余收益缩水"结论的测量假象根源）的 handler，路由宏展开期自动经 inventory 提交 `StaticTemplateFlag`，服务开始时收集进模板表，用户零配置获得快路径；连接级守卫 `PipeContext::allows_static_templates`（仅默认管线形态——无 CORS/预处理/后处理等附加管线项——允许命中）把「绕过管线项」风险变成硬保证，带管线项实例自动不命中。语义无损：命中模板的响应字节与正常路径一致；bare path 体类型为 `&'static str` 必为 const/static 项，静态初始化必然合法，零破坏。加宽+默认化后 serve2 /hello 口径同二进制 ABBA（vs 未命中旧形态）d1 +9.9%/d8 +11.6%（4/4 干净对全同向）。（AI 演绎，主人指令"全部落实"拍板自动化；钉测 test_static_template_auto.rs 钉收集/命中/守卫/const 别名四环节）
-- 连接任务按 server 隔离与停机 drain：连接/握手任务集、活跃连接计数与 drain 通知随 `PipeContext`（server 实例）隔离（`ConnectionScope`），`drain_connections` 宽限等待后仅 abort 本 server 的任务——同进程多 server 并存时停机互不影响对方在途连接；连接配额（max_connections）随之按 server 各自计数。（用户拍板按 server 隔离，AI 演绎实现）
-- d8 序列化直写化：`as_bytes_into` 的 8 处 `write!` 全部替换为常量前缀 `extend_from_slice` + `u64_ascii_str` 手写整数（新增 `push_header_line_bytes!`/`push_header_kv_bytes!` 两个 Vec<u8> 版宏），version 非 HTTP/1.1 保留 write! 通用分支；压缩分支字节形态由新增单测钉死。同码同窗 ABBA d8 +4.6%。（AI 演绎）
-- d8 连续批缓冲：ResponseBatcher 由「每响应独立 piece（回收池）+ flush 多段 writev（IoSlice transmute 生存期改写）」改为「单连续复用缓冲 `buf`：as_bytes_into 追加直写尾部，flush 单次 `write_all` 后 clear 保容量」；响应计数上限防极端小响应拖长批。省 IoSlice 组装（含 unsafe 生存期改写）、内核 iovec 逐段遍历与池管理，系统调用数不变（每批一次）、零新增拷贝；两轮换序 ABBA 读数矛盾（合并均值微弱正漂移）= 无回归证据，整套 unsafe/池复杂度删除。此前的 d8 flush 零分配（IoSlice 复用缓冲 d8 +1.5%）与批合并 piece 池化（d8 +12.7% fat 口径）被本形态吸收替代。（AI 演绎）
-- 请求特判头解析期缓存：HttpRequest 增 5 个 crate 内私有缓存字段（Accept-Encoding/Connection/Content-Length/Transfer-Encoding/Expect），解析循环分派分支顺手填缓存，5 个 getter 先读缓存、None 回落原头表扫描；头表 last-wins 同步、Expect 多段合并/TE 多段/CL 溢出一律回落，公开 API 零变化。同码同窗 ABBA d1 +4.6%/d8 +1.8%。（AI 演绎）
-- Date 秒戳全局缓存：后台线程每 250ms 刷新全局 AtomicU64 秒戳（初始化即同步写一次防 1970 空窗），`default_headers` 与 `now_http_date_bytes` 读原子免每响应 SystemTime::now（vDSO ~50-60ns/响应；微基准原语证据：原子 load ≈0.003ns）；HTTP Date 本就秒粒度，滞后 ≤250ms。（AI 演绎）
-- 响应 `get_header` 零分配：头表 get 本身大小写不敏感（标准头槽位掩码直达 + eq_ignore_ascii_case 线性扫描），此前先 `http_std_case()` 构造规范键 String 纯属每次调用一次堆分配（depth=1 每响应 2 次调用 = 每请求 3 次 malloc/realloc，实验台 POTATO_ALLOC_LOG=3 分配采样回溯实锤）；直传原始键后普通管线每请求分配 4.2→1.03 次（剩 handler String 构造 1 次，属 `impl Into<String>` 构造器固有），/pipe 口径 ABBA d1 +1.7%（4/4 干净对），/hello 口径 d1 持平/d8 +9.6%（两窗同向，机制为源码变更的布局/内联副作用）。（AI 演绎，实验台采样回溯定位）
-- apex（xdearboy/apex，C 零分配 thread-per-core 微框架）纳入跨框架比对：roster 第三对手方（`run_roster.sh apex`，C 外部进程 `~/tmp/potato_vs/apex-bench/apex_bench` 独立编译，/hello body 对齐 "Hello, World!"；apex 默认响应头更少——无 Date/Content-Type——字节不对齐属框架默认形态差异）。其可借鉴点（EPOLLET/SO_REUSEPORT/thread-per-core/绑核/零分配/连续缓冲写批/timer 惰性重臂）potato 均已有对应实现；代码级借鉴产出为模板 pieces 读锁快速路径（见上，后进一步无锁化）。2026-11-28 二进制随旧环境丢失后自 v1.4.0 main 重建：本地 C 编译（luajit/nghttp2 apt 装包，WasmEdge/ngtcp2 无源以 no-op 桩替代，bench 不触及），两处测量补丁对齐正本口径（keepalive_requests 默认 1000 上限解除——上游新增默认致每连接 1000 请求即断连；worker ×3 过订阅启发式恢复 1:1 thread-per-core），响应字节 90B 不变。（AI 演绎）
-- d8 vs apex 引擎残差定案与三处微优化（2026-11-28）：strace 实证 d8 下两边 syscall 构成完全一致（每 8 请求批各 1 recvfrom + 1 sendto），perf 实证残差全部在用户态 CPU（potato 1.48µs/req vs apex 0.82µs；内核侧两侧打平）。落地三处零语义变更优化：模板 pieces 查表由 RwLock 改为「不可变泄漏快照 + AtomicPtr 发布锁 double-check」无锁直查（稳态每请求一次 Acquire 原子读）；`HttpConnection::from_str` 单 token 快路径（无逗号免 split 迭代器，语义与多 token 循环一致）；Expect 缺席（解析期缓存 Some(false)）时跳过 async `process_expect_header` 调用胶水。WSL2 同窗顺序 roster 终审：d8 ultraspeed vs apex 1.08 → 0.88（反超 12%，6/6 干净对同向）、d1 0.94；新旧二进制同窗对比 d1 +13~15% / d8 +15~23%；全量测试 + nightly clippy + MSRV 零回归。默认口径剩余差距 = 响应字节形态（203B vs 90B），属框架默认形态差异非引擎。（AI 演绎）
-- ultraspeed 极简头模式（opt-in）：`HttpServer::ultraspeed(true)` 或全局 `potato::ServerConfig::set_ultraspeed(true)` 开启后，响应默认头一律不发（Date/Server/Connection/Content-Type/Pragma/Cache-Control 全部不发，2026-12-09 起 Connection 也不发——HTTP/1.1 默认持久连接无需回显 keep-alive，Connection: close 由连接循环在非持久连接上补写；HTTP/1.0 keep-alive 客户端降级为非持久属功能降级非错误），线上形态收敛为「状态行 + Content-Length + body」；handler 里显式 `add_header`/`append_header` 的头不受影响。设置须发生在服务开始前：响应构造与静态模板快路径按首次构建时刻的开关状态固化字节形态（模板无 Date 头时整段字节全静态直出，免秒级 Date 补插），中途翻转只影响此后新构建的响应。实验台 serve2 的 potato 变体在源码里直接调用 `server.ultraspeed(true)` 固定启用，不走环境变量（2026-11-28 主人要求；跑分口径一律 ultraspeed，ratio.md 同）。（用户要求 + AI 演绎实现）
-- httparse 头数组连接级复用：每请求解析的 `[EMPTY_HEADER; 48]`（~1.5KB）由连接循环持有，解析链路收 `&mut [httparse::Header<'static>]`（体内协变缩短，httparse 1.10 保证槽按 MaybeUninit 对待、解析后收缩切片），跨请求免重复初始化；垃圾槽误判防护由已解析头数界定 + 钉测（垃圾槽 vs 干净槽解析等价）。同码同窗 ABBA d8 +11.3%（5/5 对正向）、d1 带内。（AI 演绎）
-- d8 游标化消费缓冲：连接循环 `(buf, read_pos)` 收敛为 `HttpBufCursor`（advance 统一推进、残留耗尽 clear 保容量、超 16KB 水位一次 drain），流水线每请求的残留 memmove（copy_within，d8 平均 ~250B/请求）消失；直写判定改 `consumed_to_end(n)`。同码同窗 ABBA d1 +0.1%/d8 +0.5%（带内正漂移，无回归）。（AI 演绎）
-- 先解析后 flush（内嵌冲刷点）：连接循环顶 `buf_holds_complete_request` 探测守卫删除，flush 时机内嵌进读阶段——`from_stream_impl_into` 增加 `Option<&mut ResponseBatcher>` 参数（公开入口传 None），解析 Partial 需阻塞读前、100-Continue 插写前、chunked/body 补读前各设冲刷点（`flush_pending_before_read`，批空零成本）；超时出口补冲刷；`buf_holds_complete_request` 函数保留供 fuzz 钉探测/真解析一致性。半截请求第一响应先冲出由 `test_pipeline_flush.rs` 钉死（死锁红线锚点）。同码同窗 ABBA d8 +3.5~3.7%/d1 持平。（AI 演绎）
-- 量测环境（本机事实）：本机原生 Linux，127/8 环回 RTT ~32µs 可直测；实验台 `benchmark/qps_test/`（服务端 12 线程绑 0-11，客户端 bench2 8 线程绑 12-19，128 连接，depth=1/8 两档；TLS 支路 `serve2 potato-tls` + `bench2 BENCH_TLS=1` + `run_tls_ab.sh`；对手方 TLS 入口 `serve_actix tls` / `serve_ntex tls`（rustls 0.23 单栈，证书与 potato 共用 /tmp/potato_tls_bench/），TLS roster 采集 `run_tls_roster.sh`；apex 对手方 `run_roster.sh apex`，外部 C 进程见上）；roster 第四对手方 `base`（serve2_base 基线快照，`SERVER_ENV`/`SERVER_ENV_R` 分别注入 P/R 侧 env，新旧二进制同窗顺序配对裁决专用——并发双服务端 ABBA 在脏窗下读数自相矛盾不可作数）。bench2 第 5 参数可选请求路径（默认 /hello，/pipe = potato 普通管线通道：serve2 增 `-> String` handler 不命中模板），`run_ab_bin.sh` 配 `BENCH_PATH` 环境变量同款。serve2 分配观测升级：`POTATO_ALLOC_LOG=1` 计数（原样）、=2 尺寸直方图逐桶 delta、=3 分配采样回溯（每 65536 次分配抓一栈，日志线程聚合打印 top 签名，热路径分配调用点定位工具）。绝对 QPS 跨会话漂移大（桌面噪声分钟级断崖），新旧对比必须同会话双二进制 ABBA（`run_ab2.sh`），跨会话只可比率、raw/hyper 视作不动锚；跑分前先查 `pgrep cc1` 与 load1（他任务编译风暴会污染窗口）并 `ps aux` 查孤儿（serve2/serve_actix/serve_ntex/apex_bench/bench2；sudo nice 起的 root 属主服务端非 sudo pkill 杀不掉，roster 脚本 pkill 已全换 killx sudo 兜底——2026-11-28 孤儿 spin 污染 load 43 实证），且清场脚本必须按二进制名逐个 pkill（serve2_047 孤儿污染实证）；晚间桌面负载窗口会系统性抬高 d1 比率（roster 须配 base 快照同窗判决实验区分漂移与回归，正本数字只在安静窗口采）；大改动去留必须同窗直接 ABBA 终审，阶梯级间读数不可作数（2026-11-26 先解析后 flush 项假读数反转案例）。正本采集环境为原生 Linux（127/8 环回 RTT ~32µs）；WSL2 mirrored 模式劫持 127/8 环回（2026-11-28 实测 RTT ~700µs，docker0 ~260µs）绝对值不可比且 d1 区分度压缩，跑分一律走 docker0（bench2/roster 脚本 `BENCH_BIND_IP`，默认 `172.17.0.1`，原生 Linux 显式 `=127.0.0.1` 恢复环回）。（AI 演绎）
-- PGO 构建处方（实测不采纳为默认）：llvm-tools 已装，手动 generate→train→use 流程（`RUSTFLAGS="-Cprofile-generate=..."` 构建 → 训练流量 `LLVM_PROFILE_FILE="...%c.profraw"` 连续同步模式采集 d1/d8//pipe → llvm-profdata merge → `-Cprofile-use=...` 重建；训练进程需连续模式，SIGTERM 不走 atexit 不落盘）。同源码 ABBA 实测 hello 型负载无实信号（d1 -0.9% 带内、d8 方向混乱），hello 型分支几乎全可预测 PGO 无从发挥；保留为官方榜单/真实业务接入时的构建选项。（AI 演绎）
-
-- 空闲 keep-alive 断连静默化：请求首字节前 EOF（keep-alive 空闲正常关闭、连接后未发数据即断）不再记 `[potato] request parse error` 日志也不回 400，连接静默结束；半截请求/半截 body 的截断仍按错误记日志回 4xx。起因：The Benchmarker 规范要求测量期禁日志，此前每个正常断连刷一行 stderr。（用户要求修复，AI 演绎实现）
-
-## gRPC / gRPC-Web（potato-build 编译期生成）
-
-- 定位：gRPC 与 gRPC-Web 服务端 + 客户端，与同端口普通 HTTP 路由共存——分发只认注册路径表（`/package.Service/Method` 精确匹配），content-type 非 grpc 家族或路径未注册一律回落普通管线。（用户要求）
-- 与 tonic 差异四点：well-known types 一概映射原生 Rust 类型（Timestamp→SystemTime、StringValue→Option\<T>、Empty→无参/`()`、Struct/Value→serde_json 等，不生成包装 struct）；非流式参数全打散（请求消息顶层字段逐个成参数，客户端服务端对称，返回值不打散）；生成 Controller 风格 trait 接口、禁止全局函数（服务端=用户 struct 实现，客户端=`GreeterClient` 实现同一 trait 可 mock）；实现内 `self.grpc_ctx()` 取客户端 IP/metadata/grpc-timeout/传输形态（task-local 注入，绕过分发直调 panic）。（用户要求）
-- 组件：`potato-build/`（零依赖编译期 crate，proto3 自研解析器 + 自研编解码生成，build.rs 调用写 `$OUT_DIR/potato_grpc.rs` 经 include!，生成代码只引用 potato grpc feature）；运行时并入 potato `grpc` 模块（Status/帧/Streaming/GrpcContext/分发注册/serve_http2_without_encrypt）；宏 `#[potato::grpc(构造表达式)]` 在 potato-macro，展开物=GrpcCtxAccess 挂载+GrpcDispatch 包装（Arc 单例、全链路唯一装箱）+inventory 注册（构造表达式经 LazyLock 延迟到首次请求）。（用户拍板运行时并入 + AI 演绎）
-- 打散细节：一层打散不递归；implicit 剥壳 unwrap_or_default、optional/oneof 保 Option（oneof 按成员枚举单参数）；serde rename 为 proto 原始字段名；消息字段统一 Option presence；嵌套 message 生成嵌套 mod；server-streaming 返回 `Streaming<T>`（= tokio `mpsc::Receiver<potato::grpc::Result<T>>` 类型别名，零自定义类型；`tokio::sync::mpsc::channel` 构造，`potato::grpc::map_decode` 逐项编解码；`GrpcResponse::Stream` 同样直持 Receiver）。返回值一概单类型参数 `potato::grpc::Result<T>`（`Err` 即 Status；非 Status 错误仍写全形 `std::result::Result<T, E>`）。client-streaming/bidi 双侧已落地（第三期）：生成器识别 `stream` 入参生成 `Streaming<T>` 参数形态，运行时 `GrpcDispatch::dispatch_streaming` + h2 增量泵（flow control/字节上限/request_timeout 与 unary 同构），h1/gRPC-Web 分支同享。（用户要求 + AI 演绎）
-- 传输：5 字节前缀帧（flag bit0=压缩标记，逐消息 gzip、空消息不压缩）；h2 trailers + gRPC-Web h1 `0x80` trailer 帧；gRPC-Web text（base64）unary 响应整帧序列整体编码、流式逐帧；请求侧 text 形态统一经 `normalize_text_body` 归一（整帧序列 base64 主形态优先，失败再逐帧解码载荷重建的兼容形态；h1/h2 的 unary 与 client-streaming 共用，载荷保持原始字节不二次解码），归一失败=协议层畸形回 INTERNAL 不回落普通管线（路径已命中注册表）；`+json` codec 的 server-streaming 响应此前恒 proto 编码，已改 codec 感知（转码 REST 流式共用本路径）；`serve_http2_without_encrypt()` 明文 h2 入口与 serve_http2 共用拦截点。（AI 演绎，规范依据 gRPC/gRPC-Web 协议说明）
-- CORS 语义：h1 侧预检（OPTIONS+Origin+ACRM 经 dispatch_once 的 cors_preflight 204/403）与实际响应头（apply_cors_headers）沿用普通管线；gRPC-Web over h2 浏览器跨域补齐——拦截层按请求 Origin + 服务端 use_cors 配置取 `grpc_web_cors_header_pairs` 注入响应头（unary/streaming/client-streaming 与 trailers-only 错误形态全覆盖），原生 gRPC（application/grpc）不注入（无浏览器跨域概念），无 Origin/无配置/Origin 不在列表时零注入；`CorsConfig::origin="*"` + `credentials=true` 时按 CORS 规范镜像请求 Origin 而非回 `*`（与 tower-http allow_origin(Any)+allow_credentials(true) 语义一致），无凭据时照旧回 `*`；`headers`/`expose_headers` 配 `"*"` 即表达 tower-http Any 三件套。回归：test_grpc_client_protocols.rs（h2 grpc-web 带/无 Origin、原生 gRPC 不受影响、凭据态镜像）。（AI 演绎，restore_service 迁移补能力诉求）
-- 客户端：`GreeterClient::connect(url)`（http:// = h2c、https:// = TLS+ALPN，同步惰性连接）；`with_metadata` 调用级链式、`set_default_metadata` 客户端级；帧压缩按帧标志位解压（与 grpc-encoding 头双保险）。gRPC-Web 客户端 `GrpcWebClient::connect` 同样双形态（http:// h1、https:// TLS h1）。（用户要求 + AI 演绎）
-- gRPC-JSON Transcoding（`google.api.http` 注解，`grpc` feature）：rpc 加 `option (google.api.http) = { get/post/put/patch/delete: "模板" body: "选择器" additional_bindings {...} }` 即自动暴露 REST+JSON 接口——potato-build 解析注解生成 trait 关联常量 `GRPC_TRANSCODING`（静态 `TranscodingRule` 表：HTTP 方法/URI 模板/dotted 路径/body 选择器/请求消息描述符树，`#[potato::grpc]` 宏随 inventory 一并注册；client-streaming 方法带注解构建期报错），无注解服务空表零开销；拦截点在 gRPC 层最前置（h1 try_handle_h1 / h2 try_handle_h2 + http2 拦截门按方法+路径廉价预判放行），命中即接管（任意 HTTP 方法与 content-type），未命中交还 gRPC-Web/Connect/普通管线。模板语义：`{var}`/`{var=*}`/`{var=**}`/裸 `**`/点分段嵌套 `{profile.book.name}`/末段 `:verb` 自定义动词（`{var}:verb` 捕获值剥后缀），变量值 percent-decode；body 选择器 `""`=全 query、`"*"`=整包 JSON（出现 query 即 INVALID_ARGUMENT）、字段路径=该字段 JSON 形态其余走 query；query 参数按字段类型化（i64/u64 canonical 字符串、bool 收 true/false/1/0、repeated 同名聚合数组、未知参数严格拒绝、Message/Opaque 拒绝绑定）；组装为 canonical JSON 走 `MessageCodec::Json` 复用既有分发。响应：unary=200+canonical JSON；server-streaming=换行分隔 JSON；错误=Google 风格 JSON（`code` 数字/`status` 大写码名/`message`）+ HTTP 状态映射（NOT_FOUND→404、INVALID_ARGUMENT→400、DEADLINE_EXCEEDED→504 等 Connect 同表）；路径命中方法不符=405；无变量模板与已注册 HTTP 精确路由同名启动期 panic（防静默遮蔽），动态模板以转码优先运行；路径变量绑 Message/队列字段=500 构建期可查。h3 无 gRPC 承载故转码不覆盖。回归：`potato/tests/test_grpc_transcoding.rs`（h1/h2c 全方法/嵌套变量/repeated/流式/错误映射/405/400 拒绝族 + grpc-web text 修复回归）。（用户要求 + AI 演绎）
-- 客户端 stub 生成：potato-build 为每个 service 在生成服务端 trait 的同一份产物里生成 `XxxClient`（持 GrpcChannel，`connect` 惰性建连 / `new` 接现成通道 + `with_metadata`/`with_timeout`/`set_default_metadata`；无独立生成开关），每个 rpc 同名方法——参数打散与服务端对称，unary/server-streaming/client-streaming/bidi 四形态经 GrpcChannel invoke_* 收发、响应逐帧 decode 回消息类型；客户端实现同一服务 trait 可 mock。客户端发射路径为**标准 gRPC wire 形态**（`Client::PATH_*` = `/pkg.Svc/Method`，无前导点），与 tonic 等标准服务端路由互通——此前发射 dotted（`/.pkg.Svc/Method`）无法与 tonic 服务端互操作（tonic 路由 UNIMPLEMENTED，crs 门禁生产面实锤）；potato 服务端注册键仍为 dotted（trait `PATH_*`/`GRPC_PATHS` 不变），双形态由服务端 lookup 的标准→dotted 回落 + 分发入口 path 归一（`normalize_dispatch_path`，宏生成 match 与手写 dispatch 统一收 dotted）衔接，dotted 直连原语义零变化。内置 health/reflection 手写客户端同口径发标准路径。回归：`test_grpc_generated_client.rs`（unary 成功/错误、authorization metadata 服务端可读、server-streaming 往返/错误）+ `test_grpc_streaming_client.rs`（双流式/超时）+ registry 单测（标准路径 fallback 命中/dotted 直连/普通 HTTP 不受影响）；fallback 实走经临时断言实证后移除。用途：crs（central_restore_service）出站 gRPC 客户端面全量 potato 化（门禁 Authenticate/RenewToken 打 tonic 版 auth 服务）。（用户要求 + AI 演绎）
-- 示例与测试：gRPC 示例唯一维护副本在 `examples/grpc_demo/` 最小可运行工程（含 build.rs + protos，生成契约注释在 server bin 头部；原 `examples/server/35/36` 文档示例已并入后删除）；`examples/grpc_fields_demo/` 全字段 conformance 工程（15 种标量 × singular/optional/repeated/map、oneof、嵌套/递归、well-known 全家桶、跨文件 import、gRPC-Web，client bin 逐字段断言往返，含 i64::MIN/MAX、NaN/Inf、Unicode、pre-1970 Timestamp 边界值）。examples/server 按唯一编号排列（同号示例已重编号，功能重叠的 cookie 示例已并入 29_cookie_full_features）。回归：`potato/tests/test_grpc_runtime.rs`（手工 dispatch 传输矩阵）+ `potato/tests/test_grpc_conformance.rs`（生成代码真实链路全字段往返 + gRPC-Web h1 三形态），conformance proto 单一来源 `potato/proto/conformance*.proto`（potato build.rs 经 CARGO_FEATURE_GRPC 门控编译进 OUT_DIR，非 grpc 构建零开销）；fuzz `fuzz/fuzz_targets/grpc_frame_decode.rs`（帧解析 + 压缩帧解压不 panic）。（用户要求补测 + AI 演绎）
-- 生成器选型：proto 解析器与编解码均自研（零依赖哲学；解析器明确拒绝 proto2/editions/group，编解码覆盖 varint/zigzag/packed/map entry/未知字段跳过全规则，fuzz 兜底）。（按 proto.md 推荐落实，AI 演绎）
-- 第三期余量：+json 编码客户端与 OpenAPI 集成评估留待需要时立项（JSON 线格式已被 Connect JSON 客户端覆盖，侵入面大价值低）。（AI 演绎）
-
-## HTTP 生态协议扩展（顺带支持清单，2026-12-02 落实）
-
-主人指派：对 potato 尚缺但可顺带支持的 HTTP 生态协议逐项落实，高度/中等顺带级全部实现。（用户要求）
-
-- **响应头与状态层**（full.rs / global_config.rs）：`ServerConfig::set_alt_svc()` 单次设置后 default_headers 给响应注入 `Alt-Svc`（h3/h2 升级发现入口）；`HttpRequest::basic_auth_credentials()`/`bearer_token()` 与 `HttpResponse::unauthorized_basic(realm)` 认证助手；428/429/503 构造器 + `retry_after_secs`/`rate_limit`（RateLimit-Limit/Remaining/Reset）/`server_timing`；`HttpResponse::mjpeg(rx)` + `mjpeg_frame`（multipart/x-mixed-replace chunked 流）。（用户要求 + AI 演绎）
-- **HTTP Range Requests**（RFC 9110 §14）：`utils/range.rs` 共享解析器（`bytes` 单位大小写不敏感、多区间排序合并、语法非法整头忽略回 200、全越界 416 + `bytes */{size}`、合并后 16 条上限防响应放大）；静态文件路由与嵌入资源路由支持单区间（206/416，超内存上限流式）与多区间（`multipart/byteranges`，总量超限走阻塞池单文件句柄逐区间 seek 泵）；`HttpResponse::partial_content`/`multipart_byteranges` 构造器 + 解析器公开供 handler 复用（HLS/S3 类协议的地基）。If-Range 门控沿用。QPS 中立性：Range 头缺席路径零改动，解析仅在头存在时发生；多区间仅逗号形态触发。（用户要求落实 protocol.md 地基类 + AI 演绎）
-- **目录索引回退**：存在 `{目录}/index.html`（或 index.htm）时访问该目录路径直接命中该文件——磁盘静态路由（`use_location_route`）目录条目按 index.htm→index.html 顺序探测；内嵌路由（`use_embedded_route`/`use_embedded_route_zstd`）URL 呈目录形态（`/admin`、`/admin/`、`/`，末段无扩展名）时按 index.html/index.htm 探测资产表，命中键同时用于 MIME 判定（父目录键形态的 `/admin` 不再误判 octet-stream）；文件形态 URL 直接精确命中零额外开销。（用户要求修复 /admin 404 + AI 演绎实现）
-- **CONNECT 正向代理**：`ctx.use_connect_tunnel` 注册表 + `req.connect_tunnel_to(authority)`（写 200 Connection Established + 连目标 + 双向泵），或 `req.upgrade_tunnel()` 自管泵流；拒绝回落 501。泵用读写半部分离（`HttpStream` 补 AsyncRead/AsyncWrite trait 实现 + `tokio::io::split` / `TcpStream::into_split`），EOF 半关闭传播——曾踩「锁内挂读」双向饿死死锁（down-pump 持目标锁挂读 → up-pump 写不进），所有权模型下结构性不存在；限速流升级为隧道按语义拒绝（RateLimited 变体 trait 读侧返回 Unsupported）。（用户要求 + AI 演绎，死锁案例 2026-12-02）
-- **103 Early Hints**：`ctx.use_early_hints(&[...])` 注册期预构建字节块，HTTP/1.1 GET/HEAD 在最终响应前直写中间响应（1.0 豁免）。（用户要求 + AI 演绎）
-- **Host 虚拟主机**：`ctx.use_vhost(pattern, configure)`，Host 去端口后精确（大小写不敏感）或单层通配（`*.x` 只吃一层标签）匹配，命中即整条改由内层管线处理（防环只递归一层；宏路由是进程级全局表不做 vhost 隔离）。（用户要求 + AI 演绎）
-- **gRPC Health**（`grpc` feature）：标准 grpc.health.v1 随 feature 编译期生成并 inventory 自动注册，所有 potato gRPC 服务器零配置具备 `/grpc.health.v1.Health/Check` 与 `/Watch`；`potato::grpc::health::set_serving/set_not_serving/set_status/clear` 维护状态（空服务名=整体，未登记 Check 回 NOT_FOUND，Watch 未登记持续推 SERVICE_UNKNOWN）。（用户要求 + AI 演绎）
-- **gRPC Server Reflection**（`grpc` feature）：`grpc.reflection.v1alpha/v1.ServerReflection` 双路径，`potato-build` 把解析 AST 映射为 FileDescriptorProto（prost-types 0.13 仅进构建期 crate）随生成代码下发静态描述符表；file_containing_symbol/file_by_filename 下发「目标+传递依赖」闭包，list_services 遍历注册表，扩展查询回 UNIMPLEMENTED；多帧粘包逐帧应答。（用户要求 + AI 演绎）
-- **Connect RPC**（`grpc` feature）：`application/proto|json`（unary）与 `application/connect+proto|json`（streaming）四类 content-type 识别，POST+路径命中才接管（与 gRPC/gRPC-Web/普通路由同端口共存）；unary 直通注册表 dispatch，streaming 走 5B envelope + EndStreamResponse（错误体恒 JSON）；gRPC Status 错误码全族映射 HTTP 状态。（用户要求 + AI 演绎）
-- **WebSocket permessage-deflate**（RFC 7692，`websocket` feature）：全局开关 `ServerConfig::set_ws_permessage_deflate`（默认关）控制握手协商（服务端简化语义：server_no_context_takeover、参数忽略）；每消息独立 raw deflate（level 4），RSV1 置位/校验全链路（控制帧/续帧/未协商出现 RSV1 即协议错误断连），解压截断防压缩炸弹。（用户要求 + AI 演绎）
-- **metrics**（`metrics` feature）：零依赖 Prometheus 文本格式 0.0.4 Registry（counter/gauge/histogram + AtomicF64），`ctx.use_metrics(path, registry)` 挂载端点。（用户要求 + AI 演绎）
-- **MCP Streamable HTTP**（`mcp` feature）：`McpServer::new(mount, name, version)` + tool/resource/prompt 注册 + `instructions`，`ctx.use_mcp(Arc<..>)` 挂载；JSON-RPC 2.0、Mcp-Session-Id 会话、POST 单帧 SSE/json 双形态、GET 保活长连（15s keepalive）、DELETE 终止；协议版本 2025-06-18/2025-03-26 协商。（用户要求 + AI 演绎）
-- **A2A**（`a2a` feature）：`A2aServer::new(mount, name, description, version)` + skill 注册 + `on_message` 委托，`ctx.use_a2a` 挂载；Agent Card 发现（agent-card.json/agent.json 双路径）、message/send（即刻终态 Task）、message/stream（SSE submitted→completed 两帧）、tasks/get/cancel（内存任务表）。（用户要求 + AI 演绎）
-- **JSON-RPC 2.0 泛化**（`jsonrpc` feature）：通用 RPC 信封（id/method/params/result）——错误码常量、`parse_body`（字节→-32700/-32600 分诊）/`parse_request`、`success_response`/`error_response` + `RpcError`；`JsonRpcServer` 方法注册表形态通用服务端（`ctx.use_jsonrpc` 挂载，通知 202、未知方法 -32601）；mcp/a2a 的传输层信封同源复用此模块（原两份模块私有实现已删除）。（用户要求 + AI 演绎）
-- **WebFinger**（RFC 7033，`webfinger` feature）：`WebfingerServer::new()` 固定挂载 `/.well-known/webfinger`，`on_resource` 注册异步 resolver（资源语义由应用决定），`ctx.use_webfinger` 挂载；JRD 响应（application/jrd+json + CORS `*`）、`rel` 参数过滤、resource %XX 解码、缺失 400/未知 404/非 GET 405；`ResourceDescriptor`/`LinkDescriptor` 链式构造。（用户要求 + AI 演绎）
-- **DNS 查询统一（DoH RFC 8484 + JSON API + 标准 DNS RFC 1035，`dns` feature）**：一套自研 wire 编解码支撑两端——服务端 `#[potato::dns_query("/dns-query")]` 属性宏（标注即注册 GET+POST 双形态路由，wire 编解码/ID 回显/NXDOMAIN/Cache-Control 全库内），handler 参数按类型声明注入（`&str`=查询域名统一小写、`RecordType`=查询类型），返回 `Option<&'static str>`（文本 IP 零分配，v4/v6 自动判别）/`Option<String>`/`Option<IpAddr>`/`Option<Vec<DohRecord>>` 及 Result 包装（None=NXDOMAIN、Some(vec![])=NODATA、Err=SERVFAIL）；同一端点自动兼容 Google/Cloudflare 风格 JSON API——GET `?name=xxx&type=A`（type 缺省 A、数字/名称均可）返回 `application/dns-json` 应答（Status/TC/RD/RA/AD/CD/Question 恒有、Answer 仅 NOERROR 非空给出，域名带尾点、TXT 各段带引号、Raw 记录 base64，`Accept: application/dns-json` 下缺 name 报 missing name），无需任何额外标注；客户端 `potato::dns_query(url, host)` / `dns_query_records(url, host, rtype)`（值命名空间函数，与属性宏同名不同 ns 共存），`dns://host[:port]` 走标准 DNS（UDP 缺省 53、TC 截断自动转 TCP）、`tls://` 走 DoT（RFC 7858）、`quic://` 走 DoQ（RFC 9250，`doq` feature；均 853 缺省）、`http(s)://` 走 DoH（GET base64url 可缓存形态）；自签/私有解析器场景另有宽形态 `dns_query_with_tls` / `dns_query_records_with_tls` 携带 `ClientTlsConfig`（追加根证书/mTLS/跳过校验）；`DnsServer` 三件套（规则二独立监听，UDP+TCP 同端口，`serve()` 无参经 inventory 自动复用同一 handler（标注即注册），shutdown_signal/set_shutdown_grace 排空在途查询）；`DotServer`（DoT，TLS over TCP 853，wire 与标准 DNS TCP 同构 2 字节前缀多查询循环）与 `DoqServer`（DoQ，QUIC 853，ALPN `doq`，每查询一个双向 stream 事务——客户端 half-close 界定查询、服务端读全应答后同样 half-close，无长度前缀）同规则二三件套，`serve(cert_file, key_file)` 传证书路径、resolver 同走 inventory；DNS 家族四承载共用一套 wire 与 handler，feature 划分 `dns = ["std","tls"]`、`doq = ["dns","dep:quinn"]`；`RecordType`/`DohRecord`/`DohRData` 轻量自建类型（Cow 字段字面量零分配，`From<&str>`/`From<IpAddr>` 便捷构造）。（用户要求 + AI 演绎）
-- **WHIP/WHEP**（`webrtc` feature）：`WhipWhepHandler::new(publish)` 推/拉流端点（POST SDP→201 answer、DELETE 撤会话），进程级 Room 单例衔接发布者 RTP→订阅者转发，与 WebSocket 信令 SFU 房间相互独立；ICE 仅 host 候选无外部依赖。（用户要求 + AI 演绎）
-- **HTTP Message Signatures**（RFC 9421，`signatures` feature）：`signatures.rs` 单文件——RFC 8941 手写 parser 子集（dictionary/inner-list/参数，字节级零 unwrap）、签名基逐行重建（`@signature-params` 用解析捕获字节原文防篡改）、Ed25519/P-256 双算法、`content-digest`（RFC 9530 sha-256）覆盖 body、created/expires 窗口校验；sign/verify 对称 API。（用户要求 + AI 演绎）
-- **WebSocket over HTTP/2**（RFC 8441）：h2 server Builder 开 `enable_connect_protocol`；扩展 CONNECT（`:protocol=websocket`）走 6455 同款语义校验（响应 200 + Sec-WebSocket-Accept，不带 Upgrade/Connection），`HttpStream::H2` 变体把 h2 流（RecvStream+SendStream）适配为 AsyncRead/AsyncWrite（读侧 release_capacity 防窗口死锁、写侧流量控制感知、收尾 END_STREAM 防 RST）接进既有 Websocket 会话循环，permessage-deflate 开关语义自动继承；未知 `:protocol` RST 并留分支位。（用户要求 + AI 演绎）
-- **Mercure**（`mercure` feature）：`MercureHub::new(mount, jwt_secret)` + `publish/publish_private` 进程内直推，`ctx.use_mercure` 挂载；SSE 订阅（topic 必填、`*` 与 `path/*` 通配选择器、Last-Event-ID 头/查询参数双形态历史回放）、POST 表单发布（选择器未命中任一 topic 回 401）、JWT HS256 鉴权（anonymous 仅 public），鉴权与测试造 token 均走自研 `utils::jwt`（`potato::jwt`，见加密后端节）。（用户要求 + AI 演绎）
-- **tus 1.0.0**（`tus` feature）：`TusServer::new(mount, storage)` + `TusStorage` trait（RPITIT 五方法，内置 `LocalFsStorage`）+ `ctx.use_tus` 挂载；OPTIONS 发现/POST 创建（Upload-Length 与 Defer-Length 互斥、Upload-Metadata 校验）/HEAD 查偏移/PATCH `application/offset+octet-stream` 断点续传（offset 不等 409）/DELETE termination；id 白名单字符集防路径穿越，版本不符 412。（用户要求 + AI 演绎）
-- **WebDAV（RFC 4918，`webdav` feature）+ CalDAV/CardDAV（RFC 4791/6352，`caldav`/`carddav` feature）**：dav-server 承载，`ctx.use_webdav_localfs(mount, dir)` / `use_webdav_memfs(mount)` 挂载（fakels 锁语义）；h1/h2/h3 的 REPORT/MKCALENDAR/MKADDRESSBOOK 方法全代解析（与既有 PROPFIND/PROPPATCH/MKCOL 同一方法集合），请求 URI 的挂载前缀在管线内剥除、Destination 头同步剥除（COPY/MOVE 目标判定不因前缀失配 409）；`caldav`/`carddav` feature 只开 dav-server 对应开关，集合语义按路径前缀生效（`/calendars/`、`/addressbooks/` 下 MKCALENDAR/MKADDRESSBOOK 建集合、PUT 存 iCalendar/vCard 载荷、REPORT calendar-query/calendar-multiget/addressbook-query/addressbook-multiget 过滤取回；memfs 自动建两根目录，localfs 需先手工建好否则 409）。principal/calendar-home-set 自动发现（RFC 5397/4791 §6.2）需自定义 `DavFileSystem` 后端标注 principal 资源，内置后端未做——客户端直连日历 URL 可用。（用户要求落实 todo WebDAV 家族 + AI 演绎）
-
-- **MASQUE CONNECT-UDP / CONNECT-IP**（RFC 9298 / RFC 9486，`masque` feature）：`utils/capsule.rs` RFC 9297 capsule 帧编解码（QUIC varint、流式逐帧、h3 datagram 封装拆装、DATAGRAM capsule 的 Context ID 0 形态、RFC 9484 地址/路由条目编解码）；`server/masque.rs` 跨传输共享件（`:protocol` 分类、目标解析、CapsuleTunnel 隧道、会话类型）。CONNECT-UDP 三传输统一 `ConnectUdpSession`（send/recv_datagram + `pump_to_udp` 一行接 UDP 代理）与 `use_connect_udp` 注册表：h3 = 扩展 CONNECT + QUIC 数据报；h1 = RFC 9298 §3.2 的 GET + `Upgrade: connect-udp` 升级握手（101 + Capsule-Protocol: ?1，绝对形式 well-known 目标）；h2 = 扩展 CONNECT + DATAGRAM capsule。CONNECT-IP 同款 h1/h2 capsule 承载 + `ConnectIpSession`（IP 包 + ADDRESS_ASSIGN/ADDRESS_REQUEST/ROUTE_ADVERTISEMENT 控制 capsule 分流），`use_connect_ip` 挂载（TUN 对接由 handler 承担）；h3 分发臂已就位待上游放行。**RFC 9220（WS over h3）与 CONNECT-IP over h3 同受 h3 0.0.8 库层 `:protocol` 白名单限制**（仅放行 webtransport/connect-udp，ext.rs Protocol::from_str），留库升级后接入。h1 拦截位在 Upgrade 分支（与 websocket 升级同位），未命中注册表回落普通管线，普通 CONNECT 隧道语义不受影响；masque/http2 feature 独立，二者同时开启时 h2 形态生效。（用户要求落实 protocol.md 地基类 + AI 演绎）
+- `potato/`：框架主体 crate。服务端（HttpServer：h1 keep-alive + 流水线、h2、h3）、客户端（get! 等宏）、WebSocket、TLS、OpenAPI、WebDAV、SSH 跳板反向代理、ACME、WebRTC/WebTransport、会话缓存、限流限速、流媒体、gRPC、GraphQL、Git、DNS、AI、OAuth/OIDC 等能力，经 feature 开关裁剪：default = std/aws-lc/websocket/openapi/tls/embed-zstd，full 全开。（AI 演绎，依据 Cargo.toml features 与 examples）
+- `potato-macro/`：过程宏 crate——路由宏族 `#[http_get]` 等、`#[domain]`、`#[controller]`、`#[grpc]`、`#[graphql]`、`#[dns_query]`、`#[git_clone]`/`#[git_push]`、`#[http_live]`、`push!`、`embed_dir!`/`embed_dir_zstd!`。（AI 演绎）
+- `potato-build/`：零依赖编译期 crate，proto3 自研解析器 + gRPC 代码生成，build.rs 调用。（AI 演绎）
+- `examples/`：按编号排列的服务端/客户端示例集；`docs/`：VuePress 2 文档站（potato.fawdlstty.com）；`scripts/patch-vuepress-ssr-externals.cjs`：docs 构建补丁（SSR externals 扩为 `@vue/*`，修 navbar SSR 丢失，postinstall 自动重放）。（AI 演绎）
+- `benchmark/`：`qps_test/` 压测实验台、`techempower/`、`web-frameworks/` 榜单参赛目录（见「基准与压测」节）。（AI 演绎）
+- `fuzz/`：cargo-fuzz crate，覆盖 HTTP/1.1 自研分帧状态机（头解析/chunked body/响应解析），断言内存安全与走私防御语义（TE+CL 并存、重复/冲突 CL、1.1 多 Host 一律拒绝，对齐 hyper；flush 探测与真解析一致性）；零运行时代价。（用户要求 + AI 演绎）
+- no_std lite：`default-features = false` 裁到 lite 形态——无 std/TLS/加密后端/域名能力，仅 h1 基础路由 + 泛型 WebSocket 客户端（`wslite`）+ `block_on`；协议 feature 各自声明 std 依赖。（AI 演绎）
 
 ## 接口统一总则
 
-- **规则一（HTTP 承载协议）**：凡承载在 HTTP（h1/h2/h3）之上的协议——同端口复用、经路由/升级/扩展 CONNECT 接入——一律不新建监听类型，统一 `HttpServer::new(addr)` + `server.configure(|ctx| ctx.use_xxx(...))` + `serve_*()` 三段（configure 收 Fn 可重复调用）。（用户要求）
-- **规则二（独立传输协议）**：凡自带独立监听（自有 TCP/UDP/QUIC 端口）的协议，统一与 HttpServer 同构的三件套 `XxxServer::new(addr)` + `configure(callback)` + `serve(...)`，标配 `shutdown_signal()`/`set_shutdown_grace()` 生命周期方法；已落地 RTMP（`potato::RtmpServer`）与 DNS（`potato::DnsServer`）。（用户要求 + AI 演绎）
-- **豁免口径**：gRPC/GraphQL（宏 + inventory 自动注册）、WebSocket（handler 内升级）、ACME（`serve_acme` 传输层入口）是协议形态决定 API 形状，不算破坏统一。（AI 演绎）
-- **媒体容器按请求形态自动分流**：直播挂载（`#[http_live]`）下容器（WS-FLV/HTTP-FLV/HLS）由请求形态自动判别（WebSocket 升级 / `.flv` 与 `.m3u8` 后缀），不做三套独立挂载；客户端面 `pull(url)` 同口径按 scheme 分流。（用户要求）
-- **媒体进程一总线**：StreamHub 总线为进程级 OnceLock 单例（`media/hub.rs::bus()`），`MediaHub` 不公开构造，挂载家族、服务端三件套（RtmpServer/RtspServer）与客户端桥接器（RtspPuller/RtmpPuller）统一经总线衔接，跨协议共享零接线。（用户要求）
-- **媒体推流参数 header 式标注**：推流五件套（gop_cache/continue_push_ms/webhook/推流鉴权/观看鉴权）无全局设置，随 `potato::push!` 调用以 `Key = "value"` 形态逐件标注，缺省走内部默认；流级参数（钩子/webhook/窗口）随流存续，断连窗口内重推自动沿用。（用户要求）
-- **WebTransport 承载显式化**：挂载 `use_webtransport`/`use_moq` 后经非 h3 入口（serve_http/serve_https/serve_http2*）启动即 eprintln 告警（运行时仅 h3 承载，静默不可用）；实验入口 `potato::WebTransport`（裸 quinn 透传、会话语义不完整）已标 `#[deprecated]` 引导迁移 `client::webtransport::WebTransportClient`。（用户要求 + AI 演绎）
+- **规则一（HTTP 承载协议）**：凡承载在 HTTP 之上的协议一律不新建监听类型，统一 `HttpServer::new(addr)` + `server.configure(|ctx| ctx.use_xxx(...))` + `serve_*()` 三段（configure 收 Fn 可重复调用）。（用户要求）
+- **规则二（独立传输协议）**：凡自带独立监听的协议统一与 HttpServer 同构三件套 `XxxServer::new(addr)` + `configure(callback)` + `serve(...)`，标配 `shutdown_signal()`/`set_shutdown_grace()`；已落地 RTMP/RTSP/DNS/DoT/DoQ。（用户要求 + AI 演绎）
+- **豁免口径**：gRPC/GraphQL（宏 + inventory 自动注册）、WebSocket（handler 内升级）、ACME（serve_acme 传输层入口）是协议形态决定 API 形状，不算破坏统一。（AI 演绎）
+- **挂载路径约定**：端点家族一律 path 首参挂载（mcp/a2a/mercure/tus/jsonrpc 统一 `use_x(path, server)`）；协议强制路径（gRPC 注册表/ACME 挑战/webfinger/.well-known）保留为「协议常量 + 可覆盖」；媒体容器（WS-FLV/HTTP-FLV/HLS）按请求形态自动分流，客户端 `pull(url)` 按 scheme 同口径分流，不做多套独立挂载。（用户要求）
+- **媒体总线**：StreamHub 为进程级单例，挂载家族、独立监听三件套、客户端桥接器统一经总线衔接（详见流媒体节）。（用户要求）
 
-## 客户端协议对等补全（2026-12-03 落实）
+## 服务端
 
-主人指派：客户端补全至与服务端协议支持等价（29 条目方案文档已落实并移除，本节为正本口径）。（用户要求）
+### HttpServer 与协议入口
 
-- **TLS 配置面**：`ClientTlsConfig`（追加自签根证书 PEM、客户端证书/私钥双向认证、skip verification、ALPN 覆盖），Session(h1)/H2Session/H3Session/Websocket 全入口共用；`Session::with_proxy*` 走 `ProxyConfig`（URL/环境变量解析，Basic 认证）——https 目标 CONNECT 隧道叠加 TLS、http 目标绝对 URL 请求目标；仅 h1/h2 支持（QUIC 无法经 HTTP 代理）。（AI 演绎）
-- **请求生命周期**：连接超时/请求超时（h1/h2/h3 全覆盖）；重定向跟随（301/302/303 转 GET 清体、307/308 保方法保体、循环检测返回末响应、跨 host 剥 Authorization/Cookie/Proxy 凭据，相对 Location 按 RFC 3986 重建）；连接池（同 host 复用连接，Connection:close/异常自动重拨）；`SharedH2Client`/`SharedH3Client` 单连接多请求并发句柄（探活失败自动重建）。（AI 演绎）
-- **响应处理**：gzip 自动解压默认开（Data 体与流式双路径，解压总量上限防压缩炸弹，`without_auto_decompress` 关闭）；`get_streaming` 把 chunked 响应接管为 Stream；trailers 三协议齐收；103 Early Hints 收入 `early_hints`（含 Data 路径回填）；`get` 允许 http:// 目标（h1）；Range 消费侧 `parse_content_range`/`parse_multipart_byteranges`（HLS/S3 类客户端地基）。（AI 演绎）
-- **SSE/上传/Cookie**：`SseStream`（W3C 全规则解析）+ `SseSubscriber`（断线重连带 Last-Event-ID；重连覆盖流断开与建连传输层失败（TCP/TLS/超时），HTTP 层拒绝（非 2xx/非 event-stream）立即报错不重试）；流式上传（AsyncRead chunked 逐块直写）与 `MultipartForm`/`post_multipart`（RFC 7578）；`CookieJar`（域/路径/secure/过期语义，会话自动注入与捕获）；wss 修复（`connect_with_options`：子协议协商、连接级 permessage-deflate、TLS/代理/超时接入）。（AI 演绎）
-- **gRPC 客户端面**：`GrpcChannel` 增 client-streaming/bidi 调用入口与 `with_timeout`（grpc-timeout 头）；`ConnectClient`（unary/server-streaming，application/(connect+)proto|json，错误 JSON→Status 映射）；Health/Reflection 客户端公开化（`health::client::check/watch`、`ReflectionClient`）；`GrpcWebClient`（二进制与 base64 text 双形态，trailer 错误映射；http 明文）。（AI 演绎）
-- **MCP/A2A 客户端**：`McpClient`（initialize 版本协商/Mcp-Session-Id/工具/资源/提示词/SSE 事件流/会话终止）与 `A2aClient`（Agent Card/message send+SSE stream/tasks），共用 jsonrpc 模块信封层。（AI 演绎）
-- **Mercure/tus 客户端**：`MercurePublisher`/`MercureSubscriber`（JWT HS256 本地签发、publish/subscribe claim 分离、Last-Event-ID 断点恢复自动重连）；`TusClient`（OPTIONS 发现/创建/Defer-Length/HEAD 查偏移/分块上传断点续传/删除）。（AI 演绎）
-- **WebTransport/WHIP/WHEP/MASQUE/WebDAV 客户端**：`WebTransportClient`（扩展 CONNECT + 会话生命周期 + 双向/单向流/数据报，raw quinn 双轨；h3 0.0.8 无公开 WT 会话 API，规范服务端发起的流不可收，模块文档标注互通性限制）；`WhipClient`/`WhepClient`（publish/subscribe/terminate + ICE Link 解析）；`ConnectUdpClient`（MASQUE CONNECT-UDP h3 形态 + `pump_to_udp`；h2 形态受 h2 crate 客户端 API 阻塞）；`DavClient`（OPTIONS/MKCOL/COPY/MOVE/PROPFIND/PROPPATCH/LOCK/UNLOCK + Multi-Status 解析，零依赖 XML 扫描；`caldav`/`carddav` feature 下追加 MKCALENDAR/MKADDRESSBOOK/REPORT——207 解析同用扫描器，calendar-data/address-data 属性值即 iCalendar/vCard 原文）。（AI 演绎）
-- **未做**：RFC 8441 WebSocket-over-h2 的客户端侧（h2 crate 客户端无 `enable_connect_protocol` 扩展能力，上游阻塞；服务端侧已支持）。（AI 演绎）
+- 三段式：`HttpServer::new(addr)` + `configure(|ctx| ...)` + `serve_*()`。（用户要求）
+- serve 入口族：`serve_http()` 明文 h1 / `serve_https(cert, key)` / `serve_http2(cert, key)` TLS h2 / `serve_http2_without_encrypt()` 明文 h2c / `serve_http3(_without_encrypt)(cert, key)` / `serve_acme(domain, email)[_with_opts]`（自动 80 口 HTTP-01 签发+续期）/ `serve_tunnel()`（ws 地址显式隧道）。（AI 演绎）
+- `serve([Proto::Http1/Https1/Http2/Https2/Http3])` 统一入口：枚举直写协议清单、任意组合；TCP 同端口按连接首字节嗅探分流（`0x16`→TLS 握手按 ALPN 分派，明文首行匹配 h2c preface→h2c，其余 h1，已读字节回放不丢）；Http3 同端口 UDP 并跑（证书表选证，无证书 rcgen 自签兜底）；单协议清单直派快路径。启动校验：空清单报错、TLS 而无证书报错、全明文而有证书 warn、路由域名集与证书表一致性 warn。（用户要求 + AI 演绎）
+- 证书：`cert(hosts, cert_path, key_path)` PEM 登记 / `cert_bytes(hosts, cert_pem, key_pem)` 内存注入（同域换新）/ `cert_acme(domains, email)` ACME 组（serve 内自动首签+续期+表替换；仅 HTTP-01，通配域名报错走手动通道）。hosts = 单域名 / 数组一张多 SAN / `*.x` 通配 / `"*"` 默认证书（至多一次）；IP 字面量启动报错（IP 直连不发 SNI，走 `"*"`，IP SAN 用户自备）。SNI 选证：精确（大小写不敏感）→ `*.x` 单层 → 默认 → 表内第一张；`watch_certs(bool)` mtime 热重载（整表替换，在途连接不受影响）。（用户要求 + AI 演绎）
+- 停机与运维：`shutdown_signal()` 触发后按 `set_shutdown_grace(dur)` 排空在途连接；连接任务/配额按 server 实例隔离，同进程多 server 停机互不影响；`set_reuseport(bool)` SO_REUSEPORT（仅 Unix）；`alt_svc(value)` 全局 Alt-Svc 广告头。（AI 演绎）
+- 每核拓扑（release 默认启用，debug 默认共享；`POTATO_PER_CORE` env 显式覆盖）：N 个 current-thread worker、连接终身单线程亲和；默认「单 listener + 专用 accept 线程 round-robin 均衡分发」（`POTATO_PER_CORE_BALANCED=0` 退回 SO_REUSEPORT 内核哈希，`POTATO_PER_CORE_THREADS` 定 worker 数，`POTATO_PER_CORE_PIN=1` 绑核实验）；TLS 握手落 worker 本地后台任务；h3/ACME 仍共享拓扑；闭环压测定案：吞吐上限在每请求唤醒延迟链，分发形态 d1 显著优于共监听，为正解默认形态（Linux/Windows 统一实现）。（AI 演绎）
 
-## AI 基础协议层（`ai` feature，2026-12-04 落实）
+### 路由与域名
 
-主人指派：AI 基础 SSE 协议（Responses 等）由 channel 库挪回 potato（历史版本曾以 `utils/ai.rs` 承载，后移除），channel 的基础协议改为调用 potato。本节为正本口径。（用户要求）
+- 宏路由：`#[http_get("/user/{id}")]` 等 8 方法宏 + `#[controller("base")]` struct 分组（方法路由路径自动拼接）；模板 `{name}` 按 handler 同名参数类型自动解析（String/bool/全部数值类型），参数须占满整段，编译期校验模板合法性，类型不匹配 400。（用户要求 + AI 演绎）
+- 匹配算法：静态精确表 + 动态模板按段数分桶（固定段 `==` + 参数段非空捕获，严禁正则），固定段精确命中优先于参数段；HEAD 回退 GET、OPTIONS Allow 聚合；h1/h2/h3 共用同一分发；参数以原始路径字节零拷贝捕获（%2F 不切分段），`req.path_param(name)` 手动取值（无宏路由/controller 亦可用）。（AI 演绎，对标 actix/axum）
+- 路由宏伴随属性：`#[cors(...)]`、`#[header(Key = "value")]`（固定响应头）、`#[max_concurrency(N)]`（路由并发上限）、`#[limit_size(header=, body=)]`（handler 级体积上限）、`#[doc(hidden)]`/`#[doc = "..."]`（OpenAPI）。handler 参数按类型注入（路径参数/查询/表单/body/`&mut HttpRequest`/OnceCache/SessionCache，顺序无关），返回 HttpResponse/字符串/JSON/Result 均可；`#[derive(StandardHeader)]` 枚举↔标准头名互转。（AI 演绎）
+- 域名站点：`#[potato::domain("example.com")] mod site;` 标 mod 声明即采纳（rustc 原生 mod 机制，`foo.rs`/`foo/mod.rs` 自动兼容）；`#[domain(ip)]` 归类 IP 站点（Host 剥端口后为合法 IP 字面量即命中，不写死 IP；多个 ip 站收集期 panic）。域内路由零标注自动归属（注册物模块路径前缀匹配，子文件天然命中）；显式路由宏 `domain = "..."` 参数优先于模块归属（支持 `*.x` 单层通配），冲突 warn 以显式为准；不声明 domain = 全域共享。（用户要求）
+- 分发分层：Host 剥端口 + 大小写不敏感 → 域精确表 → 域通配表 → IP 站点表 → 全局共享表；每层内完成完整方法语义（精确/动态/HEAD 回退/OPTIONS）未命中才落下一层；域表空短路直达全局表（无域名项目行为与开销不变）；域内可见「本域 + 共享」路由；h2/h3 `:authority` 归一进 Host，无 Host 请求视为未命中；`req.domain()` 返回去端口归一化匹配键。带 domain 路由不参与静态模板登记；lite 无域名能力（宏参数吞掉）。（AI 演绎）
 
-- 模块与 feature：`potato/src/ai/`（mod + chat_completions/responses/messages/ollama/gemini 六文件），feature `ai = ["std"]` 随 full 开启，零新增依赖（serde/serde_json/tokio 均随 std 提供）。（AI 演绎）
-- 五种直连协议客户端：OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Ollama / Gemini，多轮会话（`chat`/`chat_stream`）、模型列表校验（list_models 失败跳过校验的宽松语义）、推理强度、客户端状态序列化/反序列化（provider 标识与字段格式跨版本稳定，channel engine 的持久化载荷兼容）。会话状态统一由公开 `ClientCore`（历史消息/模型/密钥/工具表/reasoning_effort）承载；Chat Completions 客户端额外具备工具调用聚合（`delta.tool_calls` 分片按流内下标拼装）、`complete()` 代理循环入口与出站 system 归一化防线（中段 system 折叠进首条，Qwen 系严格 chat template 兼容）；Gemini 客户端走原生协议（`generateContent`/`streamGenerateContent?alt=sse`）：systemInstruction 提升、assistant=`model` 角色、function calling 双向（`functionCall`/`functionResponse` 按 function 名关联——Gemini 无 tool call id，`ToolCallData::id` 承载 function 名）、thinkingConfig 经 reasoning_effort 映射 thinkingBudget（Minimal=0 禁用/Low=1024/Medium=8192/High=24576）、认证走 `x-goog-api-key` 头、模型 id 剥 `models/` 前缀，`complete()`/`stream_completion()` 代理循环入口与 Chat Completions 同构。（用户要求落实 todo Gemini 客户端 + AI 演绎）
-- 服务端流发射器：`OpenAISender`（SSE）/`AnthropicSender`（SSE 事件序列）/`OllamaSender`（NDJSON）产出 `HttpResponse::sse` 流；SSE/NDJSON 帧切分按字节攒齐后整帧解码（多字节字符跨 chunk 安全）；消息日志（`MessageLog`）随流更新助手消息。（AI 演绎，自 channel 平移）
-- Chat Completions 透传中继：`forward_chat_completions`（任意 body 原样转发，仅允许 model 替换与流式 `stream_options.include_usage` 注入，非流式回完整 JSON、流式回逐事件原始 SSE 帧）。（AI 演绎，自 channel 平移）
-- 错误模型：`ai::Error`（Transport/InvalidConfig/ProtocolError/ProviderRejected/UnsupportedCapability/Closed）实现 std Error；Ollama 的 RFC 3339 时间工具（`format_rfc3339`/`rfc3339_utc_now`）公开供 Ollama 形态服务器复用。（AI 演绎）
+### 请求与响应
+
+- `HttpRequest` 公开字段：method/url_path/url_query/url_query_raw/url_path_params/headers/trailers/body/body_pairs（表单）/body_files（multipart 文件）/body_dup_files/body_unselected_files/body_malformed_multipart/client_addr/exts。方法：`path_param`/`raw_query`（原始查询串）/`set_header`/`get_header`/`domain()`/`basic_auth_credentials()`/`bearer_token()`/`check_precondition_headers()`（If-Match 系→304/412）。（AI 演绎）
+- `HttpResponse`：内容构造器 html/css/csv/js/text/json/xml/png；状态构造器 not_found/bad_request/error/unauthorized_basic(realm)/too_many_requests/service_unavailable/precondition_required 等；`add_header`/`append_header`（多值）/`retry_after_secs`/`rate_limit(limit, remaining, reset)`/`server_timing`；`add_trailer`（chunked trailer，禁帧控/hop-by-hop 字段）；体 `Data(Vec<u8>) | Stream(rx)`。（AI 演绎）
+- 流式构造器：`chunked(rx)` 通用分块流 / `sse(rx)` text/event-stream / `mjpeg(rx)` + `mjpeg_frame(jpeg)`（multipart/x-mixed-replace 摄像头流）。（AI 演绎）
+- 文件与 Range：`from_file(path, download, meta)`/`from_mem_file` 自动 ETag/Last-Modified/Range；`partial_content`（206 单区间）/`multipart_byteranges`（多区间）；`utils::range` 解析器公开（bytes 单位、多区间排序合并、语法非法整头忽略回 200、全越界 416 + `bytes */{size}`、16 条上限防放大）。（用户要求 + AI 演绎）
+- 压缩：响应按 Accept-Encoding 协商 gzip；`ctx.set_disable_compress(true)` 关闭协商（响应恒不压缩）。（AI 演绎）
+
+### Cookie 与会话
+
+- `CookieBuilder`：name/value + path/domain/expires/max_age/secure/http_only/same_site 链式，生成 Set-Cookie / 删除 Cookie 串。（AI 演绎）
+- `SessionCache`：请求级类型化缓存 + Cookie 读写（`get/set_cookie`、`apply_cookies` 注入响应）；JWT 侧 `generate_token(user_id, ttl)`/`parse_token`/`from_token`（token 哈希为键的进程级会话缓存，过期自动清理）/`invalidate`（登出仅删服务端缓存，JWT 本体仍有效至 exp，硬吊销需短 TTL + 刷新流或 jti 黑名单）。（AI 演绎）
+- `OnceCache`：单请求内前处理/handler 间类型化传参（`get<T>/set/remove`）；controller 字段声明即自动注入。（AI 演绎）
+- `ServerAuth::jwt_issue/jwt_check`：进程级 JWT 签发/校验（sub+exp）。（AI 演绎）
+
+### 管线与挂载
+
+- 管线：`configure(|ctx: &mut PipeContext| ...)` 装配；`use_custom[_sync](fn)` 中间件（返回 Some 短路应答）；`use_preprocess`/`use_postprocess` 全局前后钩子（宏 `#[preprocess]`/`#[postprocess]` 标注函数自动注册）；`#[handle_error]` 全局错误处理器（`(&mut HttpRequest, anyhow::Error) -> HttpResponse`，支持 async）。（AI 演绎）
+- 限流限面：`use_limit_size(header, body)` 请求体积上限 / `use_transfer_limit(in_bps, out_bps)` 连接级限速（失败 panic，`try_` 版返回 Result）/ `set_max_connections` 全局并发连接上限（超限拒绝）。（AI 演绎）
+- `use_vhost(pattern, configure)`：Host 精确或 `*.x` 单层通配命中即整条改由内层管线处理（防环只递归一层；宏路由是进程级全局表不做 vhost 隔离）。（用户要求 + AI 演绎）
+- `use_reverse_proxy(url_path, proxy_url, modify_content)` 前缀反向代理（连接池/流式/hop-by-hop 剥离，可改写内容）；`use_connect_tunnel(callback)` CONNECT 隧道钩子 + `req.connect_tunnel_to(authority)`（200 + 连目标 + 双向泵）或 `req.upgrade_tunnel()` 自管泵流，拒绝回落 501；泵读写半所有权分离，EOF 半关闭传播。（用户要求 + AI 演绎）
+- `use_early_hints(&[...])` 静态 103 Early Hints（h1 GET/HEAD 最终响应前直写）；`use_jemalloc(url_path)` 堆 profile 端点（jemalloc feature，非 Windows）。（AI 演绎）
+
+### 全局配置
+
+- `ServerConfig` 进程级配置（serve 前设置）：set_jwt_secret / set_ws_ping_duration / set_max_header_count·bytes / set_max_body_bytes / set_max_connections / set_ws_max_frame_size·message_size / set_ws_permessage_deflate / set_request_timeout / set_tls_handshake_timeout / set_ultraspeed / set_alt_svc，各有对应 getter。（AI 演绎）
+
+### 静态资源
+
+- `use_location_route(url_path, dir, allow_symlink_escape)` 磁盘目录映射（路径穿越防护）；`use_embedded_route(url_path, embed_dir!(...))` rust-embed 内嵌原始字节；`use_embedded_route_zstd(url_path, embed_dir_zstd!(...))` 构建期 zstd-19 压缩内嵌（命中才解压 + OnceLock 缓存，ETag 按压缩字节算 304 全程不解压；debug 构建展开为运行时目录直读保留热改；musl release 实测 3.8MB 资产再省 2.83MB）。（用户要求 + AI 演绎）
+- 目录索引：目录路径（末段无扩展名）探测 index.html/index.htm 直接命中（磁盘与内嵌同口径，命中键兼作 MIME 判定）。（用户要求 + AI 演绎）
+- 静态模板快路径：`potato::register_static_template(path, method, body)` 登记后，命中门控（GET/keep-alive/无压缩协商/无请求体/默认管线形态——带 CORS 等管线项的实例不命中）跳过管线直写预构造字节（Date 按秒刷新，未登记零开销）；`#[http_get]` 修饰的零参同步 `-> &'static str` 单字面量（含 const/static 别名）handler 宏展开期自动登记，用户零配置。（用户要求 + AI 演绎）
+
+### WebSocket
+
+- 服务端：`req.is_websocket()` / `req.upgrade_websocket()` 101 升级；帧 `WsFrame::Text/Binary/Close`，`recv()` 自动应答 Ping、空闲探活（连续 3 次失败断连）、帧长上限防护、RFC 6455 掩码方向校验；`fork()` 共享底层流的只写句柄（订阅泵/隧道出向泵用，帧级原子写无交错）；50ms 短持有读窗口防 fork 泵饿死。（AI 演绎）
+- 客户端：`Websocket::connect(url, headers)` / `connect_with_options(url, headers, WebsocketOptions)`（子协议候选校验/TLS/代理/连接超时/压缩协商；wss 归一化；101 同段捎带首帧字节回填防错位）；无会话宏 `websocket!(url, Header = value)`。（AI 演绎）
+- permessage-deflate（RFC 7692）：全局 `set_ws_permessage_deflate`（默认关）握手协商，RSV1 全链路校验、整消息压缩、解压截断防炸弹；RFC 8441 WebSocket over HTTP/2（扩展 CONNECT）服务端已支持且 deflate 语义自动继承——客户端侧受 h2 crate 上游阻塞未做。（用户要求 + AI 演绎）
+- no_std 泛型客户端 `wslite`：任何实现 `WebsocketIo` 的 socket 可驱动（read/write/掩码/Ping 应答/分片重组内置）。（AI 演绎）
+
+### OpenAPI
+
+- `ctx.use_openapi(url_path)` 同路径挂 OpenAPI JSON + Swagger UI；文档自路由宏 inventory 自动生成：`#[doc="..."]`→summary、`#[doc(hidden)]`→隐藏、SessionCache/limit_size→auth 标记、controller→tag 分组（无则按路径段推导）；路径/查询/请求体 schema 与 contact（CARGO_PKG_AUTHORS）自动推导；文档暴露全部路由，生产建议 use_preprocess 加鉴权。（AI 演绎）
+
+## gRPC / gRPC-Web（`grpc` feature）
+
+- 定位：服务端 + 客户端，同端口与普通 HTTP 路由共存（注册路径表精确匹配，非 grpc content-type 或未注册路径回落普通管线）。（用户要求）
+- 与 tonic 四差异：well-known types 一概映射原生 Rust 类型（Timestamp→SystemTime、StringValue→Option、Empty→()、Struct→serde_json 等）；非流式参数全打散（顶层字段逐个成参数，返回值不打散）；生成 Controller 风格 trait（服务端 struct 实现，客户端 `XxxClient` 实现同一 trait 可 mock）；实现内 `self.grpc_ctx()` 取客户端 IP/metadata/grpc-timeout/传输形态（task-local 注入）。（用户要求）
+- 组件：`potato_build::Builder::new().add_proto(..).compile()` 写 `$OUT_DIR/potato_grpc.rs` 经 include!（每 service 生成服务 trait + `PATH_*`/`GRPC_PATHS`/`GRPC_TRANSCODING` 常量 + 客户端 `XxxClient` + 消息 struct；proto2/editions/group 拒绝）；运行时并入 `potato::grpc`（Status 16 标准码/帧/Streaming/GrpcContext/注册表）；`#[potato::grpc(构造表达式)]` 标 impl 块展开挂载 + inventory 注册。（用户拍板 + AI 演绎）
+- 打散细节：一层打散不递归；消息字段统一 Option presence；serde rename = proto 原始字段名；嵌套 message 嵌套 mod；server-streaming 返回 `Streaming<T>`（tokio mpsc Receiver 别名）；client-streaming/bidi 双侧已落地，flow control/字节上限/超时与 unary 同构。（用户要求 + AI 演绎）
+- 传输：5 字节前缀帧（flag bit0=压缩，逐消息 gzip、空消息不压缩）；h2 trailers + gRPC-Web h1 `0x80` trailer 帧；gRPC-Web text（base64）请求统一归一（整帧序列主形态 + 逐帧兼容形态），失败=畸形回 INTERNAL 不回落；`+json` codec 全形态 codec 感知。CORS：h1 预检与响应头沿用普通管线，h2 浏览器跨域按 Origin+use_cors 注入（`origin="*"`+credentials 镜像请求 Origin；headers/expose_headers 配 `"*"` 即 Any）。（AI 演绎）
+- 转码（`google.api.http` 注解）：rpc 加 option 即自动暴露 REST+JSON——模板 `{var}`/`{var=*}`/`{var=**}`/点分段嵌套/末段 `:verb`，变量值 percent-decode；body 选择器 `""`=全 query / `"*"`=整包 JSON / 字段路径；query 参数按字段类型化（i64/u64 canonical 字符串、bool、repeated 同名聚合、未知参数严格拒绝）；响应 unary=200 canonical JSON、server-streaming=换行分隔 JSON、错误=Google 风格 JSON + HTTP 状态映射（NOT_FOUND→404 等，Connect 同表）、路径命中方法不符 405、client-streaming 方法带注解构建期报错；与已注册 HTTP 精确路由同名启动期 panic；h3 无 gRPC 承载不覆盖。（用户要求 + AI 演绎）
+- Health/Reflection 零配置内置：`grpc.health.v1` Check/Watch 随 feature 自动注册（`health::set_serving/set_not_serving/set_status/clear` 维护，未登记 Check 回 NOT_FOUND）；`grpc.reflection.v1alpha/v1` 双路径（描述符「目标+传递依赖」闭包下发、list_services、扩展查询 UNIMPLEMENTED）。（用户要求 + AI 演绎）
+- 客户端：`XxxClient::connect(url)`（http://=h2c、https://=TLS+ALPN，惰性建连）/`new(channel)` + `with_metadata`/`with_timeout`/`set_default_metadata`；四形态 rpc 同名方法；发射为标准 gRPC wire 路径与 tonic 互通（服务端注册键 dotted，lookup 标准→dotted 回落衔接，dotted 直连原语义不变）；`GrpcChannel` 四类 invoke 入口（unary/server/client/bidi streaming）；`GrpcWebClient`（h1/h2 浏览器形态、text 帧开关）、`ConnectClient`（application/(connect+)proto|json，MessageCodec Proto/Json）；Health/Reflection 客户端公开化。（用户要求 + AI 演绎）
+- 示例与回归：`examples/grpc_demo/` 最小工程、`grpc_fields_demo/` 全字段 conformance（15 标量/oneof/嵌套/well-known/边界值）；tests：runtime/conformance/transcoding/generated_client/streaming_client 五套 + fuzz `grpc_frame_decode`。（用户要求补测 + AI 演绎）
+- 余量：+json 编码客户端与 OpenAPI 集成评估留待立项。（AI 演绎）
+
+## GraphQL（`graphql` feature）
+
+- 用户视角：`#[potato::graphql]` 标 struct=查询对象 / enum=union / handler=端点（必须写在 `#[http_*]` 上面——属性宏自上而下展开）；返回 `User`/`Result<User>`/`Vec<User>`/`Result<Vec<User>>` 零改写译成 `Graphql<T>` 家族，可选注入 `&GraphqlContext` 形参。端点即普通 `#[http_get]`/`#[http_post]`：POST body `{"query","variables","operationName"}`、GET url query 同名参数、GET+`Accept: text/html` 回内嵌 GraphiQL；同路径多通道（如 POST+WS）写两个变体 fn。（用户要求 + AI 演绎）
+- struct 展开四件套：字段 `Field<T>` 四态包装（Value/Sync/Async/Stream，Stream 仅订阅）+ `impl GraphqlObject`（GQL_DESC schema 描述）+ `UserBuilder!` 构造宏 + 同名中间类型（宏/类型分属不同 namespace）；schema 沿字段引用闭包遍历，无全局注册表。（AI 演绎）
+- Builder 分派按字面语法：值→Value、`||{}`/`|ctx|{}`→Sync、`async move{}`→Async；出现带参闭包整体展开为中间类型，**续接 `.build(g)` 交接**（缺 build 编译失败）；逃生门 `Field::sync/async_/stream` 显式构造。（用户拍板 + AI 演绎）
+- 字段类型判定：`Option<T>` nullable、`Vec<T>` 数组递归、叶子 serde 直出、`#[graphql]` 对象按子选择集递归 resolve（autoref 特化：对象优先、Serialize 兜底）；非 Option = NonNull 是 per-field null 传播的基础。（AI 演绎）
+- 解析器（零新依赖自研）：多 operation、别名、参数（字面量与 `$var`）、named/inline fragment、`@skip`/`@include`、语法错误带位置；自定义 directive 遇之报错；`__schema`/`__type`/`__typename` introspection 标准输出（数据源 = GQL_DESC 闭包 + 标量静态描述）。（AI 演绎）
+- 执行器：选择集折叠（fragment 展开+指令裁剪）先于 handler 调用并构建为 GraphqlContext——未选中字段完全跳过（Sync 不调用、Async 不创建）；同层异步字段并行（query），mutation operation 串行；错误 per-field（本字段 null + errors），NonNull 字段错误沿父链上溯至最近 Option 边界或根。（用户拍板）
+- 响应信封：状态码一律 200；执行已发生→`{"data":...}`（字段错误附 errors）；handler Err→`{"data":null,"errors":[...]}`；请求级错误→仅 `{"errors":[...]}`；字段名严格同名逐字匹配（无 camelCase 宽容，自定义用别名）。（用户拍板）
+- `GraphqlContext` 三步全显式：①注入（wrapper 类型特判注入形参）→②判断（`get` 字段参数遮蔽 variables、`contains`/`field`/`selection` 本层选择集）→③交接 `.build(g)`；graphql 通道具名参数从 variables 按名提取（var_get 类型转换）。（用户要求 + AI 演绎）
+- mutation：`impl User {}` 关联函数（无 self，输入全来自参数——参数字段级优先 variables 兜底、Option 缺省 None、`&GraphqlContext` 注入方法层；带 self/返回 Stream 定向报错）；块级 `#[potato::graphql(mutation)]` 全量或裸锚点+方法级 `#[mutation]` 逐个（孤立 `#[mutation]` rustc 原生硬报错）；宏在展开处（具体类型语境）按 op_kind 分流 `mutate::<T>`，方法调用即触发、handler 副作用零发生；探测机制要求 `&&Probe` 双引用 autoref 且仅具体类型语境（泛型体内恒退化）。（用户拍板 + AI 演绎）
+- 订阅：同路径 WebSocket 升级走 graphql-transport-ws 闭环（connection_init/ack、subscribe→next/error/complete）；Stream 字段即订阅源，非 Stream 字段走单结果执行；mutation 在 WS 通道请求级拒绝（主通道 HTTP POST）。（AI 演绎）
+- 客户端（`GraphqlClient` + 宏，端点路径统一方法首参）：`query/mutate/subscribe/query_raw(path, call)`；结构定义两端共用——`#[graphql]` struct 顺带生成 `UserQuery!`（四臂：`()` 全字段选择集 / `(id: 1, ..)` 带参进 variables / `(tick, ..)` subscription WS 客户端 / mutation 每方法 `UserRename!` 宏），值内联 DSL（禁字符串与 `$var`）；选择集按 GQL_DESC 自动渲染（union 内联片段+`__typename`），mutation/订阅 data 剥根字段反序列化；错误 `Result<T, Vec<GraphqlError>>` 信封原样；`query_raw` 手写完整 query 逃生门；`Field<T>` 补 Deserialize/Debug/value_of + 字段只读访问器。（用户拍板 DSL 值内联 + AI 演绎）
+- 回归：test_graphql_mini/mutation/scratch/client 四套（方法表/双向隔离/跳过 handler 铁证/客户端宏四臂/订阅全生命周期）；验收四命令全绿。（AI 演绎）
+
+## Git smart HTTP（`git` feature）
+
+- 用户视角：`#[potato::git_clone("/{user}/{repo}.git")]` / `#[potato::git_push(...)]` 标 async handler 即托管端点（宏名即读写语义）；handler 自理鉴权与选仓，返回 `anyhow::Result<GitRepo>`：Ok 放行（框架接管协议面）、Err 拒绝（无 `Authorization`→401+WWW-Authenticate 弹凭据，带凭据拒绝→404 不暴露仓存在性）；`{reponame}.git` 参数带字面后缀为 git 家族专属形态；路径参数过安全守卫（禁 `/` `\` `..` 穿越违规 400）；随 `use_handlers()` 收编，未知 service 一律 403（不做 dumb 回退）。（用户要求 + AI 演绎）
+- upload-pack（clone/fetch，v0/v2 同引擎）：v0——info/refs pkt-line 广告（能力声明/symref/peel/空仓 zero-id）+ POST 打包流式响应（gzip 请求体流式解码上限 100MB；`multi_ack_detailed`/`multi_ack`/单 ack 分档协商，公共点=odb.contains）；能力全量（include-tag/side-band-64k 与 side-band/shallow 全族/filter blob:none|limit|type|combine/want 可达校验，树深上限 2048 防栈溢出）；v2——`Git-Protocol: version=2` 分流 ls-refs + fetch 分节（stateless 零会话状态）；push 面恒 v0。（AI 演绎）
+- receive-pack（push）：Content-Type 严校验 403 → gix 收包进隔离区 → 全对象连通性检查（失败整批 ng 丢弃不污染主库）→ migrate → `pre_receive` 钩子（Err 整批拒）→ CAS（不一致 `fetch first`）→ ref 原子更新（唯一临时名+fsync+rename，packed-refs 组级重写）；atomic 预检失败全不动+apply 失败快照回滚；进程级 per-repo 写锁串行化；non-bare 拒更新检出分支；钩子 `pre_receive`/`post_receive` builder 式闭包（push-options 传入，post 仅成功集触发）。真 git 2.43 实测 clone/fetch --deepen/--unshallow/filter/增量协商/push 全链（force/atomic/钩子拒绝/并发）+ v2 + fsck 全通。（AI 演绎）
+- 对象引擎：gix 底层积木三步管线（count→iter→bytes 写任意 Write），pack 泵 spawn_blocking + mpsc 批量泵进 chunked 响应；refs 广告与 pkt-line 手写；坑：odb handle 并发 find 必须 `prevent_pack_unload()`。（AI 演绎）
+- 已知限制：multi_ack ready 早停未实现；v0 ofs-delta 协商不读；refname 需 UTF-8；请求体先读后鉴权；git 家族模板不支持字面路径段。`GitRepo::open(path)` 打开裸仓或 `.git` 目录。（AI 演绎）
+- 回归：test_git.rs 86 例 + 真 git e2e 进默认集（git 缺失自动跳过）。（AI 演绎）
+
+## DNS 查询统一（DoH/DoT/DoQ，`dns`/`doq` feature）
+
+- 服务端：`#[potato::dns_query("/dns-query")]` 属性宏标注即注册（GET `?dns=` / POST wire / Google·Cloudflare 风格 GET `?name=&type=` JSON API 三形态；wire 编解码/ID 回显/NXDOMAIN/Cache-Control 全库内）；handler 参数按类型注入（`&str`=域名统一小写、`RecordType`），返回 `Option<&'static str>`/`String`/`IpAddr`/`Vec<DohRecord>` 及 Result 包装（None=NXDOMAIN、Some(vec![])=NODATA、Err=SERVFAIL）。（用户要求 + AI 演绎）
+- 三件套（规则二）：`DnsServer::new(addr)` UDP+TCP 同端口（serve() 无参经 inventory 自动复用 handler）/ `DotServer`（DoT，TLS 853）/ `DoqServer`（DoQ，QUIC 853，每查询一个双向 stream 事务；serve(cert_file, key_file)）；configure/shutdown_signal/set_shutdown_grace 标配；DNS 家族四承载共用一套 wire 与 handler（feature：dns=["std","tls"]、doq=["dns","quinn"]）。（用户要求 + AI 演绎）
+- 客户端：`dns_query(url, host)` / `dns_query_records(url, host, rtype)` 按 scheme 分流——`dns://` 标准 DNS（UDP 缺省 53、TC 截断转 TCP）/ `tls://` DoT / `quic://` DoQ / `http(s)://` DoH（GET base64url 可缓存形态）；宽形态 `*_with_tls` 携带 ClientTlsConfig（自签/私有解析器）。（用户要求 + AI 演绎）
+- 类型：RecordType/DohRecord（`.a/.aaaa/.txt/.cname/...` 构造族 + `.ttl`）/DohRData 轻量自建（Cow 字段零分配）。（AI 演绎）
+
+## AI 模型协议层（`ai` feature）
+
+- 五种直连协议客户端统一形态 `XxxClient::new(base_url, api_key)`：OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Ollama / Gemini；`chat`/`chat_stream` 多轮会话、`list_models` 校验（失败跳过的宽松语义）、推理强度 ReasoningEffort、会话状态 serialize/deserialize（跨版本稳定）；Chat Completions 与 Gemini 具备工具调用聚合与 `complete()` 代理循环（Gemini 走原生 generateContent/streamGenerateContent，function 名关联无 tool call id，thinkingConfig 经 effort 映射）。（用户要求 + AI 演绎）
+- 服务端流发射器：`OpenAISender`（SSE）/`AnthropicSender`（SSE 事件序列）/`OllamaSender`（NDJSON）产出 `HttpResponse::sse` 流；帧按字节攒齐后整帧解码（多字节字符跨 chunk 安全）；消息日志随流更新。（AI 演绎）
+- 透传中继：`forward_chat_completions(base_url, api_key, model, body)` 任意请求体原样转发（仅允许 model 替换与 include_usage 注入），非流式回完整 JSON、流式回逐事件原始 SSE 帧。（AI 演绎）
+- 错误模型 `ai::Error`（Transport/InvalidConfig/ProtocolError/ProviderRejected/UnsupportedCapability/Closed）。（AI 演绎）
+
+## 应用协议挂载
+
+- **MCP Streamable HTTP**（`mcp` feature）：`McpServer::new(mount, name, version)` + `.tool/.resource/.prompt/.instructions`，`ctx.use_mcp(path, Arc)` 挂载；JSON-RPC 2.0、Mcp-Session-Id 会话、POST 单帧 SSE/json 双形态、GET 保活长连、DELETE 终止，协议版本 2025-06-18/2025-03-26 协商。客户端 `McpClient`（initialize/list_tools/call_tool/read_resource/get_prompt/事件流/终止）。（用户要求 + AI 演绎）
+- **A2A**（`a2a` feature）：`A2aServer::new(mount, name, description, version)` + `.skill/.skill_examples/.on_message`，`ctx.use_a2a` 挂载；Agent Card 发现（agent-card.json/agent.json 双路径）、message/send（即刻终态 Task）、message/stream（SSE 两帧）、tasks/get/cancel。客户端 `A2aClient`（fetch_agent_card/message_send/message_stream/tasks_*）。（用户要求 + AI 演绎）
+- **JSON-RPC 2.0**（`jsonrpc` feature）：通用信封（错误码常量、`parse_body` -32700/-32600 分诊、success/error_response）+ `JsonRpcServer` 方法注册表（`ctx.use_jsonrpc` 挂载，通知 202、未知方法 -32601）；mcp/a2a 信封同源复用。客户端信封 client_request/client_notification/parse_response。（用户要求 + AI 演绎）
+- **WebFinger**（RFC 7033，`webfinger` feature）：`WebfingerServer::new()` 固定挂载 `/.well-known/webfinger` + `on_resource` 异步 resolver；JRD 响应 + CORS `*`、`rel` 过滤、缺失 400/未知 404/非 GET 405；ResourceDescriptor/LinkDescriptor 链式构造；`ctx.use_webfinger(Arc)` 挂载。（用户要求 + AI 演绎）
+- **Mercure**（`mercure` feature）：`MercureHub::new(mount, jwt_secret)` + 进程内 `publish/publish_private` 直推，`ctx.use_mercure` 挂载；SSE 订阅（topic 必填、`*` 与 `path/*` 通配、Last-Event-ID 头/参数双形态回放）、POST 表单发布（选择器未命中 401）、JWT HS256 鉴权（anonymous 可开，subscribe/publish claim 分离）。客户端 `MercurePublisher`/`MercureSubscriber`（本地签发 JWT、Last-Event-ID 断点自动重连）。（用户要求 + AI 演绎）
+- **tus 1.0.0**（`tus` feature）：`TusServer::new(mount, storage)` + `TusStorage` trait（内置 `LocalFsStorage`）+ `ctx.use_tus` 挂载；OPTIONS 发现/POST 创建（Upload-Length 与 Defer-Length 互斥）/HEAD 查偏移/PATCH 断点续传（offset 不等 409）/DELETE；id 白名单防穿越，版本不符 412。客户端 `TusClient`（发现/创建/分块上传断点续传/删除）。（用户要求 + AI 演绎）
+- **metrics**（`metrics` feature）：零依赖 Prometheus 文本 0.0.4 Registry（counter/gauge/histogram，同 name+label 共享句柄；`Registry::global()` 进程单例），`ctx.use_metrics(path, registry)` 挂载端点。（用户要求 + AI 演绎）
+- **HTTP Message Signatures**（RFC 9421，`signatures` feature）：`sign_request`/`verify_request` 对称 API；RFC 8941 手写 parser 子集（签名基逐行重建防篡改）、Ed25519/P-256/ML-DSA 三族算法、`content-digest`（RFC 9530）覆盖 body、created/expires 窗口校验。（用户要求 + AI 演绎）
+- **反向隧道**（`tunnel` feature）：本地无公网服务经云端反向导出。agent 端 `HttpServer::tunnel("ws(s)://cloud/ws?token=...")` 零监听外连（构造器命名红线：`new`=真监听、`tunnel`=隧道），路由与挂载写法与本地完全一致；hub 端 `ctx.use_tunnel("/ws", |t| t.route(token, prefix))` 按 token 导出前缀，外部请求 `<hub><prefix>/<path>` 原样转发（前缀已声明 agent 离线 502、未声明不接管）；Responses 透传由既有 `use_reverse_proxy` 覆盖。帧协议：控制帧 Text JSON + 数据帧 Binary `[stream_id][flag]`（OPEN/DATA/END/CANCEL），一条 WS 复用任意条 h1 流，15s 心跳；单会话并发流上限 64 超限 503；与 `use_transfer_limit` 互斥（注册期 panic）；无限重连指数退避（token 错误不重试）。配套运行体独立为 localserve 项目（agent + hub 双 bin）。（用户要求 + AI 演绎）
+- **MASQUE**（`masque` feature）：CONNECT-UDP（RFC 9298）三传输统一 ConnectUdpSession（h3=扩展 CONNECT+QUIC 数据报 / h1=GET+Upgrade 握手 / h2=扩展 CONNECT+DATAGRAM capsule）；CONNECT-IP（RFC 9486）capsule 承载 + ADDRESS_ASSIGN 等控制 capsule 分流（`use_connect_udp`/`use_connect_ip` 挂载，TUN 对接由 handler 承担）；`utils/capsule.rs` RFC 9297 capsule 帧编解码。h3 `:protocol` 受 h3 0.0.8 白名单限制（WS over h3、CONNECT-IP over h3 留库升级后接入）。客户端 `ConnectUdpClient`（h3 + `pump_to_udp` 一行接 UDP 代理）。（用户要求 + AI 演绎）
+- **OAuth 2.0 / OIDC**（`oidc` feature）：自建 SSO 两端成对。发行侧 `OidcProvider::new(mount, issuer, SigningKey::generate_p256())` + `.client(id, redirect_uris, secret)` 注册客户端 + `ctx.use_oidc(path, Arc)` 挂载，authorize/token/jwks/userinfo/discovery 端点族：授权码 + PKCE S256、refresh 轮换（旧码即废）、redirect_uri 精确匹配（校验失败 400 不重定向，防开放重定向）、`CodeStorage` trait 照 TusStorage 形态（默认 `MemoryCodeStorage`，授权码 10 分钟/refresh 30 天）、`login` 回调挂登录页去向（未配置默认单用户 `Authenticated("user")` 自举闭环）、`profile` 回调扩 userinfo claims；id_token/access_token 复用自研 jwt（ES256/RS256 + kid，`add_signing_key` 多 key 并存支持轮换，JWKS 全发布、签发用 keys[0]），discovery 另挂根别名 `/.well-known/openid-configuration`（协议常量路径，多 provider 先注册先得）。接入侧 `OidcClient::new(issuer, client_id, secret)` + discover/authorize_url（返回 url/state/verifier 三元组，PKCE + state + nonce 自动生成）/exchange/refresh 四方法 + `TokenSet::id_token_claims()`（kid 选 JWKS key 验签 → iss（以 discovery 文档 issuer 为权威）/aud/exp/nonce 校验，at_hash 不校验），签名/验签全走自家 crypto 后端零新增依赖。（用户要求 API 形状 + AI 演绎行为契约）
+
+## WebDAV 家族（`webdav`/`caldav`/`carddav` feature）
+
+- 服务端：dav-server 承载，`ctx.use_webdav_localfs(mount, dir)` / `use_webdav_memfs(mount)` 挂载；REPORT/MKCALENDAR/MKADDRESSBOOK 方法全代解析，挂载前缀与 Destination 头同步剥除（COPY/MOVE 不因前缀失配 409）；`caldav`/`carddav` 开集合语义（`/calendars/`、`/addressbooks/` 下建集合、PUT 存 iCalendar/vCard、REPORT calendar-query 等过滤取回）；principal 自动发现需自定义 DavFileSystem 后端标注，内置后端未做。（用户要求 + AI 演绎）
+- 客户端：`DavClient`——OPTIONS/MKCOL/COPY/MOVE/PROPFIND/PROPPATCH/LOCK/UNLOCK（caldav/carddav 追加 MKCALENDAR/MKADDRESSBOOK/REPORT），Multi-Status 207 零依赖 XML 扫描，calendar-data/address-data 即 iCalendar/vCard 原文。（AI 演绎）
 
 ## 流媒体（StreamHub：推流 / 拉流分发 / 点播）
 
-- 定位：potato 内建流媒体服务能力——推流（ingest）、拉流分发（live）、点播（VOD）、推流鉴权，多协议；全部挂非默认 feature（media 底座 + flv/hls/vod/rtmp/rtsp-pull/rtsp-server/moq，随 full 开启），不影响 no_std lite 与默认构建。（用户要求 + AI 演绎）
-- 红线一（透传不转码）：协议转换只做封装层重打包（demux/remux + 参数集透传），不做音视频转码；ffmpeg/gstreamer 等 C 绑定永不进依赖树。（AI 演绎）
-- 红线二（路径灵活）：一切媒体端点挂载 path 在挂载接口处指定，不强制默认路径。（用户要求）
-- 架构：StreamHub 媒体总线（学 MediaMTX）——path（`{app}/{stream}`）为键的流表，发布/观看与协议解耦；RTMP 推流、WHIP 推流、RTSP 代理拉流汇入同一总线，HTTP-FLV/WS-FLV/HLS/WHEP/RTMP 播放都是订阅者，协议转换由「解封装→MediaPacket→再封装」自动完成；统一消息 `MediaPacket{track_id, timestamp_ms, keyframe, payload}`（视频 Annex B、AAC 裸帧、Opus 裸包；解码配置随 CodecConfig 经 TrackInfo 携带），hub 内时间戳统一毫秒（出 RTP ×90 换 90kHz，HLS/fMP4 毫秒直写 timescale 1000）；GOP cache 缓存最近一个完整 GOP（上限默认 2500 帧，可按流关闭）保证新订阅者从可解码起点出流；发布者断开保留缓冲延迟窗口允许断连续推。**进程一总线**：`MediaHub` 不再公开构造（pub(crate)），`media/hub.rs` 内 `static BUS: OnceLock<MediaHub>` + `bus()` 单例，全部挂载家族/服务端三件套/客户端桥接器统一经 `bus()` 取总线（测试进程内共享，用例以唯一 path 隔离）；模块级自由函数 `potato::push`/`media::subscribe`/`streams`/`kick_publisher`/`kick_viewers`/`path_exists` 为总线门面。（用户要求「进程一总线」+ AI 演绎，参照 MediaMTX/SRS/ZLM）
-- 协议矩阵：推流 = RTMP（自研 sans-io 核 + Enhanced-RTMP FourCC 扩展）/ WHIP / RTSP ingest（ANNOUNCE+RECORD 推入）/ RTSP 拉流代理（相机转投）；拉流 = HTTP-FLV / WS-FLV / HLS（fMP4 切片 + LL-HLS：PART/SERVER-CONTROL/PRELOAD-HINT/阻塞 reload）/ WHEP / RTMP 播放 / RTSP playback（DESCRIBE/SETUP/PLAY 喂 VLC/ffplay/NVR）；点播 = HTTP MP4 Range（已有能力）+ 录制回放（DVR：Recorder session/segment 双型 + 边录边点播 playback API + HLS-VOD playlist）；DASH 不做。（用户要求「多协议」+ AI 演绎分期）
-- 拍板（2026-12-03）：① WebRTC 媒体面沿用 webrtc-rs（现有 SFU/WHIP/WHEP 零重写）；② HLS 切片容器 fMP4 先行（一份 fMP4 mux 复用于直播切片/录像/点播，TS 后补）；③ RTMP sans-io 核进主库 rtmp feature；④ 三组依赖选 mp4（alfg）、m3u8-rs、rml_amf0——其中 m3u8-rs 主打解析，直播 playlist 生成侧自行拼装文本；⑤ 接受「AAC→Opus 不转码」WHEP 编解码约束为产品口径（纯 AAC 音轨流对 WHEP 返回不支持，提示改走 HTTP-FLV/HLS，文档明示）；⑥ MoQ 排期（P3 实验 feature，走已有 webtransport 地基，协议未定稿不进生产路径），SRT 不排期（srt-rs 约六年零维护，保持观察）。（用户要求）
-- 鉴权三件套（推流鉴权第一优先）：进程内钩子（publish_auth/play_auth 随推流/观看调用标注，entry 级随流存续——断连窗口内重推/观看自动沿用，拒绝即断开：RTMP 回错、WHIP/WHEP 回 403/410、HTTP-FLV/HLS 回 403）+ URL 签名（nginx secure_link 语义：HMAC-SHA256(expire+path[+客户端特征], secret) base64url 随 URL 携带，无效 403 过期 410，签发/校验两侧 API）+ on_publish 外呼 webhook（SRS 语义兼容：POST JSON，2xx 且 code=0 放行）；WHIP/WHEP 走流级钩子鉴权（query 进 url_params + client_addr；RFC 9725 Bearer 未内建）；HLS 只做 playlist 级会话 + 短时效签名（segment 级独立鉴权会打爆 CDN 缓存，不做，key_uri 挂钩位原样透出）。（AI 演绎）
-- 管理 API：`use_media_api(path)` 流列表（path/发布者/观看数/码率）与踢流，挂载 path 可指定，数据取进程总线单例；控制 API 鉴权复用 use_preprocess 钩子。（AI 演绎）
-- **统一直播挂载（声明式）**：`#[potato::http_live("/live", Ts, auth = token_check, fragment = .., ..)]` 一个标注即挂载（编译期 inventory 登记，`HttpServer::serve()` 自动装配，configure 零手挂；`use_live`/`use_live_with` 已移除，`use_http_flv`/`use_ws_flv`/`use_hls` 旧挂载同批移除，Handler 类型保留可自行组合）。标注参数：首位挂载前缀、容器 ident `Fmp4`（默认）/`Ts`、`auth = <函数路径>`（`async fn(MediaRequest) -> Result<(), AuthReject>`，对该挂载 WS-FLV/HTTP-FLV/HLS 三种拉流形态统一生效，先于流存在性判定——未授权探测一律 403 不泄露流存在性，过后照旧走 hub 流级钩子两层叠加）、HLS 旋钮命名参数 `fragment`/`window`/`llhls`/`part_target`/`key_uri`/`playlist_type`（逐字对应 `HlsConfig`）。函数体是每帧加工钩子（返回即 dispatch）：本挂载消费的每个 `MediaPacket` 在总线出口与容器切片器之间调用一次（加工一次、切片后扇出，不逐观众重复算）；四形态矩阵——`&mut MediaPacket -> ()`（就地加工，空函数体即透传；`&MediaPacket` 只读同行为）/`&mut MediaPacket -> anyhow::Result<()>`/`MediaPacket -> MediaPacket`/`MediaPacket -> anyhow::Result<MediaPacket>`，Err = 给推流端报错并中止推流（复用 hub kick_publisher 链路，订阅者按发布者下线既有语义收尾），矩阵外签名与 `Ts`+`llhls` 组合宏展开期 `compile_error!`。播放器路由与流键剥挂载口径不变；TS 容器 playlist：版本 3、`seg{N}.ts` 段名、无 init 段（init.mp4/part 类资源请求 404 文本），只直通 H264/AAC（PAT/PMT/PES + ADTS 补头自研打包器，零新依赖），非直通兼容轨道（VP8/Opus 等 WHIP 源）的流在 TS 挂载下 playlist 请求 404 文本；挂载前缀为前缀匹配，嵌套子挂载会被外层吞掉（并存挂载用兄弟前缀）。（用户要求 2026-12-11 三轮拍板）
-- **参数化推流面**（无全局设置）：`potato::push!(path, key = "value", ...)` 宏与程序化 `potato::push(&MediaRequest)` 双形态入总线；五件套参数随调用标注（http 头式 `Key = "value"` 形态）——`gop_cache`（既有 MediaRequest 槽，缺省开）/`continue_push_ms`（断连窗口毫秒）/`on_publish_webhook`（URL）/`publish_auth`/`play_auth`（鉴权钩子闭包），全部缺省走内部默认、无任何全局 configure；钩子与 webhook 随流存续（重推可省略），同 path 已有活跃发布者 → Err(403 "path already publishing")。（用户要求）
-- 路径灵活性整改（红线二落地）：normalize_mount 重复实现抽 `utils/path.rs`；媒体端点家族均 path 首参挂载——直播三容器收编 `#[http_live]`（声明式标注，`use_live`/`use_live_with` 已移除），`use_whip`/`use_whep`/`use_moq`/`use_media_api`/`use_vod` 同签名（去 hub 参，数据面统一进程总线），`use_whip_room`/`use_whep_room`/`use_vod_with_auth` 保持；webrtc WS 信令路径进管线项（默认 "/ws" 降级为「默认值 + 覆盖入口」）；mcp/a2a/mercure/tus/jsonrpc 统一 `use_x(path, server)`（挂载处可覆盖构造默认）；gRPC/ACME/MASQUE/webfinger 等**协议强制**路径保留为「协议常量 + 可覆盖」范例口径。（用户要求，整改已全部落地）
-- **RTMP 独立监听三件套**（规则二落地）：`potato::RtmpServer::new(addr)` + `configure(|cfg| ...)`（RtmpConfig：read_timeout_secs/max_connections/max_chunk_size/max_message_size + 推流鉴权便捷开关 `require_publish_auth`/`auth_secret`——URL 签名校验先行、hub `publish_auth` 钩子后裁决，开关开而 secret 缺失启动即报错）+ `shutdown_signal()`/`set_shutdown_grace()`/`serve()`（无参，内部取进程总线单例；watch 广播 drain + 连接排空）；旧 `media::rtmp::serve/serve_with_config` 与 `RtmpServerConfig` 转 deprecated 薄别名，`HttpServer::serve_rtmp` 移除；token 形态便捷校验未做（media/auth 无现成函数，待拍板）。（用户要求 + AI 演绎）
-- **RTSP 独立监听三件套**（规则二落地）：`potato::RtspServer::new(addr)` + `configure(|cfg| ...)`（RtspConfig：read_timeout_secs/max_connections + `require_publish_auth`/`auth_secret`——ANNOUNCE URL 签名便捷校验先行、hub 钩子后裁决，开关开而 secret 缺失启动即报错）+ `shutdown_signal()`/`set_shutdown_grace()`/`serve()`（无参，内部取进程总线单例）。RTSP 1.0（RFC 2326）双端点：ingest = ANNOUNCE（SDP sprop-parameter-sets → avcC）→ SETUP（TCP interleaved 协商）→ RECORD 收 RTP（复用 rtsp_pull 的 H264Depay 与 SDP 解析，RFC 6184 重组 Annex B）；playback = DESCRIBE（TrackInfo → SDP 生成）→ SETUP trackID 定轨 → PLAY 起播放泵（RFC 6184 单 NAL/FU-A + keyframe 前注入 SPS/PPS + AU 末包 marker、RFC 3640 AAC-hbr，毫秒×90 换 RTP 时间戳，Session 头带 timeout 宣告）。UDP RTP 协商不做（461 UnsupportedTransport），RTSP 2.0（RFC 7826）不做；PAUSE/TEARDOWN/GET·SET_PARAMETER 保活齐；不存在的流 DESCRIBE 按 404 表达（hub "stream not found" 哨兵映射）。（用户要求 + AI 演绎）
-- **媒体挂载钩子补全**：`use_whip_room(path)`/`use_whep_room(path)`（进程级 Room 单例形态专用钩子，消掉手工 use_custom_async 包装；与 hub 形态互斥）；`use_vod_with_auth(path, source, hook)` 点播可选鉴权（403 语义，`use_vod` 签名不变，枚举参数收敛不做）。（用户要求 + AI 演绎）
-- 依赖（2026-12-03 实查拍板）：mp4 0.14（alfg，init segment/DVR/点播生成与解析）、m3u8-rs 6.0（HLS 客户端解析）、rml_amf0 0.3（RTMP AMF0）；参数集提取（SPS 尺寸/ASC 通道数）自研解析不引新树；fMP4 片段 mux 自研薄层（直播切片/点播拼接共用），mp4 crate 承担完整 MP4 文件读写；FLV mux/demux、TS mux（PAT/PMT/PES+ADTS，已落地见统一直播挂载）自研。（用户拍板 + AI 演绎）
-- 客户端面：HLS 拉流客户端（`client/hls.rs`：m3u8-rs 解析 master/media playlist、VOD 顺序下载与 LIVE 滚动跟随，get_streaming 衔接）、RTMP 推流客户端（复用 sans-io 核）与 RTMP 拉流客户端（`client/rtmp_play.rs`：RtmpPullClient connect→connect_app→play→逐 MediaPacket recv——序列头注册轨、帧 demux 复用 `flv_tag_to_packet`（Annex B/AAC 裸帧），StreamEof/onStatus Stop 类码→正常结束，推/拉共用 `connect_and_handshake`；RtmpPuller 后台总线桥接与 RtspPuller 同构，URL `rtmp://host[:port]/app/stream` 末段流名，add_track 跟随序列头增长）。（AI 演绎）
-- **MP4 文件转推**：`RtmpPushClient::send_mp4(reader)` 全速 / `send_mp4_realtime(reader)` 实时节流（镜像 send_media 族形态：connect→connect_app→publish→send_mp4→finish，`impl AsyncRead + Unpin` 入参整体读入内存——解封装需 Read+Seek）。`media/mp4_demux.rs`（feature `hls`/`vod` 任一启用）：mp4 crate 0.14 解封装 H264/AAC 直通——首个 H264 轨 avcC（track SPS/PPS 经 build_avcc）+ 首个 AAC 轨 ASC（AOT/freq/通道重建，与 parse_asc 互逆），样本视频 长度前缀→Annex B、AAC 裸帧原样，双游标按毫秒时间戳合流（同毫秒视频先行；read_sample 为 1 基编号）；时间戳按轨道 timescale 折毫秒，composition time 不拆分（hub 毫秒单时间戳口径，flv.rs cts 恒 0 同款，B 帧按 DTS 间隔）；序列头+样本经 FlvTag 结构直写 RTMP 消息（不经 FLV 字节序列化），其余轨忽略、无可用轨报错。（用户要求落实 todo MP4 转推 + AI 演绎；接口零修改——新增方法纯镜像既有模式，todo 原稿的 send_media_packets 新入口形态不需要）
-- **通用拉流面**：`potato::client::pull(url)` 单自由函数按 scheme 自动分流四承载——`rtmp://` → RtmpPullClient 直连、`rtsp://` → RtspPuller 桥进进程总线后订阅泵出（该流同总线可见，进程内其他观看者零接线共享，级联桥接免费成立；同 path 已有发布者 → 403）、`http(s)://…/*.flv` → HTTP-FLV chunked、`ws(s)://` → WS-FLV binary 帧；统一收 `PullStream`（`recv()` 断链/chunked 终结/WS Close → `Ok(None)`、`tracks()` 随序列头增长）；FLV 序列头/script 内部消化不冒泡；`.m3u8` 结尾 Err 提示走 HlsClient（HLS 段粒度与 MediaPacket 不同不在通用拉流面）；FLV demux 核模块私有（feature `rtmp`/`flv`/`rtsp-pull` 任一开启可用）。（用户要求 + AI 演绎）
+- 定位与红线：推流、拉流分发、点播、鉴权多协议，全部挂非默认 feature（media 底座 + flv/hls/vod/rtmp/rtsp-pull/rtsp-server/moq，随 full 开启）；红线一透传不转码（协议转换只 demux/remux + 参数集透传，ffmpeg/gstreamer 等 C 绑定永不进依赖树）；红线二媒体端点路径在挂载接口处指定，不强制默认路径。（用户要求 + AI 演绎）
+- 进程一总线：StreamHub 进程级 OnceLock 单例（`media/hub.rs::bus()`），MediaHub 不公开构造，门面自由函数 `push`/`media::subscribe`/`streams`/`kick_publisher`/`kick_viewers`/`path_exists`；path（`{app}/{stream}`）为键的流表，发布/观看与协议解耦，协议转换 = 解封装→MediaPacket→再封装；统一消息 `MediaPacket{track_id, timestamp_ms, keyframe, payload}`（视频 Annex B、AAC/Opus 裸帧，hub 内毫秒单时间戳）；GOP cache 保证新订阅者可解码起点（可按流关闭）；发布者断开保留缓冲窗口允许断连续推。（用户要求 + AI 演绎）
+- 协议矩阵：推流 = RTMP（自研 sans-io 核 + Enhanced-RTMP FourCC）/ WHIP / RTSP ingest / RTSP 拉流代理；拉流 = HTTP-FLV / WS-FLV / HLS（fMP4 切片 + LL-HLS）/ WHEP / RTMP 播放 / RTSP playback；点播 = HTTP MP4 Range + DVR 录制回放 + HLS-VOD playlist；DASH 不做。（用户要求 + AI 演绎）
+- 依赖拍板：mp4（alfg）/ m3u8-rs / rml_amf0 三组 + fMP4 mux、FLV mux/demux、TS mux（PAT/PMT/PES+ADTS）自研零新依赖；WebRTC 沿用 webrtc-rs；「AAC→Opus 不转码」WHEP 约束为产品口径（纯 AAC 音轨流 WHEP 返回不支持，提示改走 FLV/HLS）；MoQ 为实验 feature 不进生产路径，SRT 不排期。（用户要求）
+- 统一直播挂载：`#[potato::http_live("/live", Ts, auth = token_check, fragment = .., ..)]` 一个标注挂载（编译期 inventory 自动装配，configure 零手挂），容器 ident `Fmp4`（默认）/`Ts`；`auth = <fn>` 挂载级钩子（`async fn(MediaRequest) -> Result<(), AuthReject>`）对该挂载三拉流形态统一生效且先于流存在性判定（未授权一律 403），过后照旧走 hub 流级钩子两层叠加；HLS 旋钮命名参数 `fragment/window/llhls/part_target/key_uri/playlist_type` 逐字对应 HlsConfig；函数体为每帧加工钩子（`&mut MediaPacket -> ()` 四签名形态，Err=报错中止推流），加工一次扇出、不逐观众重复算；Ts 容器只直通 H264/AAC（无 init 段，playlist 版本 3），`Ts`+`llhls` 组合编译期报错；播放器路由与流键剥挂载口径；挂载前缀为前缀匹配，嵌套子挂载被外层吞（并存用兄弟前缀）。（用户要求三轮拍板）
+- 参数化推流（无全局设置）：`potato::push!(path, key = "value", ..)` 宏或程序化 `potato::push(&MediaRequest)` 双形态入总线（`MediaRequest::publish/play(path, protocol)` 构造；编程面 `Publisher::add_track/send/finish`、`Subscriber::recv/tracks/wait_tracks`）；五件套参数随调用 header 式标注——`gop_cache`/`continue_push_ms`（断连窗口毫秒）/`on_publish_webhook`/`publish_auth`/`play_auth`，全部缺省走内部默认；钩子与 webhook 随流存续（断连窗口内重推自动沿用）；同 path 已有活跃发布者 Err 403。（用户要求）
+- 鉴权三件套：进程内钩子（publish_auth/play_auth 随推流/观看标注，拒绝即断开：RTMP 回错、WHIP/WHEP 403/410、HTTP-FLV/HLS 403）+ URL 签名（`sign_url`/`verify_url`，nginx secure_link 语义 HMAC-SHA256 base64url，无效 403 过期 410，支持绑客户端 IP）+ on_publish webhook（SRS 语义：POST JSON 2xx 且 code=0 放行，响应可带 kick_at 到期断流）；HLS 只做 playlist 级会话 + 短时效签名（segment 级独立鉴权不做，key_uri 挂钩位原样透出）；WHIP/WHEP 走流级钩子鉴权。（AI 演绎）
+- 管理 API：`ctx.use_media_api(path)` 流列表（path/发布者/观看数/码率）与踢流（GET list / POST kick），数据取进程总线单例；控制 API 鉴权复用 use_preprocess。（AI 演绎）
+- RTMP 三件套（规则二）：`potato::RtmpServer::new(addr)` + `configure`（RtmpConfig：read_timeout_secs/max_connections/max_chunk_size/max_message_size + `require_publish_auth`/`auth_secret` 便捷开关——URL 签名先行、hub 钩子后裁决，开关开而 secret 缺失启动报错）+ `shutdown_signal`/`set_shutdown_grace`/`serve()`（无参取进程总线）；旧自由函数 serve 为 deprecated 薄别名。（用户要求 + AI 演绎）
+- RTSP 三件套（规则二）：`potato::RtspServer::new(addr)` 同款五件套（RtspConfig 同款鉴权开关）。RTSP 1.0 双端点：ingest = ANNOUNCE（SDP→avcC）+ SETUP（TCP interleaved）+ RECORD；playback = DESCRIBE+SETUP+PLAY（RFC 6184 单 NAL/FU-A + keyframe 前注入 SPS/PPS、RFC 3640 AAC-hbr，毫秒×90 换 RTP）；UDP 协商不做（461）、RTSP 2.0 不做；不存在流 DESCRIBE 404。（用户要求 + AI 演绎）
+- 拉流代理：`RtspPuller::start(url, path, auth_params)` rtsp:// 相机外源拉进进程总线（H264→Annex B，同总线观看者零接线共享）；`RtmpPuller::start` 同构桥接 rtmp:// 外源。（AI 演绎）
+- DVR 与点播：Recorder 双计划型（Session 断流收尾单文件 / Segment 按时长+关键帧切），RecordJob `on_record` 钩子、`finish()`→RecordingMeta（`hls_playlist()` 生成 HLS-VOD）；`VodSource::local_fs(dir)` 录像目录源；`ctx.use_vod(path, source)`（list/get/hls 路由）/`use_vod_with_auth`（403/410）。（AI 演绎）
+- 媒体客户端：`RtmpPushClient`（connect→publish→send_media FLV 转推 / send_mp4·send_mp4_realtime MP4 文件转推全速/实时节流，H264+AAC 直通、双轨按毫秒合流）→finish；`RtmpPullClient`（connect→play→recv MediaPacket，序列头注册轨）；`HlsClient`（master/media playlist、VOD 顺序 + LIVE 滚动跟随、BYTERANGE）；通用拉流 `potato::client::pull(url)` 按 scheme 分流四承载（rtmp:// / rtsp:// 桥进总线共享 / *.flv / ws(s)://）统一 `PullStream`（recv None=结束、tracks 随序列头增长；.m3u8 提示走 HlsClient）。（用户要求 + AI 演绎）
+- MP4 解封装（media/mp4_demux，feature hls/vod 任一）：avcC/ASC 参数集重建、长度前缀→Annex B、composition time 不拆分（B 帧按 DTS 间隔）。（AI 演绎）
 
+## 实时通信（WebRTC / WebTransport / MoQ）
 
+- WebRTC SFU（`webrtc` feature）：进程级 SFU（create_room/handle_offer/subscribe/forward_track）+ WS 信令 `ctx.use_webrtc()` builder（JSON-RPC 2.0 信令 join_room/publish/subscribe 等，默认 `/ws` 可覆盖，max_peers/ice_servers 可配）；RtpInbound/RtpOutbound 桥接媒体总线（RTP↔MediaPacket）。客户端 `WebRTCClient`（enter_room/publish/subscribe→订阅流/DataChannel chat）。（AI 演绎）
+- WHIP/WHEP（`webrtc` feature）：`ctx.use_whip(path)`/`use_whep(path)` 总线形态推/拉端点（POST SDP→201 answer、DELETE 撤会话）；`use_whip_room`/`use_whep_room` 房间 legacy 形态（与 hub 形态互斥）；ICE 仅 host 候选无外部依赖。客户端 `WhipClient.publish`/`WhepClient.subscribe`（answer_sdp/resource_url/ice_servers/terminate）。（用户要求 + AI 演绎）
+- WebTransport（`webtransport` feature）：`ctx.use_webtransport(path, handler)` 会话挂载——运行时仅 h3 承载，非 h3 入口启动即 eprintln 告警；裸 quinn 实验入口 `potato::WebTransport` 已 `#[deprecated]` 引导迁移客户端形态。客户端 `WebTransportClient`（扩展 CONNECT + 会话生命周期 + 双向/单向流/数据报；h3 0.0.8 无公开 WT 会话 API，规范服务端发起的流不可收，模块文档标注互通限制）。（用户要求 + AI 演绎）
+- MoQ（`moq` feature，实验）：`ctx.use_moq(path)` 会话端点（SETUP/ANNOUNCE=总线 push / SUBSCRIBE=subscribe）；协议未定稿不进生产路径。（用户要求）
 
-- 目的：让 potato 上 The Benchmarker 社区 HTTP 榜单（TechEmpower 停运后的接续选择）。（用户要求，2026-11-26）
-- 内容：`benchmark/web-frameworks/` 为 the-benchmarker/web-frameworks 的克隆（浅克隆），新增 `rust/potato/` 参赛目录（config.yaml、Cargo.toml、src/main.rs），实现 v2 六路由契约（静态/动态路由、方法分发、JSON 序列化/反序列化、multipart 上传），监听 3000 端口。二进制必须命名 `server`（语言模板固定取 `target/release/server`）。（AI 演绎，规格依据仓库 SCENARIO.md 与 .spec/v2/*.feature）
-- 契约要点：v2 为默认契约（config.yaml 省略 specs 即选 v2）；seed 参数与用户 ID 需按原始查询串/解码后校验（重复参数名、8 位 ASCII 数字、8 位小写字母）；媒体类型白名单外返回 415；上传要求识别重复 file 部件、filename="" 未选中输入与头残缺段。验收方式：WSL 装 cucumber/rspec 后跑官方套件 `BENCHMARK_URL=http://127.0.0.1:3000 cucumber --require .spec/support --require .spec/step_definitions .spec/v2`（382 场景全过，2026-12-02）；本机 core.autocrlf 会把 deserialization.json 尾部 LF 检出成 CRLF 破坏其 10,742 字节定长断言，跑前需 `git show HEAD:deserialization.json > deserialization.json` 恢复 LF。（AI 演绎）
-- 参赛实现依赖 potato API：`raw_query()` 原始查询串访问、multipart 元数据（`body_dup_files`/`body_unselected_files`/`body_malformed_multipart`）、`PipeContext::set_disable_compress` 响应压缩开关（v2 要求响应不得带 Content-Encoding）。已随 0.5.0 发布，Cargo.toml 引 `potato = "0.5"`。（AI 演绎）
-- 版本-成绩归因（2026-12-16 同窗 ABBA 三方向实测：crates.io 0.5.5 / 0.5.6 / 本地工作树三个服务端，上游 main.rs 逐字同源 + wfb profile + 服务端钉 0-3/客户端钉 4-19/15s 闭环 d1，三版本 GET / 响应字节逐位一致）：已发布 0.5.6 与 0.5.5 服务端热路径**源码级一致**（唯一差异在 TLS 构建器与 cfg 门控），同窗配对 0.975~0.987 带内等效——榜单钉 `potato = "0.5.5"`（caret）下一轮会解析到 0.5.6，**成绩不会变**；本地未提交优化（分发翻转/读快路径/常量空 200/covers_all）同窗实测 +8.6%/+8.6%/+11.2%（64/256/512c 干净对中位，四物理核环境 +13.6%）才是真实版本效应——**必须提交并发布新版（0.5.7）榜单才会改写**。复刻台：`~/tmp/wfb_v/{serve055,serve056,servelocal}`。（AI 演绎实测）
-- 环境偏差定案（同上 + E2 四物理核 / E3 全核不钉 / E4 客户端不钉核矩阵）：may 差距跨环境稳健复现（本地 0.816~0.867 vs 榜单 0.818~0.846，±6% 内）；ohkami 差距仅 64c 复现（0.94 vs 0.90），256/512c 本地 0.94~0.95 vs 榜单 0.83~0.84（约 +13pp 环境偏差），客户端争核（E4）仅解释 ~2pp 非主因。榜单机器对所有框架有 1.4~2.0× RTT 抬升（随并发放大）并按 CPU/req 差异放大排名差距（potato-ohkami RTT 差距被放大 2.6 倍）；仅改服务端核形态即可让同对二进制摆动 18pp（local vs may @512c：E2 四物理核 0.817 vs E3 全核不钉 0.999）——「A 这边快 B 那边快、换环境评分乱跳」是闭环压测环境敏感性的固有现象，跨环境只有同窗配对比率可信。（AI 演绎实测）
-- 修复 d1 重构回归：请求解析 SpecialHeader 分派重构时 Content-Length/Transfer-Encoding/Host 三头校验后未入库，导致 content-length 请求体被静默丢弃、chunked 永不识别；已补回三头入库（校验语义不变）。（AI 演绎发现并修复，2026-11-26）
-- 上游流程：改动不提交，待主人确认后自行 commit/push 至 fawdlstty/web-frameworks 并向 the-benchmarker/web-frameworks develop 分支发 PR。（用户要求）
+## HTTP 客户端
+
+- 便捷入口：无会话自由函数族 `get/post/post_json/put_json/delete/head/options/connect/patch/trace`（每次一次性 Session）；bang 宏 `get!(url, Header = value, ..)` 等 9 个，url 经 `http11(url)/http2(url)/http3(url)` 包装选协议（裸 url 默认 h1.1）。（AI 演绎）
+- `Session`：`new_request`+`do_request`（请求级超时 + 重定向循环 + 连接复用）、`do_request_isolated` 一概不复用；便捷方法族与 `*_isolated` 全套；h2/h3 各有 `H2Session`/`H3Session`（同款配置面）。（AI 演绎）
+- TLS 与代理：`ClientTlsConfig`（追加自签根证书/客户端证书双向认证/跳过校验/ALPN 覆盖）全入口（h1/h2/h3/WS）共用；`ProxyConfig`（URL/环境变量解析，Basic 认证）——https 目标 CONNECT 隧道叠加 TLS、http 目标绝对 URL；仅 h1/h2 支持代理（QUIC 无法经 HTTP 代理）。（AI 演绎）
+- 生命周期：连接超时/请求超时全覆盖；重定向跟随（301/302/303 转 GET 清体、307/308 保方法保体、循环检测返回末响应、跨 host 剥凭据、相对 Location 按 RFC 3986 重建）；h1 连接池（Connection:close/异常自动重拨）；`SharedH2Client`/`SharedH3Client` 单连接多请求并发句柄（探活失败自动重建）。（AI 演绎）
+- 响应消费：gzip 自动解压默认开（总量上限防压缩炸弹，`without_auto_decompress` 关）；`get_streaming` 任意 chunked 接管为 Stream；trailers 三协议齐收；103 Early Hints 收入 `early_hints`；SSE Content-Type 自动转流；Range 消费侧 `parse_content_range`/`parse_multipart_byteranges`（HLS/S3 类客户端地基）。（AI 演绎）
+- SSE：`SseStream`（W3C 全规则解析）+ `SseSubscriber`（断线重连带 Last-Event-ID；传输层失败重试，HTTP 层拒绝立即报错不重试）。（AI 演绎）
+- 上传与 Cookie：`post_stream`/`send_request_streaming`（AsyncRead chunked 逐块直写）；`MultipartForm`/`post_multipart`（RFC 7578，text/file/part 三形态）；`CookieJar`（域/路径/secure/过期语义，会话自动注入与捕获，`with_cookie_jar` 挂载）。（AI 演绎）
+- 代理转发会话 `TransferSession`：`from_forward_proxy`/`from_reverse_proxy(req_path_prefix, dest_url)`（连接复用转发、WS 升级、hop-by-hop 剥离）+ `with_ssh_jumpbox`（`ssh` feature：反向代理改经 SSH 跳板机建连转发）。（AI 演绎）
+- 未做：RFC 8441 WebSocket-over-h2 客户端侧（h2 crate 客户端无扩展能力，上游阻塞；服务端侧已支持）。（AI 演绎）
 
 ## 加密后端（aws-lc 默认 / ring 可选，互斥 feature）
 
-- 互斥双后端 feature `aws-lc`（默认随 default）与 `ring`：同时开启编译期 compile_error 拒绝；下游选 ring 或双后端均不启用均需 `default-features = false`。九个三方加密依赖（tokio-rustls/rustls-webpki/quinn/rcgen/instant-acme/russh/webrtc/rtc）基础声明一律不带后端 feature，由二 feature 分别 forwarding（`?/aws_lc_rs` 系 vs `?/ring` 系）；dev-deps 同口径不带后端 feature（weak `?/` forwarding 对 dev 启用的包同样生效，dev-deps 硬编码会经 feature unification 并集在 ring 模式 cargo test 时混入 aws-lc 成双 provider）；ML 后量子 ring 模式经纯 Rust `ml-kem` 0.3 / `ml-dsa` 0.1 引入（ML 不裁剪）。（用户要求 + AI 演绎落实）
-- 无后端 std-only 可编译（2026-12-14 拍板）：双后端均未启用时 std 树整体编译通过，SSL 能力整体缺席——tls 关闭时公共 TLS API 随 cfg 剔除、`use_ssl` 请求运行时报"TLS 功能未启用"；tls/http2/grpc/http3/webtransport/masque/dns/doq/acme/webrtc 任一启用而无后端时 lib.rs compile_error 引导启用 `aws-lc` 或 `ring`；sha1/sha1_parts/sha256/hmac_sha256 原语回落 RustCrypto（sha1/sha2/hmac）纯 Rust 实现（输出字节与后端一致），websocket 握手/jwt/media 鉴权继续可用，非对称签名（signatures 非对称面、Ed25519/P-256、ML 家族）随后端整体缺席。（用户要求 + AI 演绎落实）
-- `potato/src/crypto.rs`（std，经 full 导出）：`backend` 别名随 feature 切换（aws-lc → `aws_lc_rs`、ring → `ring`），摘要/MAC（sha1/sha1_parts/sha256/hmac_sha256，WebSocket 握手与 media 鉴权共用）经别名双后端直通、无后端走 RustCrypto 兜底；Ed25519/P-256 原语与 FIPS 203 ML-KEM（`MlKemAlgorithm` 512/768/1024）与 FIPS 204 ML-DSA（`MlDsaAlgorithm` 44/65/87、生成/种子/PKCS#8）公开 API 双实现同签名——公共 API 统一语义（ML-KEM dk 统一 expanded 形态，ring 侧内部 seed↔expanded 换算；ek/公钥/签名/PKCS#8 字节形态 FIPS 标准天然一致）；TLS provider `crypto_provider()`：aws-lc 版默认套件上优先 ML-KEM 混合 kx 组 + ML-DSA 验签表（`AwsLcMlKeyProvider` 支持 ML-DSA PKCS#8 私钥 TLS 1.3 签名），ring 版为 rustls ring 默认 provider（无 TLS PQC，回落经典组；需要 TLS PQC 必须用 aws-lc）；`install_default_crypto_provider()` 幂等安装，服务端各入口与客户端 `build_client_config` 共用。（AI 演绎）
-- JWT：`jsonwebtoken` 依赖移除（其多版本无 ring 后端、11 硬编码 aws-lc-rs 是依赖树重复版本唯一根因），HS256 自研 `utils/jwt.rs`（固定 header、常数时间签名比对、exp + leeway 60 对齐 `jsonwebtoken::Validation` 语义），公共出口 `potato::jwt`；走 `crypto::hmac_sha256` 双后端通用。（用户要求 + AI 演绎）
-- `signatures` feature（RFC 9421）扩 ML-DSA：`SigningKey::from_mldsa_seed` / `VerifyingKey::from_mldsa_public_base64`，alg 标识 `"ml-dsa-44"|"ml-dsa-65"|"ml-dsa-87"`（IANA 注册中的 RFC 9421 后量子扩展）；Ed25519/P-256 经 backend 别名双后端（P-256 裸 32 字节标量手写 RFC 5915 PKCS#8 导入；ring 强制 ECPrivateKey 带 [1] publicKey，ring 模式经 p256 点乘推导补全公钥）。（用户要求 + AI 演绎）
-- no_std lite 无加密后端（aws-lc-rs/ring 均不支持 no_std）：lite 的 WebSocket 握手摘要 std 下走 `crate::crypto`、no_std 下退化内联 SHA-1（仅 RFC 6455 魔数常数，no_std 本就无 TLS/签名等加密面）。（AI 演绎）
-- 回归：`potato/tests/test_ml_crypto.rs`（sha1/sha256/hmac RFC 向量、ML-KEM 三参数集封装往返+篡改、ML-DSA 三参数集签名往返+PKCS#8 往返、RFC 9421 ML-DSA-65 HTTP 签名往返+body 篡改检测、ML-DSA-65 自签证书 HTTPS 端到端握手，TLS 集成段仅 aws-lc）+ 跨后端互操作向量终审（两后端固化的静态向量双向消费：ML-KEM dk/ek/ct/ss、ML-DSA 签名互验、seed→公钥派生一致、PKCS#8 互通）。已知边界：`--target all` 下 quinn-proto 的 wasm32 专属硬依赖 ring 仍出现（potato 不构建 wasm，无实际影响）。（AI 演绎）
+- 互斥双后端 `aws-lc`（默认）与 `ring`：同开编译期拒绝；下游选 ring 或双后端均不启用需 `default-features = false`；九个三方加密依赖基础声明不带后端 feature，由二 feature 分别 forwarding；ML 后量子 ring 模式经纯 Rust ml-kem/ml-dsa 引入（ML 不裁剪）。（用户要求 + AI 演绎）
+- 无后端 std-only 可编译：TLS 能力整体缺席（`use_ssl` 请求运行时报未启用，tls 关闭时公共 TLS API 随 cfg 剔除）；sha1/sha256/hmac_sha256 回落 RustCrypto 纯 Rust（websocket 握手/jwt/media 鉴权可用）；依赖 SSL 的 feature（tls/http2/grpc/http3/webtransport/masque/dns/doq/acme/webrtc）无后端时 compile_error 引导。（用户要求 + AI 演绎）
+- `potato::crypto`：摘要/MAC（sha1/sha1_parts/sha256/hmac_sha256）双后端直通、无后端走 RustCrypto 兜底；Ed25519/P-256 验证原语；ML-KEM（FIPS 203，512/768/1024 封装）与 ML-DSA（FIPS 204，44/65/87 签名、seed/PKCS#8）双实现同签名 API（字节形态 FIPS 标准天然一致）；TLS provider `crypto_provider()`——aws-lc 版默认 ML-KEM 混合 kx 组 + ML-DSA 验签表，ring 版经典组（需要 TLS PQC 必须用 aws-lc）；`install_default_crypto_provider()` 幂等安装。（AI 演绎）
+- JWT：`jsonwebtoken` 依赖移除，HS256 自研 `potato::jwt`（`encode_hs256`/`decode_hs256`/`JwtValidation`：exp + leeway 60、常数时间签名比对），经 `crypto::hmac_sha256` 双后端通用。（用户要求 + AI 演绎）
+- no_std lite 无加密后端（两后端均不支持 no_std）：lite 的 WS 握手摘要 std 下走 crypto、no_std 下退化内联 SHA-1（仅 RFC 6455 魔数场景）。（AI 演绎）
 
-## zstd 内嵌静态资源（`embed-zstd` 默认特性，2026-12-05 落实）
+## 性能
 
-主人要求：cracker-server 内嵌前端资源以 zstd 打包、需要时提取，减小程序体积；本节为 potato 侧通用通道正本口径，既有 `embed_dir!`（rust-embed 原始字节）不变，两通道并存按需选用。（用户要求，机制为 AI 演绎）
+- 目标与授权：追平 actix/ntex（depth=1 无流水线热路径），授权必要的 API break。（用户要求）
+- 热路径机制（全部零语义变更）：头表平铺插入序向量 + 10 标准头位掩码槽位；头值 Arc 后端化（HttpRequest 自动 Send+Sync）；特判头（CL/TE/Host/Expect/Accept-Encoding/Connection）解析期判别值分派+缓存；读路径零拷贝直读连接缓冲（空缓冲跳过解析）；响应序列化常量直写（as_bytes_into）+ 单连续批缓冲每批一次 write_all；Date 秒戳全局缓存（250ms 刷新）；httparse 头数组连接级复用；游标化消费缓冲（残留 memmove 消失）；先解析后 flush（冲刷点内嵌读阶段）；模板 pieces 无锁快照直查；响应 get_header 零分配；keep-alive 读超时懒重臂（SLACK 窗口）。（AI 演绎）
+- 请求头 memo 复用（按请求字节快照重放静态响应旁路解析/分发全链）方案 2026-12-22 已实现并实测 +20~26% 后被主人否决，严格禁止此类旁路 handler 的语义捷径；优化一律走压缩全链本身每请求 CPU 的正道；唯一例外见下条常函数路由。（用户要求）
+- `const fn` 路由快扫：handler 以语言级 `const fn` 标识担保输出恒定，宏自动登记进静态模板表并开放请求行快扫：请求头完整可见且请求行精确命中登记表、头安全巡视通过（Expect/Transfer-Encoding/CL>0/Connection≠keep-alive/AE≠identity/Host 缺失重复非法一律失配回落）时直出预构建字节，旁路解析/头表/分发/构造全链；miss 一律回落全量链（响应字节与全链逐字节一致）。带参/带 receiver/带 domain/泛型/返回类型非 `HttpResponse`（须 const 构造器族构造）展开期定向报错；非 const handler 照常走全链。输出恒定担保双保险：宏展开期生成 const item 强制编译期求值 handler（`mem::forget` 消费回避含 Drop 字段的 E0493；运行期可变 static 内容读取等恒定性破坏形态直接编译报错，`&'static` 引用穿透无害放行），serve 前 prepare 再对每条目双调自检（状态码/头数/体字节比对，不恒定条目剔除快扫保守回落全量链，零 panic）——unsafe 改写 `&'static` 体内容是唯一残余缝隙。const 构造器族与普通构造器逐一对应（`const_html`/`const_css`/`const_csv`/`const_js`/`const_text`/`const_json`/`const_xml`/`const_png` + `const_empty`/`const_static`/`const_with_status`，Content-Type 取值同款；普通构造器带 Date 缓存/池化/ultraspeed 分支不可 const 求值，const 形态统一为裸头表 + Static 体零堆分配——堆分配构造器在 const fn 体内不可调用，E0015 语言级限制；故 const 构造响应无 Date/Server/Connection/Pragma/Cache-Control 默认头家族，亦无法 add_header，跨形态迁移时响应头集会变化）；静态体经 `HttpResponseBody::Static` 变体零拷贝直写。模板 pieces 的 Date 劈分只在头区按行首锚定搜 `Date: `（body 含字样不误劈、`X-Date:` 尾部不误命中），值非 29 字节 RFC1123+`\r\n` 标准形态一律整段冻结。守卫同模板：默认管线形态 + 无 Early Hints；`POTATO_CONST_SCAN=0` 显式关闭。（用户要求 + AI 演绎）
+- 空闲 keep-alive 断连静默化：请求首字节前 EOF 不记日志不回 400（The Benchmarker 规范要求测量期禁日志），半截请求仍按错误处理。（用户要求 + AI 演绎）
+- `ultraspeed(bool)`/全局 `set_ultraspeed(bool)`：响应默认头一律不发（Date/Server/Connection/Content-Type/Pragma/Cache-Control 全不发；Connection: close 由连接循环在非持久连接补写），线上形态收敛为「状态行 + Content-Length + body」；handler 显式 add/append_header 不受影响；须在 serve 前设置（响应与静态模板按首次构建时刻固化字节形态）。（用户要求 + AI 演绎）
+- PGO 构建实测 hello 型负载无实信号（分支全可预测），不采纳为默认，保留为官方榜单构建选项。（AI 演绎）
+- 量测纪律：绝对 QPS 跨会话漂移大（桌面噪声分钟级断崖），新旧对比必须同会话双二进制 ABBA、跨环境只有同窗配对比率可信（榜单机器 RTT 抬升 + 核形态单项可致同对二进制摆动 18pp）；release 构建用 plain profile（LTO=fat 属系统性负优化，已弃用）；跑分前清场（孤儿进程/load/编译风暴检查）。（AI 演绎实测）
 
-- 宏与 feature：`embed_dir_zstd!("目录")`（potato-macro `zstd-embed` feature，宿主侧 zstd C 库压缩，目标产物零 C 依赖；经 potato `embed-zstd` feature forwarding 导出，`embed-zstd` 为 default 集成员、无需任何开关），展开期递归收集目录文件（排序保证展开确定性），逐文件 zstd-19 压缩为字节串字面量静态表；debug 构建（debug_assertions）展开为 `load_embed_zstd_fs` 运行时目录直读（`CARGO_MANIFEST_DIR` 钉绝对路径），保留 rust-embed 式热改体验。（用户要求默认特性 + AI 演绎）
-- 运行时：`potato/src/embed_zstd.rs`——`EmbeddedZstdEntry`（压缩字节 + 原始长度 + `OnceLock` 逐文件解压缓存 + ETag）与 `EmbeddedZstdMap` 装配（`load_embed_zstd`，index.html 父目录键与 `load_embed` 同口径）；解码经 `ruzstd` 0.9（纯 Rust）。管线项 `EmbeddedRouteZstd` 经 `use_embedded_route_zstd` 挂载，请求命中才解压（Arc 共享条目，管线克隆不丢缓存）；ETag 以压缩字节哈希计算（压缩确定性，304 协商全程不解压）；Range/304/412/416 分支与 `EmbeddedRoute` 同构。（AI 演绎）
-- 效果实测（cracker-server musl release）：内嵌 3.8MB 前端资产（含 1MB wasm）二进制再省 2.83MB，UPX 部署体积同降；资产字节级往返一致、Range/304/登录链路功能验证通过。（AI 演绎，2026-12-05 实测）
+## 基准与压测
 
-## GraphQL（`graphql` feature，2026-12-04 全量落地）
+- `benchmark/qps_test/` 实验台（独立 workspace，`cargo build --release` plain profile）：`serve2 <potato|raw> <端口>` 双变体（raw 为零解析零分配参考锚；potato 变体跑分口径固定 ultraspeed），`serve_{ntex,hyper,axum,actix,may}` 五对手方 + apex（C 外部进程 roster）+ base 快照（新旧二进制同窗裁决专用）；`bench2 [端口] [连接数] [秒数] [depth] [路径]`（Content-Length 精确分帧校验，`BENCH_BIND_IP` 指定目标，/pipe = 普通管线通道）；`run_bench2.sh` 微 ABBA 配对、`run_ab2.sh`/`run_ab_bin.sh` 新旧二进制对比、`run_roster.sh`/`run_tls_roster.sh` 横向采集（TLS 支路 serve2 potato-tls + 各对手方 tls 入口）；`POTATO_ALLOC_LOG=1/2/3` 分配计数/尺寸直方图/采样回溯；服务端 taskset 0-11、客户端 12-19；正本采集环境为原生 Linux 127/8 环回（WSL2 mirrored 劫持环回不可比，走 docker0）。（AI 演绎）
+- TechEmpower（`benchmark/techempower/`）：TFB 标准规格 /json + /plaintext 两测试（响应体精确匹配、keep-alive/流水线/高并发），本地 `cargo run --release` + curl 验证；TFB 官方已于 2026-03 停运归档（Round 23 为最后一轮），自托管工具链仍可自测。（用户要求 + AI 演绎）
+- The Benchmarker（`benchmark/web-frameworks/`）：上游榜单仓库克隆 + 新增 `rust/potato/` 参赛目录（config.yaml/Cargo.toml/src，监听 3000，二进制必须命名 `server`）；v2 契约六路由（静态/动态/方法分发/JSON 序列化/multipart 上传，seed/ID 按原始查询串校验、媒体类型白名单外 415）；官方 cucumber 套件验收（382 场景全过；autocrlf 会破坏 deserialization.json 定长断言需恢复 LF）；参赛依赖 `raw_query()`/multipart 元数据/`set_disable_compress`；上游改动不提交，待主人确认后 commit/push 至 fawdlstty/web-frameworks 并向 develop 分支发 PR。（用户要求 + AI 演绎）
 
-- **用户视角**：`#[potato::graphql]` 标 struct 即查询对象、标 handler 即 GraphQL 端点（必须写在 `#[http_*]` 上面——属性宏自上而下展开，反写定向报错）；`#[potato::graphql]` 标 enum 即 union 类型。handler 返回类型四形态翻译：`User`/`Result<User>`/`Vec<User>`/`Result<Vec<User>>` → `Graphql<T>` 家族，函数体零改写；可选注入 `&GraphqlContext` 形参（声明即可见选择集与参数，豁免 variables 按名提取）。端点即普通 `#[http_get]`/`#[http_post]`，无管线挂载：POST body JSON `{"query","variables","operationName"}`、GET url query 同名参数、GET + `Accept: text/html` 回内嵌单文件 GraphiQL 页。一个路由方法一个 handler——同路径需 POST+GET/WS 双通道时写两个变体 fn（`#[potato::http_get]` 变体承载 GET query 与 WebSocket 升级入口，体内部委托同逻辑；路由按 HTTP 方法精确匹配，WS 升级请求是 GET）。（用户要求 + AI 演绎）
-- **struct 宏展开四件套**：字段类型 `T` → `Field<T>` 四态包装（Value/Sync/Async/Stream，Stream 仅订阅）；`impl GraphqlObject`（GQL_DESC schema 描述常量）；`UserBuilder!` 构造宏 + 同名中间类型（宏/类型分属不同 namespace 可共存）；schema 类型描述沿对象字段引用闭包遍历，无全局注册表。（AI 演绎）
-- **Builder 分派**（按字面语法）：`值` → Value；`|| {}`/`|ctx| {}` 零参/带参闭包 → Sync；`async move {}`/`|ctx| async move {}` → Async（闭包臂体统一 block 形态，宏匹配器闭包前瞻禁令实测）；出现任一带参闭包整体展开为 `UserBuilder` 中间类型，**续接 `.build(g)` 完成交接**（把 ctx 绑定进 `Graphql<T>`，缺 build 编译失败）；全零参闭包直出 `User` 字面量。逃生门 `Field::sync/async_/stream` 显式构造。（用户拍板 `.build(g)` + AI 演绎）
-- **字段类型判定**：`Option<T>` nullable、`Vec<T>` 数组递归；叶子 serde 直出（带子选择集校验期报错）；`#[graphql]` 对象按子选择集递归 resolve（autoref 特化：对象优先、Serialize 兜底）。非 Option = NonNull 是 per-field null 传播的判定基础。（AI 演绎）
-- **解析器**（零新依赖自研）：多 operation document、选择集/别名/参数（字面量与 `$var`）、named/inline fragment、`@skip`/`@include` 指令（先指令后执行）、语法错误带位置；自定义 directive 不支持遇之报错；`__schema`/`__type`/`__typename` 执行期特判走 introspection。（12-04 拍板①全量 + AI 演绎）
-- **执行器**：选择集折叠（fragment 展开 + 指令裁剪）先于 handler 调用并构建为 `GraphqlContext` 注入——`contains` 判断与执行器同一查找表；未选中字段完全跳过（Sync 不调用、Async 不创建）；同一选择集多异步字段**并行**（query），**mutation operation 串行**（标准）；字段错误 per-field：本字段 null + errors（message/path/location），**NonNull 字段错误沿父链上溯**至最近 Option 边界或根（data null）。（12-04 拍板③④）
-- **响应信封**：`application/json` 状态码一律 200（含一切错误）；执行已发生 → `{"data":...}`（字段错误附 errors）；handler Err → `{"data":null,"errors":[...]}`；请求级错误（无 query/语法/校验失败）→ 仅 `{"errors":[...]}` 无 data 键。字段名严格同名逐字匹配（无 camelCase 宽容，需自定义用别名）。（12-04 拍板②）
-- **introspection**：`__typename`/`__schema`/`__type` 标准输出；数据源 = GQL_DESC 闭包 + 标量内置描述（GQL_SCALAR_* 静态常量，GQL_DESC 是 const 不能调非 const fn）。（AI 演绎）
-- **订阅**：同路径 WebSocket 升级走 graphql-transport-ws 协议闭环（connection_init/ack、subscribe→next/error/complete）；Stream 字段即订阅源；非 Stream 字段 subscribe 走单结果执行；mutation operation 在 WS 通道 handler 调用前请求级拒绝（主通道 HTTP POST）。（AI 演绎）
-- **执行上下文 `GraphqlContext`**（三步全显式）：①注入——wrapper 类型特判注入形参；②判断——`get`（本层字段参数遮蔽 variables）、`contains`/`field`/`selection`（当前层折叠后选择集）；③交接——`.build(g)` 绑定，带参闭包收到的不是 g 本体而是逐层收窄的子层视图。graphql 通道 handler 具名参数从 variables 按名提取（var_get 完成类型转换），缺失/类型不符请求级错误。（用户要求 + AI 演绎）
-- **mutation（方法表改版）**：不在 struct 点字段，写 `impl User {}` 关联函数（无 self——mutation 跳过 handler 根对象不存在，输入全来自参数；带 self/返回 Stream 定向报错）。标注两形态：块级 `#[potato::graphql(mutation)]` 全量 / 裸块级锚点 + 方法级 `#[mutation]` 逐个指定（裸短名非注册宏，块级宏扫描剥除收集；孤立 `#[mutation]` rustc 原生硬报错无静默风险；`#[mutation_x]` 近似名不剥除、原样交 rustc 报 unknown attribute；孤立自注册 stable Rust 四路全堵不可行，块级锚点即最低成本形态）。方法表 `GQL_MUTATIONS: &'static [GqlMutationDesc]` 挂 `GraphqlMutations` trait 关联常量（与 struct 侧 GQL_DESC 互不感知，运行时汇合）；参数字段级优先 variables 兜底、Option 缺省 None、`&GraphqlContext` 注入方法层（子选择集视图可见）；返回类型判定同字段规则，`Result<T,E>` Err 走 per-field 错误。（2026-12-04 四轮拍板）
-- **mutation 执行分流**：宏生成的端点展开处（**具体类型语境**）按 op_kind 在 handler 调用前分流到 `mutate::<T>`——方法调用即触发，handler 副作用零发生（铁证测试覆盖）；query/mutation 双向隔离由查表自然实现（mutation 根层只查方法表）。**探测机制**：`MutationProbe<T>` 零值载体 + `&MutationProbe`（有方法表）/`MutationProbe`（兜底报错）双 impl autoref 探测——**探测接收器必须双引用 `&&Probe`**（单引用方法语法 deref 步先命中兜底，实测），且**只能在具体类型语境探测**（泛型体内方法解析按声明 bound 静态完成、实例化不重解析，泛型 helper 恒退化）——故探测表达式由宏在展开处内联生成 `MutExecFn` 句柄传入运行时，`GraphqlMutations for Vec<T>` 转发元素类型方法表。（AI 演绎，实验实锤）
-- **客户端**（`GraphqlClient` + `XxxQuery!`/每方法 mutation 宏，2026-12-15 落地，同日拍板路径方法首参 + mutation 每方法宏）：结构定义两端共用——`#[potato::graphql]` struct 顺带生成 `XxxQuery!`（构词与 `UserBuilder!` 对称，Builder 同款私有子模块舞步防同名 type ns 撞 E0255；宏体走 `potato::graphql::` 绝对路径——宏生成在 struct 所在 crate，`$crate` 会指向用户 crate）。`XxxQuery!` 四臂：`()` query 全字段选择集、`(id: 1, ...)` 带参（值经 `__inline` 进 variables 信封）、`(tick[, limit: 2])` subscription（同路径 GET 变体 WS 升级 graphql-transport-ws 客户端镜像，Stream 字段选择集按 item 类型）。mutation 走每方法宏：`#[potato::graphql(mutation)]` impl 展开逐方法生成 `XxxRename!` 系宏（结构名 + 方法名首字母大写，返回 `GqlCall` 供 `mutate` 使用；参数值内联渲染成根字段调用文本；返回类型展开期经 `analyze_ty(&strip_result(..)).tyref_expr()` 烘焙成 `&'static GqlTypeRef` 直接追选择集——宏体不再跑 MutationProbe 探测与方法表查找，方法存在性检查随宏存在性升编译期）。端点路径是客户端方法首参——`query/mutate/subscribe/query_raw` 统一 `(path, 载荷)` 形态，宏产物不携带路径。选择集按 GQL_DESC 树自动渲染（union 展开内联片段 + `__typename`）；响应 mutation/订阅 data 剥根字段再反序列化（query 的 data 即 T 形状）；错误 `Result<T, Vec<GraphqlError>>` 信封原样；逃生门 `query_raw`（手写完整 query 零校验）。`Field<T>` 补 `Deserialize`（物化为 Value 态）/`Debug`/`value_of` + 宏生成字段同名只读访问器（客户端直读内值；订阅源字段声明用裸结构体字面量，Builder! 表达式臂会再包一层 Value 冲突）。宏期检测边界：根字段名/参数名/参数类型存在性服务端 schema 才知道，编译期保结构正确性 + mutation 方法存在性（宏随方法共生）。（用户拍板 DSL 值内联 + 路径方法首参/mutation 每方法宏 + AI 演绎）
-- **WS recv 短持有窗口**（fork 泵饿死修复，2026-12-15）：`Websocket::recv` 阶段一读等待原本持 stream 锁跨整段 idle await，fork 只写句柄（graphql 订阅泵/隧道出向泵）的 `send_impl` 同锁被饿死到空闲 ping 超时（订阅帧 60s 一批实证）——改为 50ms 窗口循环：锁只在窗口内被读 await 占用，窗口到期先 `drop` 锁守卫再 yield 续等，数据到达窗口内的 poll 即时完成无额外延迟。（AI 演绎，实验实锤）
-- **测试**：`test_graphql_mini.rs`（方法表/双向隔离/执行/信封）、`test_graphql_mutation.rs`（方法表形态/串行完成序/对象递归/参数五项/introspection null）、`test_graphql_scratch.rs`（HTTP 端点级：跳过 handler 铁证/双向隔离/mutationType 输出）、`test_graphql_client.rs`（客户端端到端：宏四臂/每方法 mutation 宏/query/Vec/union/mutation 标量与对象/订阅全生命周期/query_raw/错误形态）。验收四命令全绿（AGENTS.md）。（AI 演绎）
+## 工程约定（已知事实）
 
-## Responses over WebSocket 反向隧道（`tunnel` feature，2026-12-13 落实）
-
-主人要求：落实 todo_row.md 方案——本地无公网服务经云端反向导出给外部任意 HTTP 客户端调用；配套运行体独立为 localserve 项目（agent + hub 双 bin）。P1（Responses X1 透传）判定由既有 `use_reverse_proxy` 覆盖（流式/连接池/hop-by-hop 全具备），不新增件。（用户要求）
-
-- **用户视角**：agent 端 `HttpServer::tunnel("ws(s)://cloud/ws?token=...")`——构造器命名准确化（2026-12-14 主人要求：`new` 保留给真监听，隧道模式用 `tunnel`），地址以 ws:// 开头即零监听隧道模式，路由与挂载写法与本地监听完全一致（直接挂路由或 `use_reverse_proxy` 反代上游）；hub 端 `ctx.use_tunnel("/ws", |t| t.route(token, prefix))` 按 token 声明导出前缀，外部请求 `<hub><prefix>/<path>` 经隧道打到 agent 同路径（路径原样保留）；前缀已声明但 agent 离线回 502，未声明前缀不接管。（用户要求，写法即 todo_row.md 评审稿示例）
-- **帧协议**：控制帧 WS Text JSON（Hello{token,name}/HelloOk{prefixes}/HelloErr/Ping/Pong）；数据帧 WS Binary `[u64 stream_id BE][u8 flag][payload]`，FLAG_OPEN/DATA/END/CANCEL——一条 WS 连接复用任意条 HTTP/1.1 流，15s 心跳保活。（AI 演绎）
-- **hub 端**：`TunnelRegistry`（token→prefix 路由表 + 在线 agent 表）；管线内 `maybe_forward_tunneled` 最长前缀匹配在线 agent：OPEN+DATA+END 写入请求字节，读响应头后按 CL 收满或 chunked 增量解码（potato Stream body 自动补 chunked 封装，转发侧需还原为裸字节）为 Stream body 直泵。（AI 演绎）
-- **agent 端**：ws 地址分流进隧道入口（serve_http 自动 / `serve_tunnel` 显式）无限重连（1s 起指数退避至 30s，token 错误不重试）；OPEN 帧 → tokio duplex 接既有 HTTP/1.1 管线，`stream_pump` 双向搬运，异常 drop 发 CANCEL。（AI 演绎）
-- **并发模型（关键踩坑）**：TunnelStream 写侧经 `try_send` 入会话级写队列，会话循环 select 统一消费读帧/写帧/心跳——tokio WS `recv()` 等帧期间持有连接锁，fork 式独立泵任务与持锁等待互斥死锁（实测：hub 发帧成功、agent 处理成功、回包永不到达）；select 取消 recv 臂时锁随 future 释放，结构性无死锁。（AI 演绎，实测死锁案例）
-- **资源防护**：单会话并发流上限 64，OPEN 超限不进管线直回 503（文案 "Too Many Concurrent Tunnel Streams"，hub 按 CL 收满透传）；`use_tunnel` 与 `use_transfer_limit` 互斥——注册期 panic、限速晚于挂载由转发臂运行期回 500，同文案 "rate-limited stream does not support tunnel relay"（按流限速语义对 WS 复用流不成立）。（AI 演绎，2026-12-14 语义补齐）
-- **落点与 feature**：`potato/src/tunnel.rs`，feature `tunnel = ["std","websocket","dashmap"]`，full 集成员；serve_http 开头按 ws 地址分流进入隧道入口，serve_https/http2/http3 对 ws 地址拒绝启动（`HttpServer::is_tunnel_addr`）。（AI 演绎）
-- **测试与实测**：单测（帧往返/半帧/chunked 解码/地址解析/路由表/请求序列化）+ 集成 `test_tunnel.rs` 8 例（e2e GET/POST 透传、1.5MB 大 body 分帧完整、未声明前缀 404 不接管、离线 502、错 token 不重试、构造器 ws:// 校验）；验收四命令全绿。localserve 两 bin 实测：本机 hub+agent 三件套四路全通（models、chat 非流式 UTF-8 无损、chat SSE 流式、Responses API）；公网链路（外部 → CF/cloudflared → 家内 hub → WS 隧道 → agent → strata qwen4）四路全通。（AI 演绎，2026-12-13 实测）
-
-## Git smart HTTP（`git` feature，2026-12-15 全阶段落实）
-
-- **用户视角**：`#[potato::git_clone("/{user}/{repo}.git")]` / `#[potato::git_push(...)]`
-  标 async handler 即 git 托管端点，宏名即操作语义、读写拆分，挂 `#[git_push]` 即允许推送。
-  handler 自理鉴权与选仓，返回 `anyhow::Result<GitRepo>`：
-  `Ok` 即认可放行走协议、`Err` 即拒绝（错误内容即原因）；拒绝状态码框架自动映射
-  （handler 无感知）：请求无 `Authorization` 头 → 401 + `WWW-Authenticate: Basic`
-  （git 客户端弹凭据重试），带凭据（哪怕错的）→ 404（不暴露仓存在性防死循环）。
-  端点不标 `#[http_*]`：随 `use_handlers()` 收编，通用精确/动态路由表未命中后由 git
-  分发器按 smart HTTP 形态匹配（GET `/info/refs?service=` / POST
-  `/git-{upload,receive}-pack`），缺失/未知 service 与未挂载 op 一律 403（不做 dumb
-  回退）。`{reponame}.git` 参数带字面后缀是 git 家族宏专属形态（参数注入值剥后缀），
-  通用路由"参数占满整段"规则不放宽。路由参数解码后过安全守卫（禁 `/` `\` `..`
-  前导点与控制字符，封 `%2f..%2f` 类穿越，违规 400）；`service` 参数多值一律 400。
-  HTTP/1.0 请求的 git 流式响应降级为整段缓冲 + Content-Length（chunked 仅 1.1+）；
-  通用 chunked 端点不降级（备案：需动响应写管线，牵连 server/mod.rs，暂缓）。
-  （用户要求挂载形态 + AI 演绎）
-- **upload-pack（clone/fetch，v0/v2 同引擎等价对象集）**：v0——info/refs pkt-line 广告
-  （`# service` 头 + flush + refs，HEAD 首条挂能力声明与 `symref=HEAD:<target>`/`agent`
-  于 NUL 后、annotated tag 紧跟 `<ref>^{}` peel 条目（peel 失败丢属性照常广告，不炸
-  整份广告）、空仓回 zero-id capabilities 行、C locale 排序）+ POST 打包流式响应
-  （`Content-Type` 严校验 403；`Content-Encoding: gzip` 请求体流式解码（真 git >1KB
-  恒 gzip），解压上限 100MB 防炸弹；want/have/done 协商按客户端请求分档应答：
-  `multi_ack_detailed` 档每公共点 `ACK <oid> common` + done 回合裸 ACK，`multi_ack`
-  档 `ACK continue`，单 ack 档首公共点裸 ACK，done 无公共点 NAK；公共点判定 =
-  `odb.contains`（对齐 git got_oid has_object 口径）；无 done 的 peek-EOF 回合回
-  shallow-update 段）。能力全量广告 `multi_ack_detailed multi_ack ofs-delta
-  no-progress include-tag side-band-64k shallow filter deepen-since deepen-not
-  deepen-relative allow-reachable-sha1-in-want agent=potato/<ver>`：include-tag
-  （peel 目标在打包集的 annotated tag 随包补送）、side-band-64k 与 side-band 双档分帧
-  （NAK 裸 pkt 行、pack band 1 每帧 ≤65515/1000 数据、泵失败 band 3，未协商客户端仍
-  裸字节流）、shallow（deepen 系 + 客户端边界/服务端 `.git/shallow` graft 截断 +
-  unshallow 补全）、filter（blob:none/blob:limit/tree/object:type/combine，sparse:oid
-  ERR 拒绝；blob:limit 走 odb header 查 size 不读全量；树遍历深度上限 2048 防深树
-  栈溢出）、want 校验 = odb 存在 + 广告 tip 或可达，want 直指 tree 展开整棵子树闭包
-  （对齐 rev-list --objects）。pkt-line 解析流式化（不整包物化，防填充体内存放大）。
-  v2——`Git-Protocol: version=2` 头分流：广告首 pkt `version 2`
-  （agent / ls-refs=unborn / fetch=shallow filter / object-format=sha1，无 service 行）
-  + ls-refs（peel/symrefs/unborn/ref-prefix）+ fetch（acknowledgments/shallow-info/
-  packfile 分节，done 回合 packfile 恒 side-band-64k 分帧，stateless 零会话状态）；
-  push 面恒 v0（git 2.43 无 push v2 形态）。（AI 演绎）
-- **receive-pack（push）**：广告无 HEAD/peel 条目，能力 `report-status delete-refs
-  ofs-delta side-band-64k no-thin atomic push-options quiet`（receive-pack 默认被假定
-  支持 thin，禁发须广告 no-thin）；POST `Content-Type` 严校验 403 → 命令解析 →
-  gix-pack `Bundle::write_to_directory` 收包进隔离区 `objects/tmp-potato-quarantine-*`
-  （Verify 模式，alternates 回指主库供 combined 连通性检查）→ 全对象连通性检查（现有
-  refs 可达对象作 seen 种子截断、服务端 shallow graft 截父链；失败整批 ng
-  `missing necessary objects` 并丢弃隔离区，不污染主库）→ migrate 进 objects/pack →
-  pre-receive（Err 整批拒）→ CAS（不一致 `fetch first`，读失败 per-ref ng 不 500）→
-  ref 更新（删 ref = loose 删档 + packed-refs 组级重写；thin 兜底解包现场重开 odb）→
-  状态报告（band 1 分帧，ng 原因 256 字节截断防畸形 pkt）；atomic = 预检失败全不动 +
-  apply 失败快照回滚。**写路径串行化**：进程级 per-repo 写锁覆盖 pre-receive→CAS→
-  apply→回滚整段，ref 落盘唯一临时名 + fsync + rename 原子写（packed-refs 同款，消除
-  并发丢更新/撕裂）；non-bare 仓拒更新/删检出分支（denyCurrentBranch 语义）；同 push
-  重复 refname 拒 `multiple updates for ref`；unpack 失败全部命令（含 delete）ng
-  `unpacker error`。钩子 = GitRepo builder 式闭包 `pre_receive`/`post_receive`
-  （pre Err 整批拒绝；post 仅成功集非空才触发且只收成功子集，Err 只记日志，
-  push-options 传入钩子）。真 git 2.43 实测 clone/fetch --deepen/--unshallow/
-  clone --filter=blob:none 补拉/增量 fetch 协商（gzip）/push 全链（force/atomic/
-  钩子拒绝/并发同 ref）+ v2 全链 + fsck 全通。（AI 演绎）
-- **对象引擎**：gix 底层积木三步管线（count objects_unthreaded TreeContents 展开 →
-  entry iter_from_counts → bytes FromEntriesIter 写任意 Write），不开 gix 门面；
-  pack 泵在 spawn_blocking 线程池经 mpsc 批量泵进 chunked 响应。refs 广告与
-  pkt-line 手写（不拉 gix-ref，packed-refs + loose 覆盖 + peel）。坑：odb handle
-  并发 find 必须 `prevent_pack_unload()`（否则运行中 pack 卸载直接 panic）；
-  OwnShared=Arc 由 **gix-parallel** 的 `parallel` feature 决定（非 gix-features），
-  决定 spawn_blocking 可行性。（AI 演绎）
-- **已知限制（备案）**：multi_ack 的 ready 早停（ok_to_give_up）未实现（只多协商
-  几回合，客户端 MAX_IN_VAIN 自收束）；v0 ofs-delta 协商不读（恒按 gix 打包形态产
-  出，仅影响化石客户端）；refname 需 UTF-8（非 UTF-8 整请求 400，跨平台文件名语义
-  约束）；v2 want 仅查对象存在性 = 按 oid 读取 oracle（与 git 语义一致，公开读端点
-  部署需知悉）；请求体先读后鉴权（框架管线架构，惰性 body 暂缓）；git 家族模板不
-  支持字面路径段（`/git/{repo}.git` 类挂载需参数段直连）。（AI 演绎）
-- **落点**：`potato/src/git.rs`（GitRepo + 协议引擎 + 分发器）+ `potato-macro` 双宏
-  + server Handlers 管线分发点；feature `git = ["std", gix-hash/gix-object/gix-odb/
-  gix-pack/gix-parallel/gix-utils]`（均 default-features=false、sha1），full 集成员。
-  单测 `test_git.rs` 86 例（鉴权映射/广告格式/全量 clone index-pack --strict
-  校验/未知 want/shallow/filter/deepen/v2 广告与 ls-refs/fetch 分节与引擎等价/
-  push 面（并发/回滚/隔离区/denyCurrent）/协商分档/gzip/穿越守卫/service 403/
-  后缀匹配）+ 4 个真 git e2e 非 ignore（git 二进制缺失自动跳过）。（AI 演绎）
-
-## 已知事实
-
-- TechEmpower 官方已于 2026-03-24 宣布项目停运（Sunsetting），FrameworkBenchmarks 仓库归档只读，Round 23（2025-03）为最后一轮，官方榜单不再接受新框架与新分值；自托管 TFB 工具链（tfb --verify / --test）仍可用于自测。（AI 演绎，依据官方公告 issue #10932）
-- CI（ubuntu-latest）默认临时端口范围 32768-60999 与集成测试固定端口段重叠时，内核会把该范围端口随机分配给并行测试的出站连接，bind 报 Address already in use；Windows 本地（临时端口 49152 起）测不出，属"本地全过、CI 偶发挂"类问题。故集成测试固定端口一律选 1024-32767 空隙段；`potato/tests/test_port_range_guard.rs` 扫描 tests/*.rs 全部端口字面量强制此约定；server 起动探测超时须 fail-fast 报错（不得静默吞掉 bind 失败）。（AI 演绎，修复 test_path_params CI 偶发失败）
-- WSL2 mirrored 网络对未绑定/已关闭端口的 SYN 一律静默丢弃（不回 RST），connect 要等满 OS 级 ~130s 才报错，且端口随后 bind 也不能救回已在途的那次 connect。故测试约定两条：就绪探测每抡 connect 必须套 ~200ms 短超时再重试（整体预算与 fail-fast 语义不变）；连接死端口（如 127.0.0.1:1）断言"报错"的用例须以 `tokio::time::timeout(5s)` 包裹，把"规定时间内未成功连接"视为通过。（AI 演绎，修复 WSL 本地全套测试被 5 个套件拖慢 ~670s 的问题）
+- CI 端口段：ubuntu-latest 临时端口 32768-60999 与集成测试固定端口撞车时 bind 报 Address already in use（Windows 本地测不出）——固定端口一律选 1024-32767 空隙段，`test_port_range_guard.rs` 扫描强制；server 启动探测须 fail-fast 不静默吞 bind 失败。（AI 演绎）
+- WSL2 mirrored 对未绑定端口 SYN 静默丢弃（~130s 才报错）：就绪探测每抡 connect 须套 ~200ms 短超时重试；断言「连接报错」的用例以 `timeout(5s)` 包裹视为通过。（AI 演绎）
+- 验收口径：改动代码后 `cargo test --features full` 与 `cargo +nightly clippy --features full --all-targets -- -D warnings` 必须全过；涉及 server/测试/features 时另跑 CI 等价命令（`cargo test` 默认 features + `cargo check -p potato --lib --no-default-features`）。（用户要求，见 AGENTS.md）

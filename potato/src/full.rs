@@ -1346,6 +1346,7 @@ impl Websocket {
         if res.http_code != 101 {
             let body_str = match &res.body {
                 HttpResponseBody::Data(data) => str::from_utf8(&data[..])?,
+                HttpResponseBody::Static { data, .. } => str::from_utf8(data)?,
                 HttpResponseBody::Stream(_) => "stream response",
             };
             Err(anyhow!("Server return code[{}]: {body_str}", res.http_code))?;
@@ -3484,6 +3485,12 @@ impl HttpRequest {
 #[derive(Debug)]
 pub enum HttpResponseBody {
     Data(Vec<u8>),
+    /// 静态零拷贝体（`const fn` handler 构造路径）：内容编译期固定，
+    /// 序列化直写不经过堆
+    Static {
+        data: &'static [u8],
+        content_type: &'static str,
+    },
     Stream(Receiver<Vec<u8>>),
 }
 
@@ -3504,6 +3511,7 @@ impl HttpResponseBody {
 
         match self {
             HttpResponseBody::Data(data) => data.as_slice(),
+            HttpResponseBody::Static { data, .. } => data,
             HttpResponseBody::Stream(_) => &[], // Should not reach here
         }
     }
@@ -3525,6 +3533,14 @@ impl HttpResponseBodyStream<'_> {
                 } else {
                     self.data_consumed = true;
                     Some(data.clone())
+                }
+            }
+            HttpResponseBody::Static { data, .. } => {
+                if self.data_consumed {
+                    None
+                } else {
+                    self.data_consumed = true;
+                    Some(data.to_vec())
                 }
             }
             HttpResponseBody::Stream(rx) => rx.recv().await,
@@ -3764,6 +3780,10 @@ impl Clone for HttpResponse {
             early_hints: self.early_hints.clone(),
             body: match &self.body {
                 HttpResponseBody::Data(data) => HttpResponseBody::Data(data.clone()),
+                HttpResponseBody::Static { data, content_type } => HttpResponseBody::Static {
+                    data,
+                    content_type,
+                },
                 HttpResponseBody::Stream(_) => HttpResponseBody::Data(vec![]), // Clone stream as empty data
             },
         }
@@ -3873,6 +3893,25 @@ macro_rules! make_resp_by_text {
     };
 }
 
+/// const 形态文本响应构造器：`const fn` handler 专用（Content-Type
+/// 取值与对应普通构造器一致，体为零拷贝 Static）
+macro_rules! make_resp_by_const_text {
+    ($fn_name:ident, $cnt_type:expr) => {
+        pub const fn $fn_name(body: &'static str) -> Self {
+            Self::const_static(body.as_bytes(), $cnt_type)
+        }
+    };
+}
+
+/// const 形态二进制响应构造器：`const fn` handler 专用（零拷贝 Static）
+macro_rules! make_resp_by_const_binary {
+    ($fn_name:ident, $cnt_type:expr) => {
+        pub const fn $fn_name(body: &'static [u8]) -> Self {
+            Self::const_static(body, $cnt_type)
+        }
+    };
+}
+
 macro_rules! make_resp_by_binary {
     ($fn_name:ident, $cnt_type:expr) => {
         pub fn $fn_name(body: &[u8]) -> Self {
@@ -3904,6 +3943,16 @@ impl HttpResponse {
     make_resp_by_text!(json, "application/json");
     make_resp_by_text!(xml, "application/xml");
     make_resp_by_binary!(png, "image/png");
+
+    // const 形态家族（const fn handler 专用，Content-Type 与普通版一致）
+    make_resp_by_const_text!(const_html, "text/html");
+    make_resp_by_const_text!(const_css, "text/css");
+    make_resp_by_const_text!(const_csv, "text/csv");
+    make_resp_by_const_text!(const_js, "text/javascript");
+    make_resp_by_const_text!(const_text, "text/plain");
+    make_resp_by_const_text!(const_json, "application/json");
+    make_resp_by_const_text!(const_xml, "application/xml");
+    make_resp_by_const_binary!(const_png, "image/png");
 
     fn default_headers(cnt_type: impl Into<Cow<'static, str>>) -> ResponseHeaders {
         // ultraspeed 模式（opt-in，须在服务开始前设置）：跳过全部默认附加
@@ -4051,6 +4100,43 @@ impl HttpResponse {
 
     pub fn empty() -> Self {
         Self::html("")
+    }
+
+    /// const 构造的裸 200 响应（无默认头、空体）：`const fn` handler
+    /// 的合法返回路径——const fn 函数体只允许 const 操作，html/text
+    /// 等带堆分配的构造器在 const fn 内不可调用
+    pub const fn const_empty() -> Self {
+        Self {
+            version: Cow::Borrowed("HTTP/1.1"),
+            http_code: 200,
+            headers: ResponseHeaders::const_new(),
+            multi_headers: Vec::new(),
+            trailers: ResponseHeaders::const_new(),
+            early_hints: Vec::new(),
+            body: HttpResponseBody::Data(Vec::new()),
+        }
+    }
+
+    /// const 构造的静态体响应（自定义 Content-Type，零拷贝）：全家族
+    /// const 构造器的落点——const fn 体内只能走本路径（default_headers
+    /// 带 Date 缓存/池化/ultraspeed 分支不可 const 求值，故 const 形态
+    /// 统一为裸头表 + Static 体，Content-Length 由序列化层补齐）
+    pub const fn const_static(data: &'static [u8], content_type: &'static str) -> Self {
+        Self {
+            version: Cow::Borrowed("HTTP/1.1"),
+            http_code: 200,
+            headers: ResponseHeaders::const_new(),
+            multi_headers: Vec::new(),
+            trailers: ResponseHeaders::const_new(),
+            early_hints: Vec::new(),
+            body: HttpResponseBody::Static { data, content_type },
+        }
+    }
+
+    /// const 形态的状态码修改（消耗 self 链式）：与 [`with_status`] 同义
+    pub const fn const_with_status(mut self, http_code: u16) -> Self {
+        self.http_code = http_code;
+        self
     }
 
     pub fn chunked(rx: Receiver<Vec<u8>>) -> Self {
@@ -4485,6 +4571,51 @@ impl HttpResponse {
                     ret.extend(payload_ref);
                 }
             }
+            HttpResponseBody::Static { data, content_type } => {
+                // 静态体分支：内容编译期固定，永不压缩（cmode 忽略）；
+                // Content-Type 由变体携带（headers 恒空，无冲突）
+                let suppress_body = Self::status_disallows_response_body(self.http_code);
+                let suppress_body_by_method = Self::method_disallows_response_body(request_method);
+                let payload_ref: &[u8] = if suppress_body { &[] } else { data };
+                use std::io::Write as _;
+                let status_str = self.http_code.http_code_to_desp();
+                if self.version == "HTTP/1.1" {
+                    ret.extend_from_slice(b"HTTP/1.1 ");
+                    let mut tmp = [0u8; 20];
+                    ret.extend_from_slice(
+                        u64_ascii_str(self.http_code as u64, &mut tmp).as_bytes(),
+                    );
+                    ret.extend_from_slice(b" ");
+                    ret.extend_from_slice(status_str.as_bytes());
+                    ret.extend_from_slice(b"\r\n");
+                } else {
+                    let _ = write!(ret, "{} {} {status_str}\r\n", self.version, self.http_code);
+                }
+                push_response_headers!(
+                    ret,
+                    self.headers,
+                    self.multi_headers,
+                    true,
+                    push_header_kv_bytes
+                );
+                if !content_type.is_empty() {
+                    ret.extend_from_slice(b"Content-Type: ");
+                    ret.extend_from_slice(content_type.as_bytes());
+                    ret.extend_from_slice(b"\r\n");
+                }
+                if !suppress_body {
+                    ret.extend_from_slice(b"Content-Length: ");
+                    let mut tmp = [0u8; 20];
+                    ret.extend_from_slice(
+                        u64_ascii_str(payload_ref.len() as u64, &mut tmp).as_bytes(),
+                    );
+                    ret.extend_from_slice(b"\r\n");
+                }
+                ret.extend_from_slice(b"\r\n");
+                if !suppress_body_by_method && !payload_ref.is_empty() {
+                    ret.extend(payload_ref);
+                }
+            }
             HttpResponseBody::Stream(_) => {} // Stream responses are handled separately
         }
     }
@@ -4606,6 +4737,51 @@ impl HttpResponse {
                 }
                 ret.push_str("\r\n");
 
+                if suppress_body || payload_ref.is_empty() {
+                    stream.write_all(ret.as_bytes()).await?;
+                } else {
+                    stream
+                        .write_all_vectored2(ret.as_bytes(), payload_ref)
+                        .await?;
+                }
+            }
+            HttpResponseBody::Static { data, content_type } => {
+                // 静态体分支：永不压缩（cmode 忽略），Content-Type 由变体
+                // 携带；字节形态与 Data 通用分支逐字节一致（状态行 + 响应
+                // 头 + Content-Type + CL + 空行 + 体，writev 两段）
+                let payload_ref: &[u8] = if suppress_body { &[] } else { data };
+                use std::fmt::Write as _;
+                let mut ret = smallstr::SmallString::<[u8; 4096]>::new();
+                let status_str = self.http_code.http_code_to_desp();
+                if self.version == "HTTP/1.1" {
+                    ret.push_str("HTTP/1.1 ");
+                    let mut tmp = [0u8; 20];
+                    ret.push_str(u64_ascii_str(self.http_code as u64, &mut tmp));
+                    ret.push_str(" ");
+                    ret.push_str(status_str);
+                    ret.push_str("\r\n");
+                } else {
+                    let _ = write!(ret, "{} {} {status_str}\r\n", self.version, self.http_code);
+                }
+                push_response_headers!(
+                    ret,
+                    self.headers,
+                    self.multi_headers,
+                    true,
+                    write_header_kv_smallstr
+                );
+                if !content_type.is_empty() {
+                    ret.push_str("Content-Type: ");
+                    ret.push_str(content_type);
+                    ret.push_str("\r\n");
+                }
+                if !suppress_body_by_status {
+                    ret.push_str("Content-Length: ");
+                    let mut tmp = [0u8; 20];
+                    ret.push_str(u64_ascii_str(payload_ref.len() as u64, &mut tmp));
+                    ret.push_str("\r\n");
+                }
+                ret.push_str("\r\n");
                 if suppress_body || payload_ref.is_empty() {
                     stream.write_all(ret.as_bytes()).await?;
                 } else {

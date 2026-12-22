@@ -47,6 +47,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "direct_send_explicit");
             }
@@ -84,6 +87,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "direct_send_default");
             }
@@ -121,6 +127,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "direct_post_send");
             }
@@ -158,6 +167,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "direct_post_no_send_flag");
             }
@@ -204,6 +216,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "controller_send_explicit");
             }
@@ -250,6 +265,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "controller_send_default");
             }
@@ -296,6 +314,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "controller_post_send");
             }
@@ -342,6 +363,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 assert_eq!(body, "controller_post_no_send_flag");
             }

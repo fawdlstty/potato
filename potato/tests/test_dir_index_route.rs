@@ -68,6 +68,7 @@ async fn test_location_route_serves_dir_index() -> anyhow::Result<()> {
             let body = match res.body {
                 potato::HttpResponseBody::Data(data) => data,
                 potato::HttpResponseBody::Stream(_) => vec![],
+                potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
             };
             assert_eq!(body, expect.1.to_vec(), "{desc} body");
         }
@@ -113,6 +114,7 @@ async fn test_embedded_route_dir_index_root_mount() -> anyhow::Result<()> {
         let body = match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"embed admin index".to_vec(), "GET {path} body");
     }
@@ -143,6 +145,7 @@ async fn test_embedded_route_dir_index_subdir_mount() -> anyhow::Result<()> {
         let body = match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"mounted admin index".to_vec(), "GET {path} body");
     }
@@ -167,6 +170,7 @@ async fn test_embedded_route_zstd_dir_index() -> anyhow::Result<()> {
         let body = match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"admin index".to_vec(), "GET {path} body");
     }
@@ -206,6 +210,7 @@ async fn test_embedded_dir_index_end_to_end() -> anyhow::Result<()> {
         let body = match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"e2e admin index".to_vec(), "GET {path} body");
     }
@@ -237,6 +242,7 @@ async fn test_location_dir_index_end_to_end() -> anyhow::Result<()> {
     let body = match res.body {
         potato::HttpResponseBody::Data(data) => data,
         potato::HttpResponseBody::Stream(_) => vec![],
+        potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
     };
     assert_eq!(body, b"admin index".to_vec());
 

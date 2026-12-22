@@ -780,6 +780,17 @@ async fn serve_h3_connections(endpoint: quinn::Endpoint, pipe_ctx: Arc<PipeConte
                                     return;
                                 }
                             }
+                            crate::HttpResponseBody::Static { data, .. } => {
+                                // 静态体：Bytes::from_static 零拷贝直发
+                                if !data.is_empty()
+                                    && stream
+                                        .send_data(bytes::Bytes::from_static(data))
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                            }
                             crate::HttpResponseBody::Stream(mut rx) => {
                                 while let Some(chunk) = rx.recv().await {
                                     if stream.send_data(bytes::Bytes::from(chunk)).await.is_err() {

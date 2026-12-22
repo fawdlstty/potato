@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 httparse = "1.10"
-tokio = { version = "1.53", default-features = false, features = ["io-util"] }
+tokio = { version = "1.54", default-features = false, features = ["io-util"] }
 potato = { path = "../potato", default-features = false, features = ["std", "grpc"] }
 
 [[bin]]

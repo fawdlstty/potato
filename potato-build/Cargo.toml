@@ -10,5 +10,5 @@ keywords = ["grpc", "protobuf", "codegen"]
 categories = ["development-tools::build-utils"]
 
 [dependencies]
-prost = { version = "0.14", default-features = false, features = ["std"] }
-prost-types = { version = "0.14", default-features = false, features = ["std"] }
+prost = { version = "0.14.6", default-features = false, features = ["std"] }
+prost-types = { version = "0.14.6", default-features = false, features = ["std"] }

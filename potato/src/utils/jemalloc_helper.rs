@@ -3,7 +3,7 @@
 use anyhow::anyhow;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tikv_jemalloc_ctl::{raw, Access, AsName};
+use tikv_jemalloc_ctl::{raw, Access, Name};
 use tokio::fs;
 
 pub use tikv_jemallocator::Jemalloc as JemallocAllocator;
@@ -18,7 +18,8 @@ pub fn init_jemalloc() -> anyhow::Result<()> {
     if let Ok(conf) = std::env::var("MALLOC_CONF") {
         if conf.contains("prof:true") {
             const PROF_ACTIVE: &[u8] = b"prof.active\0";
-            let name = PROF_ACTIVE.name();
+            // SAFETY: prof.active 是 jemalloc 内置的 bool 值键
+            let name = unsafe { Name::<bool>::new(PROF_ACTIVE) }.map_err(|err| anyhow!("{err}"))?;
             match name.write(true) {
                 Ok(()) => {
                     INIT_JEMALLOC.store(false, Ordering::SeqCst);
@@ -53,7 +54,9 @@ pub async fn dump_jemalloc_profile() -> anyhow::Result<Vec<u8>> {
     let prof_name = Box::leak(prof_name.into_bytes().into_boxed_slice());
     let mut mib = [0usize; 1];
     raw::name_to_mib(b"prof.dump\0", &mut mib).map_err(|err| anyhow!("{err}"))?;
-    raw::write_str_mib(&mib, prof_name).map_err(|err| anyhow!("{err}"))?;
+    // SAFETY: prof_name 是带 NUL 结尾、永久存活的不可变字符串（Box::leak），
+    // 满足 write_str_mib 对写入值的安全要求
+    unsafe { raw::write_str_mib(&mib, prof_name) }.map_err(|err| anyhow!("{err}"))?;
 
     let cur_path = {
         let cur_path = std::env::current_exe()?;

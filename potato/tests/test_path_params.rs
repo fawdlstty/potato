@@ -91,6 +91,9 @@ fn body_string(res: potato::HttpResponse) -> String {
     match res.body {
         potato::HttpResponseBody::Data(data) => String::from_utf8_lossy(&data).into_owned(),
         potato::HttpResponseBody::Stream(_) => String::new(),
+        potato::HttpResponseBody::Static { data, .. } => {
+            String::from_utf8(data.to_vec()).unwrap_or_default()
+        }
     }
 }
 

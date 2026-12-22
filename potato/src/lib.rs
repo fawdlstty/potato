@@ -28,6 +28,8 @@ compile_error!("feature `doq` 依赖加密后端：请启用 `aws-lc`（默认�
 compile_error!("feature `acme` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
 #[cfg(all(feature = "webrtc", not(any(feature = "aws-lc", feature = "ring"))))]
 compile_error!("feature `webrtc` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
+#[cfg(all(feature = "oidc", not(any(feature = "aws-lc", feature = "ring"))))]
+compile_error!("feature `oidc` 依赖加密后端：请启用 `aws-lc`（默认）或 `ring` 之一");
 
 extern crate alloc;
 
@@ -94,6 +96,12 @@ pub mod git;
 
 #[cfg(feature = "tus")]
 pub mod tus;
+
+/// OAuth 2.0 / OIDC（feature = "oidc"）：`OidcProvider` 发行侧（authorize/
+/// token/jwks/userinfo/discovery 端点族）与 `OidcClient` 接入侧成对；
+/// id_token 签发复用自研 `potato::jwt`（ES256/RS256 + kid）
+#[cfg(feature = "oidc")]
+pub mod oidc;
 
 #[cfg(feature = "signatures")]
 pub mod signatures;

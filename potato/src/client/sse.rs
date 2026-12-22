@@ -82,7 +82,7 @@ impl SseStream {
     pub fn from_response(res: &mut HttpResponse) -> anyhow::Result<Self> {
         match std::mem::replace(&mut res.body, HttpResponseBody::Data(Vec::new())) {
             HttpResponseBody::Stream(rx) => Ok(Self::new(rx)),
-            HttpResponseBody::Data(_) => Err(anyhow::anyhow!(
+            HttpResponseBody::Data(_) | HttpResponseBody::Static { .. } => Err(anyhow::anyhow!(
                 "response body is not a stream; SSE consumption requires a streamed response"
             )),
         }

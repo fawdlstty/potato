@@ -78,14 +78,16 @@ run_one() { # $1=bin $2=port $3=env字符串 ; stdout=QPS 数字
     local server_env="${3:-}"
     clear_server
     # shellcheck disable=SC2086 —— bash 分词正是多 env 传递所需
+    # SERVER_PREFIX：服务端启动前缀（WFB 复刻钉核用，如 "taskset -c 0-3"），词法按 bash 分词
     # shellcheck disable=SC2086 —— bash 分词正是多 env 传递所需
-    env $server_env "$bin" "$port" >/dev/null 2>&1 &
+    env $server_env ${SERVER_PREFIX:-} "$bin" "$port" >/dev/null 2>&1 &
     local pid=$!
     if ! wait_ready "$port"; then
         kill "$pid" 2>/dev/null
         exit 1
     fi
-    qps="$(BENCH_BIND_IP=127.0.0.1 "$BENCH" "$port" "$CONNS" "$SECS" "$DEPTH" "$BENCH_PATH" "$METHOD" | tail -n 1 | awk '{print $2}')"
+    # shellcheck disable=SC2086 —— BENCH 可为 taskset 包装，词法按 bash 分词
+    qps="$(BENCH_BIND_IP=127.0.0.1 $BENCH "$port" "$CONNS" "$SECS" "$DEPTH" "$BENCH_PATH" "$METHOD" | tail -n 1 | awk '{print $2}')"
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
     if [ -z "$qps" ] || ! printf '%s' "$qps" | grep -Eq '^[0-9]+$'; then

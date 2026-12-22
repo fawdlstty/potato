@@ -3,6 +3,13 @@
 # 服务器 CPU-µs/req：/proc/<pid>/stat utime+stime 差 ÷ 请求数（requests=QPS×secs）
 set -u
 BIN="$1"; PORT="$2"; CONNS="$3"; SECS="$4"; PATH_="${5:-/}"
+# METHOD 恒取末位位置参数（GET/POST/...），不匹配则视为 server env 且 METHOD=GET
+#（兼容 `... [server_env...] METHOD` 与旧式 `... [server_env...]` 两种调用形态）
+LAST="${@: -1}"
+case "$LAST" in
+  GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH) METHOD="$LAST"; shift $(( $# - 1 ));;
+  *) METHOD="GET";;
+esac
 shift 5 2>/dev/null || shift $#
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCH="${SCRIPT_DIR}/target/release/bench2"
@@ -15,7 +22,7 @@ for i in $(seq 1 100); do curl -s -m 1 "http://127.0.0.1:${PORT}${PATH_}" >/dev/
 ticks() { awk '{print $14+$15}' "/proc/$1/stat" 2>/dev/null || echo 0; }
 CLK=$(getconf CLK_TCK)
 T0=$(ticks $PID)
-OUT=$(BENCH_BIND_IP=127.0.0.1 "$BENCH" "$PORT" "$CONNS" "$SECS" 1 "$PATH_" | tail -n 1)
+OUT=$(BENCH_BIND_IP=127.0.0.1 BENCH_METHOD="$METHOD" "$BENCH" "$PORT" "$CONNS" "$SECS" 1 "$PATH_" | tail -n 1)
 T1=$(ticks $PID)
 QPS=$(echo "$OUT" | awk '{print $2}')
 kill $PID 2>/dev/null; wait $PID 2>/dev/null

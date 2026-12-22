@@ -106,6 +106,7 @@ impl HubAuth {
 fn response_body_string(res: &HttpResponse) -> String {
     match &res.body {
         HttpResponseBody::Data(data) => String::from_utf8_lossy(data).into_owned(),
+        HttpResponseBody::Static { data, .. } => String::from_utf8_lossy(data).into_owned(),
         HttpResponseBody::Stream(_) => String::new(),
     }
 }

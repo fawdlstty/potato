@@ -50,6 +50,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 println!("Response body: {}", body);
                 assert!(res.http_code == 200);
@@ -113,6 +116,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 // 只在状态码为 200 时验证 body
                 if res.http_code == 200 {
@@ -172,6 +178,9 @@ mod tests {
         let plain_body = match &plain_res.body {
             potato::HttpResponseBody::Data(data) => String::from_utf8(data.clone()).unwrap(),
             potato::HttpResponseBody::Stream(_) => String::new(),
+            potato::HttpResponseBody::Static { data, .. } => {
+                String::from_utf8(data.to_vec()).unwrap_or_default()
+            }
         };
         assert_eq!(plain_res.http_code, 200);
         assert!(plain_body.contains("temp=7;count=9"));
@@ -183,6 +192,9 @@ mod tests {
         let body = match &res.body {
             potato::HttpResponseBody::Data(data) => String::from_utf8(data.clone()).unwrap(),
             potato::HttpResponseBody::Stream(_) => String::new(),
+            potato::HttpResponseBody::Static { data, .. } => {
+                String::from_utf8(data.to_vec()).unwrap_or_default()
+            }
         };
         assert_eq!(res.http_code, 200);
         assert!(body.contains("temp=7"));
@@ -220,6 +232,9 @@ mod tests {
             match &res.body {
                 potato::HttpResponseBody::Data(data) => String::from_utf8(data.clone()).unwrap(),
                 potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                potato::HttpResponseBody::Static { data, .. } => {
+                    String::from_utf8(data.to_vec()).unwrap_or_default()
+                }
             }
         }
 
@@ -990,6 +1005,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 println!("Response body: {}", body);
                 assert!(res.http_code == 200);
@@ -1009,6 +1027,9 @@ mod tests {
                         String::from_utf8(data.clone()).unwrap_or_default()
                     }
                     potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
                 println!("Response body: {}", body);
                 assert!(res.http_code == 200);

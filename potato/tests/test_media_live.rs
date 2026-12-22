@@ -232,7 +232,9 @@ async fn http_live_dispatches_three_containers() -> anyhow::Result<()> {
     );
     let mut rx = match res.body {
         potato::HttpResponseBody::Stream(rx) => rx,
-        potato::HttpResponseBody::Data(_) => panic!("expected streaming body"),
+        potato::HttpResponseBody::Data(_) | potato::HttpResponseBody::Static { .. } => {
+            panic!("expected streaming body")
+        }
     };
     let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await

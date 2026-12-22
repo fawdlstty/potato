@@ -36,6 +36,7 @@ fn ensure_status(res: &HttpResponse, expected: &[u16]) -> anyhow::Result<()> {
     }
     let body = match &res.body {
         HttpResponseBody::Data(data) => String::from_utf8_lossy(data).into_owned(),
+        HttpResponseBody::Static { data, .. } => String::from_utf8_lossy(data).into_owned(),
         HttpResponseBody::Stream(_) => String::new(),
     };
     anyhow::bail!(

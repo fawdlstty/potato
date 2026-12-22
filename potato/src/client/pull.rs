@@ -312,7 +312,7 @@ async fn pull_http_flv(url: &str) -> anyhow::Result<PullStream> {
     }
     let rx = match res.body {
         crate::HttpResponseBody::Stream(rx) => rx,
-        crate::HttpResponseBody::Data(_) => {
+        crate::HttpResponseBody::Data(_) | crate::HttpResponseBody::Static { .. } => {
             anyhow::bail!("pull: http-flv response is not a streaming body (chunked required)")
         }
     };

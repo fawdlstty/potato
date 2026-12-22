@@ -413,9 +413,13 @@ async fn connect_host(
             connect_host_tls(host, port, &[], tls_cfg, connect_timeout).await?,
         )),
         #[cfg(not(feature = "tls"))]
-        true => Err(anyhow!(
-            "TLS 功能未启用：需启用 tls feature 与 aws-lc/ring 加密后端之一"
-        ))?,
+        true => {
+            // tls_cfg 仅 TLS 路径消费（tls-off 形态占位引用）
+            let _ = tls_cfg;
+            Err(anyhow!(
+                "TLS 功能未启用：需启用 tls feature 与 aws-lc/ring 加密后端之一"
+            ))?
+        }
         false => {
             let tcp_stream = connect_tcp_with_timeout(host, port, connect_timeout).await?;
             Ok(HttpStream::from_tcp(tcp_stream))
@@ -490,9 +494,13 @@ async fn connect_host_via_proxy(
             connect_https_via_proxy(proxy, host, port, tls_cfg, connect_timeout).await?,
         )),
         #[cfg(not(feature = "tls"))]
-        true => Err(anyhow!(
-            "TLS 功能未启用：需启用 tls feature 与 aws-lc/ring 加密后端之一"
-        ))?,
+        true => {
+            // host/port/tls_cfg 仅 TLS 路径消费（tls-off 形态占位引用）
+            let _ = (host, port, tls_cfg);
+            Err(anyhow!(
+                "TLS 功能未启用：需启用 tls feature 与 aws-lc/ring 加密后端之一"
+            ))?
+        }
         false => {
             let tcp = connect_tcp_with_timeout(&proxy.host, proxy.port, connect_timeout).await?;
             Ok(HttpStream::from_tcp(tcp))

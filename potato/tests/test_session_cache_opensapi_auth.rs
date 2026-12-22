@@ -51,6 +51,9 @@ mod tests {
                         String::from_utf8_lossy(data).to_string()
                     }
                     potato::HttpResponseBody::Stream(_) => "{}".to_string(),
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8(data.to_vec()).unwrap_or_default()
+                    }
                 };
 
                 let openapi: serde_json::Value =

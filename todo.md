@@ -30,14 +30,6 @@ crate 名称/版本经 crates.io REST API 逐条实地核实（2026-12-10；首�
 - 依托设施：MediaHub、rtsp_pull 的 RTP 重组经验、DnsServer 的 UDP 服务经验。
 - 规模：大。建议：低（无对接需求不立项；立项先拍板覆盖 2016/2022 哪版）。
 
-### 3. OAuth 2.0 / OIDC 客户端（与 OIDC Provider 成对）
-- 是什么：作为 client 接入外部 IdP：授权码+PKCE、token 刷新、discovery、id_token
-  校验。服务端发行侧见第 16 条，客户端接入侧本条成对。
-- 实现方式：依赖 `openidconnect`（4.1.0，2026-10 活跃，client 全流程成熟：discovery/
-  PKCE/id_token 验证）或薄手写（token 端点 + JWKS 校验，RSA 验签经 aws-lc 后端）。
-- 依托设施：ClientTlsConfig、JWT 经验、HTTP 客户端。
-- 规模：小-中（用库）/ 中（手写）。建议：中。
-
 ### 5. Icecast source 协议（音频流杂项）
 - 是什么：网络电台源站推流协议（HTTP/1.x 特殊方法 SOURCE/PUT + ice-* 头 + 元数据
   更新）。
@@ -112,20 +104,11 @@ crate 名称/版本经 crates.io REST API 逐条实地核实（2026-12-10；首�
 
 ## 五、认证 / 身份类（服务端发行侧）
 
-### 16. OIDC Provider 端点族（OAuth 2.0 / OpenID Connect 发行侧）
-- 是什么：自建 SSO 发行端点（authorize/token/jwks/userinfo/revoke/introspection/
-  discovery）；客户端接入侧见第 3 条。
-- 实现：server 侧生态基本空白（核实：`oauth2` 5.0.0/`openidconnect` 4.1.0 均只有
-  client；`oxide-auth` 0.6.1 半停滞且无 OIDC）——手写发行端点；JWT 已在（自研
-  `potato::jwt`）、JWKS 即 JSON；PKCE/client 凭据流简单，完整规范面较大。
-- 依托：JWT、signatures、ACME 密钥管理经验。
-- 规模：中。建议：高——potato 做应用框架的自然延伸。
-
 ### 17. WebAuthn 依赖方（FIDO2 server）
 - 是什么：无密码登录的服务端验证（attestation/assertion 校验）。
 - 实现：依赖 `webauthn-rs`（0.6.3，Kanidm 维护，2026-12-10 仍在更新，事实标准）——
   纯 server 侧 RP 验证框架，框架无关嵌入无障碍；端点手写。
-- 依托：OIDC Provider（第 16 条）成对出现。
+- 依托：OIDC Provider（已落地，见 design.md「OAuth 2.0 / OIDC」节）成对出现。
 - 规模：中。建议：中。
 
 ### 18. SCIM 2.0（RFC 7644）
@@ -340,6 +323,6 @@ crate 名称/版本经 crates.io REST API 逐条实地核实（2026-12-10；首�
 
 | 优先级 | 条目 |
 |---|---|
-| 高 | S3（20）、OIDC Provider（16）、OTLP（25） |
-| 中 | OAuth2/OIDC 客户端（3）、WebPush（11）、WebSub（12）、Socket.IO（27）、STOMP（28）、Nostr（31）、AT Protocol（32）、ActivityPub（33，AGPL 先决）、CloudEvents（37）、Prometheus Remote Write（26）、OCI Distribution（21）、SCIM（18）、WebAuthn（17）、包管理 registry（22） |
+| 高 | S3（20）、OTLP（25） |
+| 中 | WebPush（11）、WebSub（12）、Socket.IO（27）、STOMP（28）、Nostr（31）、AT Protocol（32）、ActivityPub（33，AGPL 先决）、CloudEvents（37）、Prometheus Remote Write（26）、OCI Distribution（21）、SCIM（18）、WebAuthn（17）、包管理 registry（22） |
 | 低 | HLS 兼容杂项 Icecast（5）、RFC 9220（6，待上游）、XML-RPC（7）、SOAP（8）、OData（9）、xDS（10）、OHTTP（13）、OCSP（14）、EST（15）、SAML（19）、MQTT（29）、SignalR（30）、Matrix AppService（34）、Micropub（35）、Webmention（36）、JMAP（38）、WOPI（23）、IPP（24）、ONVIF（1）、GB28181（2） |

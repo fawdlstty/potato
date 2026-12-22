@@ -128,7 +128,10 @@ fn parse_route_path_attr(attr: proc_macro2::TokenStream) -> RoutePathAttr {
                         );
                     }
                     domain = Some(value);
-                } else if input.peek(Token![=]) {
+                } else if ident == "Send" {
+                    // 历史裸标志：与路径并列书写的 Send 标志不参与展开，
+                    // 静默跳过（test_send_flag_consistency 等既有用法）
+                } else {
                     panic!("unknown route attribute parameter `{ident}` (valid: `path`, `domain`)");
                 }
             } else if input.peek(syn::LitStr) {
@@ -140,7 +143,10 @@ fn parse_route_path_attr(attr: proc_macro2::TokenStream) -> RoutePathAttr {
                 input.parse::<Token![,]>()?;
             }
         }
-        Ok(RoutePathAttr { path, domain })
+        Ok(RoutePathAttr {
+            path,
+            domain,
+        })
     };
     parser
         .parse2(attr)
@@ -1557,6 +1563,67 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         &root_fn,
         route_domain.as_deref(),
     );
+    // 常函数登记（`const fn` 标识）：宏展开期额外生成 const item 强制
+    // 编译期求值 handler——「输出恒定」由语言 const eval 背书（运行期
+    // 可变 static 内容读取等恒定性破坏形态直接编译报错，'static 引用
+    // 穿透无害放行），运行时据此登记静态模板表并开放请求行快扫（合法
+    // 旁路解析/分发）。const fn 天然同步且不可带 receiver；带参则输出
+    // 不再恒定（thunk 无法零参重放）、带 domain 则模板全局匹配会旁路
+    // 域名切分、泛型使零参调用点类型不定、返回类型非 HttpResponse 缺
+    // const 转换通道（快慢路径头集一致性亦依赖 const 构造形态）——四者
+    // 展开期定向报错。
+    let const_handler_submit = if root_fn.sig.constness.is_some() {
+        if route_domain.is_some() {
+            panic!(
+                "`const fn` routes must not declare `domain`: template fast paths match url_path globally and would bypass the domain split"
+            );
+        }
+        if has_receiver {
+            panic!("`const fn` route handlers cannot take `self`");
+        }
+        if !root_fn.sig.inputs.is_empty() {
+            panic!(
+                "`const fn` route handlers must be zero-parameter (constant output requires no inputs)"
+            );
+        }
+        if !root_fn.sig.generics.params.is_empty() || root_fn.sig.generics.where_clause.is_some()
+        {
+            panic!("`const fn` route handlers cannot be generic");
+        }
+        if ret_type != "HttpResponse" {
+            panic!(
+                "`const fn` route handlers must return `HttpResponse` (build it with the const constructor family, e.g. `HttpResponse::const_text`); other return types have no const conversion path"
+            );
+        }
+        let fn_ident = &root_fn.sig.ident;
+        let thunk_ident = syn::Ident::new(
+            &format!("__potato_const_handler_{}", root_fn.sig.ident),
+            Span::call_site(),
+        );
+        quote! {
+            #[doc(hidden)]
+            fn #thunk_ident() -> potato::HttpResponse {
+                #fn_ident()
+            }
+
+            // 编译期强制求值：handler 必须可在 const 上下文完成求值（const
+            // 构造家族形态），输出恒定性由语言 const eval 背书；结果经
+            // mem::forget 消费（含 Drop 字段的 HttpResponse 无法在 const
+            // 上下文析构，forget 回避 E0493，拦截力不受影响）
+            const _: () = {
+                let __potato_const_eval = #fn_ident();
+                std::mem::forget(__potato_const_eval);
+            };
+
+            potato::inventory::submit!{potato::server::ConstHandlerFlag::new(
+                #final_path_expr,
+                potato::HttpMethod::#req_name,
+                #thunk_ident
+            )}
+        }
+    } else {
+        quote! {}
+    };
     // 路由归属字段：domain = 显式 `domain = "..."` 参数（空串 = 共享路由），
     // module = 声明处模块全路径（域名模块采纳的归属推导键，两者均为
     // 编译期常量，兼容 inventory::submit!）
@@ -1580,6 +1647,8 @@ fn http_handler_macro(attr: TokenStream, input: TokenStream, req_name: &str) -> 
         )}
 
         #static_template_submit
+
+        #const_handler_submit
     }
     .into()
 }

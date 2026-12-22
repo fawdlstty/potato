@@ -37,6 +37,9 @@ async fn test_once_cache_in_handler() -> anyhow::Result<()> {
                     String::from_utf8(data.clone()).unwrap_or_default()
                 }
                 potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                potato::HttpResponseBody::Static { data, .. } => {
+                    String::from_utf8(data.to_vec()).unwrap_or_default()
+                }
             };
             assert_eq!(body, "hello from cache");
             println!("✅ Handler with OnceCache test passed");
@@ -99,6 +102,9 @@ async fn test_once_cache_in_preprocess() -> anyhow::Result<()> {
                     String::from_utf8(data.clone()).unwrap_or_default()
                 }
                 potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                potato::HttpResponseBody::Static { data, .. } => {
+                    String::from_utf8(data.to_vec()).unwrap_or_default()
+                }
             };
             assert_eq!(body, "user: test_user (id: 12345)");
             assert_eq!(PREPROCESS_CALLED.load(Ordering::Relaxed), 1);
@@ -137,6 +143,9 @@ async fn test_once_cache_in_postprocess() -> anyhow::Result<()> {
                 String::from_utf8(data.clone()).unwrap_or_default()
             }
             potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+            potato::HttpResponseBody::Static { data, .. } => {
+                String::from_utf8(data.to_vec()).unwrap_or_default()
+            }
         };
         res.body = potato::HttpResponseBody::Data(
             format!("{} | processed in: {}", body_str, process_time).into_bytes(),
@@ -171,6 +180,9 @@ async fn test_once_cache_in_postprocess() -> anyhow::Result<()> {
                     String::from_utf8(data.clone()).unwrap_or_default()
                 }
                 potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                potato::HttpResponseBody::Static { data, .. } => {
+                    String::from_utf8(data.to_vec()).unwrap_or_default()
+                }
             };
             assert_eq!(body, "original response | processed in: 100ms");
             assert_eq!(HANDLER_CALLED.load(Ordering::Relaxed), 1);
@@ -239,6 +251,9 @@ async fn test_once_cache_full_pipeline() -> anyhow::Result<()> {
                 String::from_utf8(data.clone()).unwrap_or_default()
             }
             potato::HttpResponseBody::Stream(_) => "stream".to_string(),
+            potato::HttpResponseBody::Static { data, .. } => {
+                String::from_utf8(data.to_vec()).unwrap_or_default()
+            }
         };
         res.body =
             potato::HttpResponseBody::Data(format!("{} | {}", body_str, handler_data).into_bytes());
@@ -263,6 +278,9 @@ async fn test_once_cache_full_pipeline() -> anyhow::Result<()> {
                     String::from_utf8(data.clone()).unwrap_or_default()
                 }
                 potato::HttpResponseBody::Stream(_) => "stream response".to_string(),
+                potato::HttpResponseBody::Static { data, .. } => {
+                    String::from_utf8(data.to_vec()).unwrap_or_default()
+                }
             };
             assert_eq!(body, "handler response | handler_pre_data");
             assert_eq!(PRE_CALLED.load(Ordering::Relaxed), 1);

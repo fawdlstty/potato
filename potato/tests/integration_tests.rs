@@ -227,6 +227,7 @@ mod integration_tests {
                 println!("Response headers: {:?}", response.headers);
                 let body_len = match &response.body {
                     potato::HttpResponseBody::Data(data) => data.len(),
+                    potato::HttpResponseBody::Static { data, .. } => data.len(),
                     potato::HttpResponseBody::Stream(_) => 0,
                 };
                 println!("Response body length: {}", body_len);
@@ -358,6 +359,16 @@ mod integration_tests {
                             println!("Response is not valid UTF-8: {e}");
                         }
                     },
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        match String::from_utf8(data.to_vec()) {
+                            Ok(text) => {
+                                println!("Response as string length: {}", text.len());
+                            }
+                            Err(e) => {
+                                println!("Response is not valid UTF-8: {e}");
+                            }
+                        }
+                    }
                     potato::HttpResponseBody::Stream(_) => {
                         println!("Response is a stream");
                     }

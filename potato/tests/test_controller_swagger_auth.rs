@@ -79,6 +79,9 @@ mod tests {
                     potato::HttpResponseBody::Data(data) => {
                         String::from_utf8_lossy(data).to_string()
                     }
+                    potato::HttpResponseBody::Static { data, .. } => {
+                        String::from_utf8_lossy(data).to_string()
+                    }
                     potato::HttpResponseBody::Stream(_) => "{}".to_string(),
                 };
 

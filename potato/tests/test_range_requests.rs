@@ -118,6 +118,7 @@ fn body_bytes(res: potato::HttpResponse) -> Vec<u8> {
     // 本文件不涉 SSE
     match res.body {
         HttpResponseBody::Data(data) => data,
+        HttpResponseBody::Static { data, .. } => data.to_vec(),
         HttpResponseBody::Stream(_) => panic!("unexpected stream body (SSE path)"),
     }
 }

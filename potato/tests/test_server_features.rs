@@ -50,6 +50,7 @@ mod tests {
         match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         }
     }
 
@@ -193,6 +194,7 @@ mod tests {
         let body = match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"Hello World!".to_vec());
 
@@ -234,6 +236,7 @@ mod tests {
         let body = match &res.body {
             potato::HttpResponseBody::Data(data) => data.clone(),
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"Hello".to_vec());
         assert_eq!(res.get_trailer("X-Trace"), Some("trace-xyz"));
@@ -1610,6 +1613,7 @@ mod tests {
         let body = match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"Range".to_vec());
 
@@ -1802,6 +1806,7 @@ mod tests {
         let body = match res.body {
             potato::HttpResponseBody::Data(data) => data,
             potato::HttpResponseBody::Stream(_) => vec![],
+            potato::HttpResponseBody::Static { data, .. } => data.to_vec(),
         };
         assert_eq!(body, b"Range".to_vec());
 
