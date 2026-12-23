@@ -292,24 +292,41 @@ async fn moq_announce_subscribe_signal_chain() -> anyhow::Result<()> {
         other => panic!("expected SUBSCRIBE_OK, got {other:?}"),
     }
 
-    // UNANNOUNCE：发布下线（无应答消息，静默生效）
+    // UNANNOUNCE：发布下线（无应答消息，静默生效）。UNANNOUNCE 与订阅
+    // 分属两个连接，服务端处理顺序无保证——轮询重试直至 hub 观察到流
+    // 下线（404），而非单发一枪赌时序
     publisher
         .send_msg(&ControlMessage::Unannounce {
             path: "live/moq".to_string(),
         })
         .await?;
-    // 下线后再订阅同 path：流不存在
-    viewer
-        .send_msg(&ControlMessage::Subscribe {
-            subscribe_id: 3,
-            path: "live/moq".to_string(),
-        })
-        .await?;
-    match viewer.recv_ctrl().await? {
-        ControlMessage::SubscribeError { subscribe_id, .. } => {
-            assert_eq!(subscribe_id, 3, "unannounce must take the stream offline");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut subscribe_id = 3u64;
+    loop {
+        viewer
+            .send_msg(&ControlMessage::Subscribe {
+                subscribe_id,
+                path: "live/moq".to_string(),
+            })
+            .await?;
+        match viewer.recv_ctrl().await? {
+            ControlMessage::SubscribeError {
+                subscribe_id: sid, ..
+            } => {
+                assert_eq!(sid, subscribe_id, "unannounce must take the stream offline");
+                break;
+            }
+            // 竞态窗口：UNANNOUNCE 尚未被 hub 处理，短暂等待后重试
+            ControlMessage::SubscribeOk { .. } => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "unannounce never took effect within 5s"
+                );
+                subscribe_id += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            other => panic!("expected SUBSCRIBE_OK or SUBSCRIBE_ERROR, got {other:?}"),
         }
-        other => panic!("expected SUBSCRIBE_ERROR after UNANNOUNCE, got {other:?}"),
     }
     Ok(())
 }
