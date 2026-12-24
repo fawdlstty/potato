@@ -42,6 +42,7 @@
 ### 请求与响应
 
 - `HttpRequest` 公开字段：method/url_path/url_query/url_query_raw/url_path_params/headers/trailers/body/body_pairs（表单）/body_files（multipart 文件）/body_dup_files/body_unselected_files/body_malformed_multipart/client_addr/exts。方法：`path_param`/`raw_query`（原始查询串）/`set_header`/`get_header`/`domain()`/`basic_auth_credentials()`/`bearer_token()`/`check_precondition_headers()`（If-Match 系→304/412）。（AI 演绎）
+- multipart 请求体解析以 Content-Type boundary 为门：boundary 按 RFC 2046 §5.1.1 校验（至多 70 字节、bcharsnospace 字符集、末字符非空格，引号包裹同规则），非法 boundary 一律不按 multipart 解析（body_files 留空，由上层判 415/400）。（AI 演绎）
 - `HttpResponse`：内容构造器 html/css/csv/js/text/json/xml/png；状态构造器 not_found/bad_request/error/unauthorized_basic(realm)/too_many_requests/service_unavailable/precondition_required 等；`add_header`/`append_header`（多值）/`retry_after_secs`/`rate_limit(limit, remaining, reset)`/`server_timing`；`add_trailer`（chunked trailer，禁帧控/hop-by-hop 字段）；体 `Data(Vec<u8>) | Stream(rx)`。（AI 演绎）
 - 流式构造器：`chunked(rx)` 通用分块流 / `sse(rx)` text/event-stream / `mjpeg(rx)` + `mjpeg_frame(jpeg)`（multipart/x-mixed-replace 摄像头流）。（AI 演绎）
 - 文件与 Range：`from_file(path, download, meta)`/`from_mem_file` 自动 ETag/Last-Modified/Range；`partial_content`（206 单区间）/`multipart_byteranges`（多区间）；`utils::range` 解析器公开（bytes 单位、多区间排序合并、语法非法整头忽略回 200、全越界 416 + `bytes */{size}`、16 条上限防放大）。（用户要求 + AI 演绎）
@@ -212,7 +213,7 @@
 
 - `benchmark/qps_test/` 实验台（独立 workspace，`cargo build --release` plain profile）：`serve2 <potato|raw> <端口>` 双变体（raw 为零解析零分配参考锚；potato 变体跑分口径固定 ultraspeed），`serve_{ntex,hyper,axum,actix,may}` 五对手方 + apex（C 外部进程 roster）+ base 快照（新旧二进制同窗裁决专用）；`bench2 [端口] [连接数] [秒数] [depth] [路径]`（Content-Length 精确分帧校验，`BENCH_BIND_IP` 指定目标，/pipe = 普通管线通道）；`run_bench2.sh` 微 ABBA 配对、`run_ab2.sh`/`run_ab_bin.sh` 新旧二进制对比、`run_roster.sh`/`run_tls_roster.sh` 横向采集（TLS 支路 serve2 potato-tls + 各对手方 tls 入口）；`POTATO_ALLOC_LOG=1/2/3` 分配计数/尺寸直方图/采样回溯；服务端 taskset 0-11、客户端 12-19；正本采集环境为原生 Linux 127/8 环回（WSL2 mirrored 劫持环回不可比，走 docker0）。（AI 演绎）
 - TechEmpower（`benchmark/techempower/`）：TFB 标准规格 /json + /plaintext 两测试（响应体精确匹配、keep-alive/流水线/高并发），本地 `cargo run --release` + curl 验证；TFB 官方已于 2026-03 停运归档（Round 23 为最后一轮），自托管工具链仍可自测。（用户要求 + AI 演绎）
-- The Benchmarker（`benchmark/web-frameworks/`）：上游榜单仓库克隆 + 新增 `rust/potato/` 参赛目录（config.yaml/Cargo.toml/src，监听 3000，二进制必须命名 `server`）；v2 契约六路由（静态/动态/方法分发/JSON 序列化/multipart 上传，seed/ID 按原始查询串校验、媒体类型白名单外 415）；官方 cucumber 套件验收（382 场景全过；autocrlf 会破坏 deserialization.json 定长断言需恢复 LF）；参赛依赖 `raw_query()`/multipart 元数据/`set_disable_compress`；上游改动不提交，待主人确认后 commit/push 至 fawdlstty/web-frameworks 并向 develop 分支发 PR。（用户要求 + AI 演绎）
+- The Benchmarker（`benchmark/web-frameworks/`）：上游榜单仓库克隆 + 新增 `rust/potato/` 参赛目录（config.yaml/Cargo.toml/src，监听 3000，二进制必须命名 `server`）；v2 契约六路由（静态/动态/方法分发/JSON 序列化/multipart 上传，seed/ID 按原始查询串校验、媒体类型白名单外 415）；恒定输出路由（GET /、POST /user）以 `const fn` + `const_empty` 构造走快扫；官方 cucumber 套件验收（386 场景全过；autocrlf 会破坏 deserialization.json 定长断言需恢复 LF）；参赛依赖 `raw_query()`/multipart 元数据/`set_disable_compress`，依赖声明 `version = "0.5.8"`（crates.io 最新稳定）；修复 boundary 校验后验证期以 `[patch.crates-io]` 指向本地工作区，发新版后移除 patch；上游改动不提交，待主人确认后 commit/push 至 fawdlstty/web-frameworks 并向 develop 分支发 PR。（用户要求 + AI 演绎）
 
 ## 工程约定（已知事实）
 

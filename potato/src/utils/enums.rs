@@ -56,7 +56,7 @@ impl HttpConnection {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Debug)]
 pub enum HttpContentType<'a> {
     ApplicationJson,
     ApplicationXWwwFormUrlencoded,
@@ -81,7 +81,21 @@ impl<'a> HttpContentType<'a> {
                     .strip_prefix('"')
                     .and_then(|rest| rest.strip_suffix('"'))
                     .unwrap_or(boundary);
-                if boundary.is_empty() {
+                // RFC 2046 §5.1.1：boundary 至多 70 字节，字符集限定
+                // bcharsnospace（字母数字与 ' ( ) + _ , - . / : = ?），中段
+                // 可穿插空格但末字符不可为空格；非法形态（如含 @）拒绝解析
+                if boundary.is_empty()
+                    || boundary.len() > 70
+                    || boundary.ends_with(' ')
+                    || !boundary.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(
+                                b,
+                                b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/'
+                                    | b':' | b'=' | b'?' | b' '
+                            )
+                    })
+                {
                     return None;
                 }
                 Some(Self::MultipartFormData(HipStr::from(boundary)))
@@ -91,5 +105,60 @@ impl<'a> HttpContentType<'a> {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_boundary_char_validation() {
+        // 合法：字母数字与 RFC 允许符号、带引号形态
+        let cases_ok = [
+            "x",
+            "another-boundary",
+            "quoted:boundary",
+            "benchmark-boundary",
+            "'()+_,-./=? mixed",
+            "a b c",
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ",
+        ];
+        for boundary in cases_ok {
+            assert!(
+                matches!(
+                    HttpContentType::from_str(&format!(
+                        "multipart/form-data; boundary={boundary}"
+                    )),
+                    Some(HttpContentType::MultipartFormData(_))
+                ),
+                "boundary {boundary:?} should parse"
+            );
+        }
+
+        // 非法：RFC 2046 之外的字符（@）、引号残留、引号内末尾空格、超长、空
+        let cases_reject = [
+            "a@b",
+            "\"a@b\"",
+            "\"a",
+            "\"ends-with-space \"",
+            &"x".repeat(71),
+            "",
+        ];
+        for boundary in cases_reject {
+            let raw = format!("multipart/form-data; boundary={boundary}");
+            assert_eq!(
+                HttpContentType::from_str(&raw),
+                None,
+                "boundary {boundary:?} should be rejected"
+            );
+        }
+
+        // 非 multipart 媒体类型不受影响
+        assert_eq!(
+            HttpContentType::from_str("application/json"),
+            Some(HttpContentType::ApplicationJson)
+        );
+        assert_eq!(HttpContentType::from_str("text/plain"), None);
     }
 }
